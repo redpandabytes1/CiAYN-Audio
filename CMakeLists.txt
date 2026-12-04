@@ -22,6 +22,24 @@ add_executable(ciayn_pipewire_probe
     apps/pipewire_probe/main.cpp
 )
 
+add_executable(ciayn_pw_filter
+    apps/pipewire_probe/pw_filter_probe.cpp
+)
+
+target_link_libraries(ciayn_pw_filter
+    PRIVATE
+        PkgConfig::PIPEWIRE
+)
+
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(ciayn_pw_filter
+        PRIVATE
+            -Wall
+            -Wextra
+            -Wpedantic
+    )
+endif()
+
 target_link_libraries(ciayn_pipewire_probe
     PRIVATE
         PkgConfig::PIPEWIRE
@@ -37,5 +55,9 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
 endif()
 
 set_target_properties(ciayn_pipewire_probe PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
+)
+
+set_target_properties(ciayn_pw_filter PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
 )
