@@ -5,8 +5,10 @@
 #include <spa/node/io.h>
 
 #include <csignal>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 
 struct Port {};
 
@@ -18,8 +20,8 @@ struct AppData {
     Port* output_port = nullptr;
 };
 
-// Real-time audio processing callback.
-// This function performs no allocation, locking or file I/O.
+// Real-time processing callback.
+// No allocation, locks, file I/O or blocking operations.
 static void on_process(
     void* userdata,
     spa_io_position* position)
@@ -29,29 +31,77 @@ static void on_process(
     if (data == nullptr || position == nullptr)
         return;
 
-    const uint32_t n_samples = position->clock.duration;
+    // PipeWire provides duration as uint64_t, whereas
+    // pw_filter_get_dsp_buffer accepts a uint32_t sample count.
+    const std::uint64_t duration = position->clock.duration;
+
+    if (duration == 0 ||
+        duration > std::numeric_limits<std::uint32_t>::max()) {
+        return;
+    }
+
+    const auto n_samples = static_cast<std::uint32_t>(duration);
+
+    // Obtain output first so that we can always produce silence
+    // when an input buffer is unavailable.
+    float* output = static_cast<float*>(
+        pw_filter_get_dsp_buffer(data->output_port, n_samples)
+    );
+
+    if (output == nullptr)
+        return;
 
     float* input = static_cast<float*>(
         pw_filter_get_dsp_buffer(data->input_port, n_samples)
     );
 
-    float* output = static_cast<float*>(
-        pw_filter_get_dsp_buffer(data->output_port, n_samples)
-    );
-
-    if (input == nullptr || output == nullptr)
+    if (input == nullptr) {
+        // Never leave stale audio in the output buffer.
+        std::memset(
+            output,
+            0,
+            static_cast<std::size_t>(n_samples) * sizeof(float)
+        );
         return;
+    }
 
+    // Passthrough: output samples = input samples.
     std::memcpy(
         output,
         input,
-        n_samples * sizeof(float)
+        static_cast<std::size_t>(n_samples) * sizeof(float)
     );
 }
 
-// PipeWire filter event configuration.
+// Called when the PipeWire filter changes state.
+// This callback runs on the main loop, not the RT process callback.
+static void on_state_changed(
+    void* /*userdata*/,
+    enum pw_filter_state old_state,
+    enum pw_filter_state state,
+    const char* error)
+{
+    (void)old_state;
+
+    if (state == PW_FILTER_STATE_ERROR) {
+        std::fprintf(
+            stderr,
+            "[CiAYN] PipeWire filter error: %s\n",
+            error != nullptr ? error : "Unknown error"
+        );
+        return;
+    }
+
+    std::printf(
+        "[CiAYN] PipeWire filter state: %s\n",
+        pw_filter_state_as_string(state)
+    );
+}
+
+// PipeWire filter events.
 static const pw_filter_events filter_events = {
     .version = PW_VERSION_FILTER_EVENTS,
+    .state_changed = on_state_changed,
     .process = on_process
 };
 
@@ -60,8 +110,10 @@ static void on_signal(void* userdata, int signal_number)
 {
     auto* data = static_cast<AppData*>(userdata);
 
-    std::printf("\nReceived signal %d. Shutting down.\n",
-                signal_number);
+    std::printf(
+        "\n[CiAYN] Received signal %d. Shutting down.\n",
+        signal_number
+    );
 
     pw_main_loop_quit(data->loop);
 }
@@ -75,7 +127,10 @@ int main(int argc, char* argv[])
     data.loop = pw_main_loop_new(nullptr);
 
     if (data.loop == nullptr) {
-        std::fprintf(stderr, "Failed to create PipeWire main loop.\n");
+        std::fprintf(
+            stderr,
+            "Failed to create PipeWire main loop.\n"
+        );
         pw_deinit();
         return 1;
     }
@@ -101,7 +156,8 @@ int main(int argc, char* argv[])
             PW_KEY_MEDIA_TYPE, "Audio",
             PW_KEY_MEDIA_CATEGORY, "Filter",
             PW_KEY_MEDIA_ROLE, "DSP",
-            PW_KEY_NODE_DESCRIPTION, "CiAYN Audio - Passthrough Probe",
+            PW_KEY_NODE_DESCRIPTION,
+            "CiAYN Audio - Passthrough Probe",
             nullptr
         ),
         &filter_events,
@@ -109,7 +165,10 @@ int main(int argc, char* argv[])
     );
 
     if (data.filter == nullptr) {
-        std::fprintf(stderr, "Failed to create PipeWire filter.\n");
+        std::fprintf(
+            stderr,
+            "Failed to create PipeWire filter.\n"
+        );
         pw_main_loop_destroy(data.loop);
         pw_deinit();
         return 1;
@@ -147,11 +206,18 @@ int main(int argc, char* argv[])
         )
     );
 
-    if (data.input_port == nullptr || data.output_port == nullptr) {
-        std::fprintf(stderr, "Failed to create filter ports.\n");
+    if (data.input_port == nullptr ||
+        data.output_port == nullptr) {
+
+        std::fprintf(
+            stderr,
+            "Failed to create filter ports.\n"
+        );
+
         pw_filter_destroy(data.filter);
         pw_main_loop_destroy(data.loop);
         pw_deinit();
+
         return 1;
     }
 
@@ -162,7 +228,10 @@ int main(int argc, char* argv[])
             0
         ) < 0) {
 
-        std::fprintf(stderr, "Failed to connect PipeWire filter.\n");
+        std::fprintf(
+            stderr,
+            "Failed to connect PipeWire filter.\n"
+        );
 
         pw_filter_destroy(data.filter);
         pw_main_loop_destroy(data.loop);
@@ -178,7 +247,7 @@ int main(int argc, char* argv[])
     std::printf("Input port:  input (mono float32)\n");
     std::printf("Output port: output (mono float32)\n");
     std::printf("Processing:  passthrough\n");
-    std::printf("Status:      running\n");
+    std::printf("Waiting for PipeWire state...\n");
     std::printf("\nPress Ctrl+C to stop.\n");
 
     pw_main_loop_run(data.loop);

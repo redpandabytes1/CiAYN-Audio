@@ -42,3 +42,21 @@ plugin integration.
 ## Limitations
 The current prototype is mono float32 passthrough.
 It is not a system-wide audio enhancement application.
+
+## Additional prototype improvements
+
+- Missing input buffer: silence fallback implemented.
+- Sample-count range validation implemented.
+- PipeWire state/error reporting implemented.
+
+## Current validation status
+
+- Native filter registration: successful.
+- Input/output port discovery: successful.
+- Compilation: successful.
+- Runtime state reporting: implemented.
+- Audible passthrough: not yet validated.
+- Stereo processing: not yet implemented.
+- Latency and CPU measurements: pending.
+- Sample-rate change handling: pending.
+- Runtime fault recovery: pending.
