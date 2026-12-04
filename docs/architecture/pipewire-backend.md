@@ -12,6 +12,16 @@ The mono pass-through prototype (`apps/pipewire_probe/pw_filter_probe.cpp`,
 target `ciayn_pw_filter`) is kept unchanged as a historical integration
 test.
 
+**Two modes since Milestone 13:**
+
+| Mode | Command | Topology | Routing |
+|---|---|---|---|
+| Manual / diagnostic (M12, this document) | `ciayn-audio [--preset P]` | one `pw_filter` node, FL/FR in and out | manual `pw-link` |
+| System-wide smart filter (M13) | `ciayn-audio --smart [--preset P]`, normally via `tools/ciayn-routing` | `Audio/Sink` capture stream + playback stream, one link group | WirePlumber; see [system-routing.md](system-routing.md) |
+
+Both modes use the same `StereoBridge`, presets, re-preparation timer and
+ProcessLatency reporting.
+
 ## Components
 
 | Component | Location | Depends on PipeWire |

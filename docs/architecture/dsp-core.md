@@ -1721,8 +1721,14 @@ Unit tests (registered through `ciayn_add_unit_test()`):
   invalid cycles, chunked large cycles, non-finite input, latency
   conversion.
 
-The live PipeWire validation (`tools/pipewire_validation.py`) is not part
-of CTest. It needs a running server; see
+- `ciayn_routing_tool_test` (Python, registered when Python 3 is found) -
+  `tools/ciayn-routing` install/uninstall in a fake HOME (manifest,
+  backups, restore, unrelated files untouched) and graph health analysis
+  on synthetic PipeWire graphs.
+
+The live PipeWire validations (`tools/pipewire_validation.py` for the
+manual filter, `tools/routing_validation.py` for system routing) are not
+part of CTest. It needs a running server; see
 [pipewire-backend.md](pipewire-backend.md).
 
 All tests are deterministic: they count samples rather than sleeping,
@@ -1769,14 +1775,20 @@ for the graph rate and reports the 751-sample DSP latency as
 [pipewire-backend.md](pipewire-backend.md). The mono pass-through
 prototype is kept as a historical test.
 
+Milestone 13 adds opt-in system-wide routing. `ciayn-audio --smart` is a
+WirePlumber 0.5 smart filter that processes ordinary playback on its way
+to the selected output, never becomes the default device, and falls back
+to direct routing when stopped or crashed. It is controlled by
+`tools/ciayn-routing`. See [system-routing.md](system-routing.md).
+
 ## Future extensions
 
 - Parameter units and mapping (dB, frequency, normalized ranges).
 - Other smoothing curves where linear is unsuitable (e.g. exponential).
 - Common processor state reset in the `AudioProcessor` interface.
 - Multichannel DSP modules.
-- PipeWire backend: virtual sink / WirePlumber integration, live
-  parameter changes, seamless rate changes (see
+- PipeWire backend: live parameter changes, seamless rate changes,
+  real-device (Bluetooth) validation of system routing (see
   [pipewire-backend.md](pipewire-backend.md)).
 - FIR Equalizer: real-time band updates with crossfading, and
   partitioned FFT convolution (see "Threading and live updates").
