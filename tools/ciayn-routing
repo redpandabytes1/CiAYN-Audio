@@ -1,0 +1,587 @@
+#!/usr/bin/env python3
+"""ciayn-routing - control CiAYN system-wide audio routing (Milestone 13).
+
+CiAYN runs as a WirePlumber 0.5 *smart filter* (`ciayn-audio --smart`):
+WirePlumber inserts it between applications and the current default output,
+never makes it the default device, and links applications directly to the
+output again when CiAYN stops or crashes. No WirePlumber or PipeWire
+configuration is written by this tool.
+
+Commands
+  status [--json]           Routing state and graph health check.
+  enable [--persistent]     Start routing now. --persistent also starts it at
+                            every login (requires `install`).
+  disable                   Stop routing (and remove login autostart).
+                            Applications return to direct routing.
+  bypass on|off             Keep CiAYN running but let WirePlumber route around
+                            it (filters metadata, not persistent).
+  install [--preset P]      Install the binary and a systemd user unit
+                            (does NOT start or enable anything).
+  uninstall                 Stop, remove installed files, restore backups.
+
+Testing only: `enable --target-sink NAME` restricts the filter to streams
+aimed at sink NAME (filter.smart.target), leaving all other audio untouched.
+
+Options
+  --binary PATH             ciayn-audio to use (default: installed copy, else
+                            the build next to this script).
+  --home DIR                Use DIR instead of $HOME for install/uninstall
+                            (isolated testing); implies --no-systemctl.
+  --no-systemctl            Do not call systemctl.
+
+Never changes the default output device.
+"""
+
+import argparse
+import datetime
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+
+UNIT_NAME = "ciayn-audio.service"
+TRANSIENT_UNIT = "ciayn-audio-routing"
+MAIN_NODE = "ciayn-audio-sink"
+STREAM_NODE = "ciayn-audio-output"
+LINK_GROUP = "ciayn-audio"
+MANIFEST_VERSION = 1
+UNIT_HEADER = "# Installed by ciayn-routing (CiAYN Audio)."
+# ciayn-audio --smart exit status when another instance holds the lock.
+EXIT_ALREADY_RUNNING = 3
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+
+
+# --------------------------------------------------------------------------
+# Paths
+# --------------------------------------------------------------------------
+
+class Paths:
+    def __init__(self, home=None):
+        isolated = home is not None
+        home = os.path.abspath(home) if home else os.path.expanduser("~")
+        env = {} if isolated else os.environ
+        config = env.get("XDG_CONFIG_HOME") or os.path.join(home, ".config")
+        data = env.get("XDG_DATA_HOME") or os.path.join(home, ".local", "share")
+        self.home = home
+        self.unit = os.path.join(config, "systemd", "user", UNIT_NAME)
+        self.lib_dir = os.path.join(home, ".local", "lib", "ciayn-audio")
+        self.binary = os.path.join(self.lib_dir, "ciayn-audio")
+        self.state_dir = os.path.join(data, "ciayn-audio")
+        self.manifest = os.path.join(self.state_dir, "manifest.json")
+
+
+def sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 16), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+# --------------------------------------------------------------------------
+# Install / uninstall (pure file operations, testable in a fake HOME)
+# --------------------------------------------------------------------------
+
+def unit_text(binary, preset):
+    return f"""{UNIT_HEADER} Remove with: ciayn-routing uninstall
+[Unit]
+Description=CiAYN Audio system-wide enhancement (WirePlumber smart filter)
+Documentation=file://{os.path.dirname(SCRIPT_DIR)}/docs/architecture/system-routing.md
+After=pipewire.service wireplumber.service
+Requires=pipewire.service
+# An explicit stop/restart of PipeWire is propagated to CiAYN.
+# WantedBy=pipewire.service (only after `enable --persistent`) starts it with PipeWire.
+PartOf=pipewire.service
+# Give up after 5 failed starts within 60 s (applications stay on direct routing).
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+ExecStart={binary} --smart --preset {preset}
+# While CiAYN is down WirePlumber routes applications directly to the output.
+# A lost PipeWire server makes ciayn-audio exit 1, so it is restarted here.
+Restart=on-failure
+RestartSec=2
+# Exit {EXIT_ALREADY_RUNNING}: another CiAYN instance is running; do not retry.
+RestartPreventExitStatus={EXIT_ALREADY_RUNNING}
+
+[Install]
+WantedBy=pipewire.service
+"""
+
+
+def load_manifest(paths):
+    try:
+        with open(paths.manifest) as f:
+            m = json.load(f)
+        return m if m.get("version") == MANIFEST_VERSION else None
+    except (OSError, ValueError):
+        return None
+
+
+def _write_manifest(paths, manifest):
+    os.makedirs(paths.state_dir, exist_ok=True)
+    tmp = paths.manifest + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(manifest, f, indent=2)
+    os.replace(tmp, paths.manifest)
+
+
+def _is_ours_without_manifest(path, content_bytes):
+    """Recognises a CiAYN file when the manifest is lost: identical content,
+    or a unit file that carries our header line."""
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+    except OSError:
+        return False
+    return data == content_bytes or (path.endswith(".service")
+                                     and data.startswith(UNIT_HEADER.encode()))
+
+
+def _set_aside(path):
+    kept = f"{path}.ciayn-modified"
+    if os.path.lexists(kept):
+        kept += "-" + datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    os.rename(path, kept)
+    return kept
+
+
+def _place(paths, path, content_bytes, mode, manifest, old_entry, log):
+    """Writes path. The manifest is updated before anything is moved, so a
+    backup is always recorded even if a later step fails. The earliest backup
+    of a foreign file is kept across re-installs."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    backup = old_entry.get("backup") if old_entry else None
+    if os.path.lexists(path):
+        if old_entry is not None and old_entry.get("sha256") and os.path.isfile(path) \
+                and sha256(path) == old_entry["sha256"]:
+            pass                                    # our own file, unchanged: overwrite
+        elif old_entry is not None:
+            # A file we installed was edited (or never verified): keep the edit
+            # aside; the original foreign backup (if any) stays the backup.
+            log(f"{path} was modified after installation; kept as {_set_aside(path)}")
+        elif _is_ours_without_manifest(path, content_bytes):
+            log(f"{path} is a CiAYN file from an earlier install; overwriting")
+        else:
+            stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+            backup = f"{path}.ciayn-backup-{stamp}"
+            manifest["files"][path] = {"sha256": None, "backup": backup}
+            _write_manifest(paths, manifest)        # record the backup before moving
+            os.rename(path, backup)
+            log(f"backed up existing {path} -> {backup}")
+    manifest["files"][path] = {"sha256": None, "backup": backup}
+    _write_manifest(paths, manifest)
+    tmp = path + ".ciayn-tmp"
+    with open(tmp, "wb") as f:
+        f.write(content_bytes)
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
+    manifest["files"][path] = {"sha256": sha256(path), "backup": backup}
+    _write_manifest(paths, manifest)
+    log(f"installed {path}")
+
+
+def install(paths, source_binary, preset="neutral", log=print):
+    if not os.path.isfile(source_binary) or not os.access(source_binary, os.X_OK):
+        raise RuntimeError(f"ciayn-audio binary not found or not executable: {source_binary}")
+    old_files = (load_manifest(paths) or {}).get("files", {})
+    manifest = {"version": MANIFEST_VERSION, "preset": preset, "complete": False,
+                "installed": datetime.datetime.now().isoformat(timespec="seconds"),
+                "files": dict(old_files)}
+    with open(source_binary, "rb") as f:
+        binary_bytes = f.read()
+    _place(paths, paths.binary, binary_bytes, 0o755, manifest, old_files.get(paths.binary), log)
+    _place(paths, paths.unit, unit_text(paths.binary, preset).encode(), 0o644, manifest,
+           old_files.get(paths.unit), log)
+    manifest["complete"] = True
+    _write_manifest(paths, manifest)
+    return manifest
+
+
+def wants_link(paths):
+    return os.path.join(os.path.dirname(paths.unit), "pipewire.service.wants", UNIT_NAME)
+
+
+def uninstall(paths, log=print):
+    m = load_manifest(paths)
+    if m is None:
+        log("nothing installed (no manifest)")
+        return False
+    link = wants_link(paths)
+    if os.path.islink(link) and os.path.realpath(link) == os.path.realpath(paths.unit):
+        os.remove(link)
+        log(f"removed autostart link {link}")
+        try:
+            os.rmdir(os.path.dirname(link))
+        except OSError:
+            pass
+    for path, entry in m.get("files", {}).items():
+        if os.path.lexists(path):
+            if entry.get("sha256") and os.path.isfile(path) and sha256(path) == entry["sha256"]:
+                os.remove(path)
+                log(f"removed {path}")
+            else:
+                log(f"{path} was modified after installation (or not verified); "
+                    f"kept as {_set_aside(path)}")
+        if os.path.isfile(path + ".ciayn-tmp"):
+            os.remove(path + ".ciayn-tmp")
+        backup = entry.get("backup")
+        if backup and os.path.lexists(backup) and not os.path.lexists(path):
+            os.rename(backup, path)
+            log(f"restored {backup} -> {path}")
+    os.remove(paths.manifest)
+    for d in (paths.lib_dir, paths.state_dir):
+        try:
+            os.rmdir(d)
+        except OSError:
+            pass
+    return True
+
+
+# --------------------------------------------------------------------------
+# Graph analysis (pure: pw-dump JSON in, report out)
+# --------------------------------------------------------------------------
+
+def analyse_graph(dump):
+    nodes, links, metadata = {}, [], {}
+    for o in dump:
+        t = o.get("type", "")
+        info = o.get("info") or {}
+        if t.endswith(":Node"):
+            nodes[o["id"]] = info.get("props", {})
+        elif t.endswith(":Link"):
+            out_n, in_n = info.get("output-node-id"), info.get("input-node-id")
+            if out_n is not None and in_n is not None:
+                links.append((out_n, in_n))
+        elif t.endswith(":Metadata"):
+            metadata[o.get("props", {}).get("metadata.name")] = o.get("metadata") or []
+
+    def name(i):
+        return nodes.get(i, {}).get("node.name", str(i))
+
+    def cls(i):
+        return nodes.get(i, {}).get("media.class", "")
+
+    main = [i for i, p in nodes.items() if p.get("node.name") == MAIN_NODE
+            and p.get("node.link-group") == LINK_GROUP]
+    stream = [i for i, p in nodes.items() if p.get("node.name") == STREAM_NODE
+              and p.get("node.link-group") == LINK_GROUP]
+    ours = set(main) | set(stream)
+    group_ids = {i for i, p in nodes.items() if p.get("node.link-group") == LINK_GROUP}
+
+    def meta_name(key):
+        for item in metadata.get("default", []):
+            if item.get("subject") == 0 and item.get("key") == key:
+                value = item.get("value")
+                if isinstance(value, str):
+                    try:
+                        value = json.loads(value)
+                    except ValueError:
+                        value = None
+                return value.get("name") if isinstance(value, dict) else None
+        return None
+
+    default_sink = meta_name("default.audio.sink")
+    configured_sink = meta_name("default.configured.audio.sink")
+
+    disabled = False
+    target_override = None
+    for item in metadata.get("filters", []):
+        if item.get("subject") in main and item.get("key") == "filter.smart.disabled":
+            disabled = str(item.get("value")).strip().lower() == "true"
+        if item.get("subject") in main and item.get("key") == "filter.smart.target":
+            target_override = item.get("value")
+
+    unique_links = set(links)
+    inputs = sorted({name(o) for o, i in unique_links if i in main})
+    outputs = sorted({name(i) for o, i in unique_links if o in stream})
+    issues = []
+
+    # Feedback: CiAYN output feeding any CiAYN node.
+    for o, i in unique_links:
+        if o in group_ids and i in group_ids:
+            issues.append(f"feedback link {name(o)} -> {name(i)}")
+    # Output must go to sinks only, and to at most one.
+    for o, i in unique_links:
+        if o in stream and cls(i) != "Audio/Sink":
+            issues.append(f"CiAYN output linked to non-sink {name(i)} ({cls(i)})")
+    if len(outputs) > 1:
+        issues.append("CiAYN output linked to several sinks: " + ", ".join(outputs))
+    # Duplicate playback: a stream linked to CiAYN and directly to a sink too.
+    for s in {o for o, i in unique_links if i in main}:
+        direct = sorted({name(i) for o, i in unique_links
+                         if o == s and i not in ours and cls(i) == "Audio/Sink"})
+        if direct:
+            issues.append(f"duplicate path: {name(s)} -> CiAYN and directly -> "
+                          + ", ".join(direct))
+    recovery = []
+    if default_sink in (MAIN_NODE, STREAM_NODE):
+        issues.append("CiAYN is the default sink (it must never be)")
+    if configured_sink in (MAIN_NODE, STREAM_NODE):
+        issues.append("CiAYN was selected as the default output by the user "
+                      "(this silences audio while CiAYN runs)")
+    if default_sink in (MAIN_NODE, STREAM_NODE) or configured_sink in (MAIN_NODE, STREAM_NODE):
+        physical = sorted((p.get("node.name"), i) for i, p in nodes.items()
+                          if p.get("media.class") == "Audio/Sink" and i not in group_ids
+                          and not str(p.get("node.name", "")).startswith("ciayn-"))
+        for nm, i in physical:
+            recovery.append(f"wpctl set-default {i}    # {nm}")
+        recovery.append("pw-metadata 0 -d default.configured.audio.sink    "
+                        "# or forget the selection: WirePlumber picks the best output")
+    if len(main) > 1 or len(stream) > 1:
+        issues.append("more than one CiAYN filter instance is running")
+    if inputs and not outputs and main:
+        issues.append("applications feed CiAYN but its output is not connected")
+
+    return {
+        "running": bool(main and stream),
+        "main_node_id": main[0] if main else None,
+        "stream_node_id": stream[0] if stream else None,
+        "bypassed": disabled,
+        "target_override": target_override,
+        "default_sink": default_sink,
+        "configured_default_sink": configured_sink,
+        "recovery": recovery,
+        "streams_into_ciayn": inputs,
+        "ciayn_output_to": outputs,
+        "issues": issues,
+        "healthy": not issues,
+    }
+
+
+# --------------------------------------------------------------------------
+# System interaction
+# --------------------------------------------------------------------------
+
+def run(cmd, check=False):
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=20, check=check)
+
+
+def pw_dump():
+    r = run(["pw-dump"])
+    if r.returncode != 0:
+        raise RuntimeError("pw-dump failed: is PipeWire running?")
+    return json.loads(r.stdout or "[]")
+
+
+def unit_state(unit):
+    r = run(["systemctl", "--user", "show", unit, "--property=ActiveState,UnitFileState,LoadState"])
+    props = dict(line.split("=", 1) for line in r.stdout.splitlines() if "=" in line)
+    return props
+
+
+def default_binary(paths):
+    if os.path.isfile(paths.binary):
+        return paths.binary
+    return os.path.join(os.path.dirname(SCRIPT_DIR), "build", "bin", "ciayn-audio")
+
+
+def cmd_status(args, paths):
+    report = analyse_graph(pw_dump())
+    report["installed"] = load_manifest(paths) is not None
+    if not args.no_systemctl:
+        report["service"] = unit_state(UNIT_NAME)
+        report["transient"] = unit_state(TRANSIENT_UNIT + ".service").get("ActiveState")
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        print(f"CiAYN routing:   {'ACTIVE' if report['running'] and not report['bypassed'] else 'bypassed' if report['running'] else 'off'}")
+        print(f"Installed:       {'yes' if report['installed'] else 'no'}")
+        if "service" in report:
+            s = report["service"]
+            print(f"Service:         {s.get('ActiveState', '?')} (autostart: {s.get('UnitFileState', '?')}),"
+                  f" transient: {report['transient']}")
+        print(f"Default output:  {report['default_sink']}  (never changed by CiAYN)")
+        if report["running"]:
+            print(f"Filter nodes:    sink {report['main_node_id']}, output {report['stream_node_id']}")
+            print(f"Into CiAYN:      {', '.join(report['streams_into_ciayn']) or '(no streams)'}")
+            print(f"CiAYN output ->  {', '.join(report['ciayn_output_to']) or '(not linked)'}")
+        print("Graph check:     " + ("OK" if report["healthy"] else "PROBLEMS"))
+        for issue in report["issues"]:
+            print("  - " + issue)
+        print_default_warning(report)
+    return 0 if report["healthy"] else 1
+
+
+def print_default_warning(report, stream=None):
+    stream = stream or sys.stdout
+    if not report.get("recovery"):
+        return
+    print("\nWARNING: \"CiAYN Audio Enhancer\" is selected as the default output device.\n"
+          "It is a filter, not a device: its output cannot be routed to itself, so audio\n"
+          "is silent while CiAYN runs. Select your real output again, for example:", file=stream)
+    for line in report["recovery"]:
+        print("    " + line, file=stream)
+    print("(or choose the device in your sound settings; stopping CiAYN also restores audio)",
+          file=stream)
+
+
+def active(unit):
+    return unit_state(unit).get("ActiveState") in ("active", "activating", "reloading")
+
+
+def cmd_enable(args, paths):
+    installed = load_manifest(paths) is not None
+    if args.persistent and not installed:
+        print("--persistent requires `ciayn-routing install` first.", file=sys.stderr)
+        return 2
+    if installed and args.target_sink:
+        print("--target-sink is for testing with the transient unit only.", file=sys.stderr)
+        return 2
+    # Single instance: never start a second smart filter.
+    installed_active = active(UNIT_NAME)
+    transient_active = active(TRANSIENT_UNIT + ".service")
+    own = installed_active if installed else transient_active
+    other = transient_active if installed else installed_active
+    if other:
+        print("Another CiAYN routing unit is already running ("
+              + (TRANSIENT_UNIT if installed else UNIT_NAME)
+              + "). Run `ciayn-routing disable` first.", file=sys.stderr)
+        return 1
+    if own and not args.persistent:
+        print("CiAYN routing is already running.")
+        return 0
+    report = analyse_graph(pw_dump())
+    if report["main_node_id"] is not None and not own:
+        print("A ciayn-audio smart filter is already running outside systemd "
+              f"(node {report['main_node_id']}). Stop it first.", file=sys.stderr)
+        return 1
+    print_default_warning(report, sys.stderr)
+    if installed:
+        cmd = ["systemctl", "--user", "enable", "--now", UNIT_NAME] if args.persistent \
+            else ["systemctl", "--user", "start", UNIT_NAME]
+    else:
+        binary = args.binary or default_binary(paths)
+        if not os.access(binary, os.X_OK):
+            print(f"ciayn-audio not found: {binary}", file=sys.stderr)
+            return 2
+        cmd = ["systemd-run", "--user", f"--unit={TRANSIENT_UNIT}", "--collect",
+               "--property=Restart=on-failure", "--property=RestartSec=2",
+               f"--property=RestartPreventExitStatus={EXIT_ALREADY_RUNNING}",
+               "--property=StartLimitIntervalSec=60", "--property=StartLimitBurst=5",
+               binary, "--smart", "--preset", args.preset]
+        if args.target_sink:
+            cmd += ["--smart-target", json.dumps({"node.name": args.target_sink})]
+    r = run(cmd)
+    if r.returncode != 0:
+        print(r.stderr.strip(), file=sys.stderr)
+        return 1
+    set_bypass(False, quiet=True)
+    print("CiAYN routing enabled" + (" (starts at login)" if args.persistent else " (until disabled or logout)")
+          + ". The default output device was not changed.")
+    return 0
+
+
+def cmd_disable(args, paths):
+    rc = 0
+    try:
+        old_main = analyse_graph(pw_dump())["main_node_id"]
+    except RuntimeError:
+        old_main = None
+    if load_manifest(paths) is not None:
+        rc |= run(["systemctl", "--user", "disable", "--now", UNIT_NAME]).returncode
+    if unit_state(TRANSIENT_UNIT + ".service").get("ActiveState") in ("active", "activating"):
+        rc |= run(["systemctl", "--user", "stop", TRANSIENT_UNIT + ".service"]).returncode
+    # Runtime bypass: PipeWire drops filters metadata with the node; clear any
+    # leftover entry afterwards (not before, which would briefly re-route
+    # applications through CiAYN), unless the id now belongs to another node.
+    if old_main is not None:
+        try:
+            g = pw_dump()
+            reused = any(o.get("id") == old_main and str(o.get("type", "")).endswith(":Node")
+                         for o in g)
+            stale = any(o.get("props", {}).get("metadata.name") == "filters"
+                        and any(i.get("subject") == old_main for i in o.get("metadata") or [])
+                        for o in g if str(o.get("type", "")).endswith(":Metadata"))
+            if stale and not reused:
+                run(["pw-metadata", "-n", "filters", "-d", str(old_main), "filter.smart.disabled"])
+        except RuntimeError:
+            pass
+    print("CiAYN routing disabled; applications are routed directly to the output.")
+    return 1 if rc else 0
+
+
+def set_bypass(on, quiet=False):
+    report = analyse_graph(pw_dump())
+    main = report["main_node_id"]
+    if main is None:
+        if not quiet:
+            print("CiAYN is not running.", file=sys.stderr)
+        return 1
+    if on:
+        r = run(["pw-metadata", "-n", "filters", str(main), "filter.smart.disabled", "true",
+                 "Spa:String:JSON"])
+    else:
+        r = run(["pw-metadata", "-n", "filters", "-d", str(main), "filter.smart.disabled"])
+    if r.returncode != 0:
+        if not quiet:
+            print(r.stderr.strip(), file=sys.stderr)
+        return 1
+    if not quiet:
+        print("CiAYN bypassed (applications routed directly)." if on else "CiAYN bypass removed.")
+    return 0
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="ciayn-routing", description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--home")
+    parser.add_argument("--no-systemctl", action="store_true")
+    parser.add_argument("--binary")
+    sub = parser.add_subparsers(dest="command", required=True)
+    p = sub.add_parser("status")
+    p.add_argument("--json", action="store_true")
+    p = sub.add_parser("enable")
+    p.add_argument("--persistent", action="store_true")
+    p.add_argument("--preset", default="neutral", choices=["neutral", "demo"])
+    p.add_argument("--target-sink", help=argparse.SUPPRESS)   # testing: restrict to one sink
+    sub.add_parser("disable")
+    p = sub.add_parser("bypass")
+    p.add_argument("state", choices=["on", "off"])
+    p = sub.add_parser("install")
+    p.add_argument("--preset", default="neutral", choices=["neutral", "demo"])
+    sub.add_parser("uninstall")
+    args = parser.parse_args(argv)
+
+    paths = Paths(args.home)
+    if args.home:
+        args.no_systemctl = True
+
+    try:
+        if args.command == "status":
+            return cmd_status(args, paths)
+        if args.command in ("enable", "disable") and args.no_systemctl:
+            print(f"`{args.command}` needs systemctl.", file=sys.stderr)
+            return 2
+        if args.command == "enable":
+            return cmd_enable(args, paths)
+        if args.command == "disable":
+            return cmd_disable(args, paths)
+        if args.command == "bypass":
+            return set_bypass(args.state == "on")
+        if args.command == "install":
+            source = args.binary or os.path.join(os.path.dirname(SCRIPT_DIR), "build", "bin", "ciayn-audio")
+            install(paths, source, args.preset)
+            if not args.no_systemctl:
+                run(["systemctl", "--user", "daemon-reload"])
+            print("Installed. Nothing was started; run `ciayn-routing enable [--persistent]`.")
+            return 0
+        if args.command == "uninstall":
+            if not args.no_systemctl and load_manifest(paths) is not None:
+                run(["systemctl", "--user", "disable", "--now", UNIT_NAME])
+            uninstall(paths)
+            if not args.no_systemctl:
+                run(["systemctl", "--user", "daemon-reload"])
+            return 0
+    except RuntimeError as e:
+        print(str(e), file=sys.stderr)
+        return 1
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

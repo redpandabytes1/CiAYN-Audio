@@ -14,6 +14,9 @@
 
 #include <ciayn/backend/stereo_bridge.hpp>
 
+#include "instance_lock.hpp"
+#include "smart_filter.hpp"
+
 #include <pipewire/filter.h>
 #include <pipewire/pipewire.h>
 
@@ -280,13 +283,21 @@ void print_counters(const StereoBridge& bridge)
 
 void print_usage(const char* program)
 {
-    std::printf("Usage: %s [--preset neutral|demo]\n"
+    std::printf("Usage: %s [--preset neutral|demo] [--smart [--smart-target JSON]]\n"
                 "\n"
                 "  --preset neutral  Transparent processing: flat FIR (511-sample delay at\n"
                 "                    1023 taps), clarity/surround/reverb off, limiter at\n"
                 "                    -1 dBFS. This is the default.\n"
                 "  --preset demo     Moderate settings that activate all five effects.\n"
-                "  --help            Show this help.\n",
+                "  --smart           Run as a WirePlumber smart filter (system-wide routing):\n"
+                "                    applications without an explicit target are processed\n"
+                "                    and sent to the default output. Without --smart, the\n"
+                "                    manually routed M12 filter is created.\n"
+                "  --smart-target J  (testing) Restrict the smart filter to the sink matching\n"
+                "                    the JSON object J, e.g. '{ \"node.name\": \"my-sink\" }'.\n"
+                "  --help            Show this help.\n"
+                "\n"
+                "System-wide routing is normally controlled with tools/ciayn-routing.\n",
                 program);
 }
 
@@ -298,8 +309,18 @@ int main(int argc, char* argv[])
     std::setvbuf(stdout, nullptr, _IOLBF, 0);
 
     App app;
+    bool smart = false;
+    const char* smart_target = nullptr;
 
     for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--smart") == 0) {
+            smart = true;
+            continue;
+        }
+        if (std::strcmp(argv[i], "--smart-target") == 0 && i + 1 < argc && argv[i + 1][0] == '{') {
+            smart_target = argv[++i];
+            continue;
+        }
         if (std::strcmp(argv[i], "--help") == 0) {
             print_usage(argv[0]);
             return 0;
@@ -312,6 +333,35 @@ int main(int argc, char* argv[])
         std::fprintf(stderr, "Invalid argument: %s\n\n", argv[i]);
         print_usage(argv[0]);
         return 2;
+    }
+
+    if (smart_target != nullptr && !smart) {
+        std::fprintf(stderr, "--smart-target requires --smart\n\n");
+        print_usage(argv[0]);
+        return 2;
+    }
+
+    if (smart) {
+        // Single instance: a second smart filter would make routing undefined.
+        ciayn::app::InstanceLock lock;
+        switch (lock.acquire()) {
+        case ciayn::app::InstanceLock::Result::acquired:
+            break;
+        case ciayn::app::InstanceLock::Result::held_elsewhere:
+            std::fprintf(stderr,
+                         "[CiAYN] Another ciayn-audio --smart instance is already running "
+                         "(lock %s). Not starting a second one.\n",
+                         lock.path().c_str());
+            return ciayn::app::InstanceLock::kAlreadyRunningExitCode;
+        case ciayn::app::InstanceLock::Result::error:
+            std::fprintf(stderr, "[CiAYN] Cannot open the instance lock %s.\n",
+                         lock.path().c_str());
+            return 1;
+        }
+        pw_init(&argc, &argv);
+        const int status = ciayn::app::run_smart_filter(app.preset, smart_target);
+        pw_deinit();
+        return status;
     }
 
     // All DSP memory is allocated here, before any audio callback.

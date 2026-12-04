@@ -145,6 +145,8 @@ if(CIAYN_BUILD_PIPEWIRE)
 
     add_executable(ciayn-audio
         apps/ciayn_pipewire/main.cpp
+        apps/ciayn_pipewire/smart_filter.cpp
+        apps/ciayn_pipewire/instance_lock.cpp
     )
 
     target_link_libraries(ciayn-audio
@@ -239,4 +241,16 @@ if(BUILD_TESTING)
         PRIVATE
             ciayn_backend
     )
+
+    # Routing control tool (install/uninstall in a fake HOME, graph checks).
+    find_package(Python3 COMPONENTS Interpreter)
+
+    if(Python3_Interpreter_FOUND)
+        add_test(
+            NAME ciayn_routing_tool_test
+            COMMAND Python3::Interpreter -I
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/ciayn_routing_test.py
+                ${CMAKE_CURRENT_SOURCE_DIR}/tools/ciayn-routing
+        )
+    endif()
 endif()
