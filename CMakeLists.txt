@@ -62,6 +62,8 @@ add_library(ciayn_dsp_core STATIC
     src/dsp/reverb_analysis.cpp
     src/dsp/stereo_reverb.cpp
     src/dsp/clarity_enhancer.cpp
+    src/dsp/audio_processor_chain.cpp
+    src/dsp/effect_chain.cpp
 )
 
 target_include_directories(ciayn_dsp_core
@@ -185,5 +187,13 @@ if(BUILD_TESTING)
 
     ciayn_add_unit_test(ciayn_clarity_enhancer_test
         tests/unit/clarity_enhancer_test.cpp
+    )
+
+    ciayn_add_unit_test(ciayn_audio_processor_chain_test
+        tests/unit/audio_processor_chain_test.cpp
+    )
+
+    ciayn_add_unit_test(ciayn_effect_chain_test
+        tests/unit/effect_chain_test.cpp
     )
 endif()

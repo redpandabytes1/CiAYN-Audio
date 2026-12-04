@@ -1455,6 +1455,202 @@ single-machine measurements.
 - No claims about perceived clarity or listening quality. Results come
   from synthetic signals only.
 
+## Processing Chain (v1)
+
+Headers: `include/ciayn/dsp/audio_processor_chain.hpp`,
+`include/ciayn/dsp/effect_chain.hpp`.
+Sources: `src/dsp/audio_processor_chain.cpp`, `src/dsp/effect_chain.cpp`.
+
+The chain is made of two pieces:
+
+- **`AudioProcessorChain`**: a generic, reusable, fixed-capacity,
+  non-owning chain. It is itself an `AudioProcessor`, so it follows the
+  standard `prepare()` / `accepts()` / `process()` contract and can be
+  nested.
+- **`EffectChain`**: owns one instance of each of the five effects and
+  wires them into the default order. This is the class an application or
+  backend uses.
+
+No effect was modified to build the chain.
+
+### Default signal flow
+
+    input ─► [entry: non-finite → 0] ─► FIR Equalizer ─► Clarity Enhancer
+          ─► Differential Surround ─► Stereo Reverb ─► Master Limiter ─► output
+
+Why this order:
+
+1. **FIR Equalizer first.** It applies tonal correction to the source
+   before anything adaptive, so the Clarity detector measures the
+   corrected spectrum.
+2. **Clarity Enhancer on the dry signal.** Reverb tails and width changes
+   don't confuse its masking detector, and the reverb receives the
+   enhanced signal.
+3. **Differential Surround before the reverb.** It widens only the dry
+   stereo image. The reverb's own decorrelated tail is not run through the
+   side all-pass and width gain again; the reverb has its own
+   `stereo_width`.
+4. **Stereo Reverb.** It adds ambience to the finished dry signal.
+5. **Master Limiter last.** EQ boosts, clarity (up to +6 dB / +4 dB),
+   width 2 and the reverb's wet sum can all raise peaks. Only the final
+   stage can guarantee the sample-peak ceiling. `EffectChain` fixes this
+   order; it is not configurable in v1.
+
+### Ownership
+
+- `EffectChain` owns the five effects as members. They are declared
+  before the internal `AudioProcessorChain`, which stores non-owning
+  pointers to them.
+- `EffectChain` is non-copyable and non-movable, like every
+  `AudioProcessor`.
+- `AudioProcessorChain` stores up to `max_stages` = 8 stages in a
+  `std::array`. Each stage is a processor pointer, a name, a bypass flag,
+  and three function pointers (reset, latency, error text).
+- `add_stage<T>()` creates those function pointers at compile time
+  (`if constexpr` + `requires`). A type without `reset()`,
+  `latency_samples()` or `last_error()` gets a no-op, 0 or `"none"`. There
+  is no heap storage, no virtual wrapper, and no change to the effect
+  classes.
+- `add_stage()` fails if the chain is prepared, full, or already contains
+  that processor. Stages must outlive the chain.
+
+### Lifecycle
+
+All lifecycle calls run on the control thread while processing is
+stopped:
+
+1. **Configure** the effects through the typed accessors
+   (`equalizer()`, `clarity()`, `surround()`, `reverb()`, `limiter()`)
+   and their `set_config()`.
+2. **Set bypass:** `set_bypassed(EffectStage, bool)` and
+   `set_global_bypass(bool)`.
+3. **`prepare(sample_rate, max_frames)`.** Every stage is prepared in
+   order with the same arguments.
+   - On the first failure the chain stays unprepared, `accepts()` returns
+     false, `last_error()` is `stage_failed`, and `failed_stage()` names
+     the effect.
+   - `status(stage).error` gives that effect's own error text, for
+     example "sample rate invalid" from Clarity at 16 kHz.
+   - Later stages are not prepared.
+   - Recovery: fix the configuration and call `prepare()` again.
+4. **Audio thread:** `accepts(block)` once per block, then
+   `process(block)`. Every stage was prepared with the chain's sample rate
+   and maximum block size, so the chain's `accepts()` implies each stage's.
+5. **Shutdown or reconfiguration:** stop processing, change
+   configuration, and `prepare()` again. `reset()` clears all state
+   without reconfiguring.
+
+Do not call `prepare()` on an individual effect: always prepare the
+chain.
+
+The supported sample rate is the intersection of all five effects,
+**22.05–192 kHz**: Clarity needs at least 22.05 kHz and the Reverb at
+most 192 kHz. Outside that range the responsible stage fails and reports
+the error.
+
+**Defaults.** Every effect uses its own defaults except the reverb, whose
+wet level is set to 0 so the default chain adds no ambience. The default
+chain is therefore:
+
+- a flat 1023-tap FIR (a pure 511-sample delay; measured error 0);
+- clarity, surround and reverb in exact bypass;
+- the limiter at −1 dBFS with 5 ms lookahead.
+
+### Bypass semantics
+
+- **Stage bypass.** The stage is skipped. Its state is frozen: not
+  advanced and not reset. The signal passes unchanged. Re-enabling it
+  resumes exactly the frozen state, which may include an old reverb tail
+  or FIR history. Use `reset_stage(stage)` for a clean restart of one
+  effect.
+- **Global bypass.** `process()` returns at once. The buffers are
+  untouched (even non-finite samples pass through), no stage advances,
+  and the limiter's ceiling guarantee does **not** apply.
+- **`reset()`** resets every stage, bypassed ones included. Afterwards
+  the output is bit-identical to a freshly prepared chain.
+- **No live bypass changes (v1).** Bypass flags and global bypass are
+  plain control-thread state. They may be changed only while the audio
+  callback is not running. Live switching, and click-free crossfaded
+  bypass, are not supported in v1. The "block-2 bypass" integration test
+  is sequential and offline: processing stops, the flag changes, then
+  processing resumes.
+
+### Latency
+
+    latency_samples() = Σ over non-bypassed stages of stage latency   (0 under global bypass)
+
+| Stage | Latency |
+|---|---|
+| FIR Equalizer | (taps − 1)/2 (511 at the default 1023 taps) |
+| Master Limiter | round(lookahead_ms · fs / 1000) (240 at 5 ms, 48 kHz) |
+| Clarity, Surround, Reverb | 0 (reverb pre-delay affects only the wet path) |
+
+- The default chain at 48 kHz has 751 samples (15.6 ms) of latency.
+- `stage_latency(stage)` reports a stage's latency regardless of bypass.
+- No delay compensation is inserted for bypassed stages, so bypassing the
+  FIR or limiter changes the chain latency. The host must re-query it
+  after any (stopped) bypass change.
+
+### Processing and real-time safety
+
+`process()` does the following:
+
+1. Returns at once under global bypass.
+2. Replaces non-finite input samples by 0, once at chain entry. The FIR
+   Equalizer does not sanitise its own input, and one NaN would otherwise
+   produce up to `taps` non-finite FIR outputs.
+3. Runs each non-bypassed stage in order on the same planar stereo block,
+   in place.
+
+There is no allocation, lock, I/O or logging. Histories persist across
+blocks. Output is bit-identical for any block partitioning (tested with
+sizes 1 … 512) and bit-identical to running the five standalone effects
+in the same order.
+
+Tested behaviour:
+
+- Non-finite input gives output bit-identical to processing zeros.
+- ±FLT_MAX and 1e30 inputs give finite output within the ceiling.
+- A 5 s hot programme (EQ +12 dB, clarity at maximum, width 2, reverb
+  wet 1) never exceeded the −0.3 dB ceiling: the peak was exactly the
+  ceiling, 0.966051.
+
+### Performance
+
+Intel Core i5-13450HX, GCC 16, `-O3 -DNDEBUG`, 256-frame blocks, net of
+test-signal generation. The "full" chain uses EQ with 2 bands, clarity
+0.8, width 1.4 / depth 0.5, reverb wet 0.3 and the default limiter.
+
+| Stage (ns per stereo frame) | 48 kHz | 96 kHz | 192 kHz |
+|---|---|---|---|
+| FIR Equalizer (1023 taps) | ~163 | ~157 | ~157 |
+| Clarity Enhancer | ~39 | ~40 | ~40 |
+| Differential Surround | ~10 | ~10 | ~10 |
+| Stereo Reverb | ~49 | ~50 | ~50 |
+| Master Limiter | ~11 | ~12 | ~12 |
+| **Full chain** | **~274** | **~274** | **~274** |
+| Share of one core | **~1.3 %** | **~2.6 %** | **~5.3 %** |
+| Default chain (EQ + limiter active) | ~170 | ~170 | ~170 |
+| Global bypass | ~0 | ~0 | ~0 |
+
+- The chain itself adds no measurable cost over the sum of its stages.
+- The **FIR Equalizer dominates (about 58 %)**, followed by the Reverb
+  (about 18 %) and Clarity (about 14 %). The FIR costs the same whether or
+  not bands are configured. Partitioned FFT convolution is the listed
+  future optimisation.
+- These are single-machine measurements, not guarantees.
+
+### Future extensibility
+
+- Live, click-free bypass with crossfades and atomic flags, and live
+  parameter changes (see each effect's limitations).
+- Optional latency compensation for bypassed stages, so latency stays
+  constant.
+- User-configurable order (keeping the limiter last), and more stage
+  types (up to 8 per `AudioProcessorChain`; chains can be nested).
+- Backend integration: the PipeWire filter adapter calling
+  `accepts()` / `process()`.
+
 ## Build configuration
 
 The DSP core is the CMake static library `ciayn_dsp_core` (headers in
@@ -1502,6 +1698,16 @@ Unit tests (registered through `ciayn_add_unit_test()`):
   stereo linking and symmetry, mono/side compatibility, block
   independence, reset, non-finite and extreme input, flush, long-run
   stability.
+- `ciayn_audio_processor_chain_test` - generic chain: empty chain,
+  capacity, duplicates, order, optional-member detection, preparation
+  failure and recovery, stage/global bypass, latency, reset, reset_stage,
+  entry sanitisation, contract.
+- `ciayn_effect_chain_test` - five-effect chain: default order and
+  latency, bit-exact equivalence with standalone effects, order
+  sensitivity, per-stage bypass, sequential bypass transitions, global
+  bypass, reset, latency arithmetic, rate/block validation, failure
+  recovery, irregular blocks, non-finite/extreme input, ceiling
+  compliance.
 
 All tests are deterministic: they count samples rather than sleeping,
 and compare numbers with explicit tolerances. Performance is measured
@@ -1531,12 +1737,15 @@ Milestone 09 added the Stereo Reverb v1 (the fourth mandatory effect):
 early reflections plus an 8-line Hadamard FDN with RT60 and damping
 design, and a non-real-time RT60 estimator.
 
-Milestone 10 adds CiAYN Clarity v1 (the fifth mandatory effect): an
+Milestone 10 added CiAYN Clarity v1 (the fifth mandatory effect): an
 adaptive, stereo-linked presence/detail enhancer controlled by low-mid
 masking.
 
-All five mandatory effects are now implemented,
-and the PipeWire filter prototype does not yet use the DSP core.
+Milestone 11 adds the processing chain: a generic fixed-capacity
+`AudioProcessorChain` and the `EffectChain` that runs all five effects in
+the default order, with the Master Limiter last.
+
+The PipeWire filter prototype does not yet use the DSP core.
 
 ## Future extensions
 
