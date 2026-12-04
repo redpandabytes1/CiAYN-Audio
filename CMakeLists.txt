@@ -54,17 +54,22 @@ endfunction()
 # Independent DSP core
 # ------------------------------------------
 
-add_library(ciayn_dsp_core INTERFACE)
+add_library(ciayn_dsp_core STATIC
+    src/dsp/fir_design.cpp
+    src/dsp/fir_equalizer.cpp
+)
 
 target_include_directories(ciayn_dsp_core
-    INTERFACE
+    PUBLIC
         ${CMAKE_CURRENT_SOURCE_DIR}/include
 )
 
 target_compile_features(ciayn_dsp_core
-    INTERFACE
+    PUBLIC
         cxx_std_20
 )
+
+ciayn_enable_warnings(ciayn_dsp_core)
 
 # ------------------------------------------
 # PipeWire backend prototypes (optional)
@@ -151,5 +156,13 @@ if(BUILD_TESTING)
 
     ciayn_add_unit_test(ciayn_gain_processor_test
         tests/unit/gain_processor_test.cpp
+    )
+
+    ciayn_add_unit_test(ciayn_fir_design_test
+        tests/unit/fir_design_test.cpp
+    )
+
+    ciayn_add_unit_test(ciayn_fir_equalizer_test
+        tests/unit/fir_equalizer_test.cpp
     )
 endif()
