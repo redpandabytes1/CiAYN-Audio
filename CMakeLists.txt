@@ -119,23 +119,37 @@ endif()
 # ------------------------------------------
 
 if(BUILD_TESTING)
-    add_executable(ciayn_dsp_core_test
+    function(ciayn_add_unit_test name source)
+        add_executable(${name}
+            ${source}
+        )
+
+        target_link_libraries(${name}
+            PRIVATE
+                ciayn_dsp_core
+        )
+
+        ciayn_enable_warnings(${name})
+
+        set_target_properties(${name} PROPERTIES
+            RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
+        )
+
+        add_test(
+            NAME ${name}
+            COMMAND ${name}
+        )
+    endfunction()
+
+    ciayn_add_unit_test(ciayn_dsp_core_test
         tests/unit/dsp_core_test.cpp
     )
 
-    target_link_libraries(ciayn_dsp_core_test
-        PRIVATE
-            ciayn_dsp_core
+    ciayn_add_unit_test(ciayn_linear_smoother_test
+        tests/unit/linear_smoother_test.cpp
     )
 
-    ciayn_enable_warnings(ciayn_dsp_core_test)
-
-    set_target_properties(ciayn_dsp_core_test PROPERTIES
-        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
-    )
-
-    add_test(
-        NAME ciayn_dsp_core_test
-        COMMAND ciayn_dsp_core_test
+    ciayn_add_unit_test(ciayn_gain_processor_test
+        tests/unit/gain_processor_test.cpp
     )
 endif()
