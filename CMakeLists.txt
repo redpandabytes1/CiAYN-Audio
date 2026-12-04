@@ -82,6 +82,22 @@ ciayn_enable_warnings(ciayn_dsp_core)
 # PipeWire backend prototypes (optional)
 # ------------------------------------------
 
+# ------------------------------------------
+# PipeWire-independent backend bridge
+# (built in every configuration so it is unit-tested everywhere)
+# ------------------------------------------
+
+add_library(ciayn_backend STATIC
+    src/backend/stereo_bridge.cpp
+)
+
+target_link_libraries(ciayn_backend
+    PUBLIC
+        ciayn_dsp_core
+)
+
+ciayn_enable_warnings(ciayn_backend)
+
 if(CIAYN_BUILD_PIPEWIRE)
     find_package(PkgConfig REQUIRED)
 
@@ -122,6 +138,24 @@ if(CIAYN_BUILD_PIPEWIRE)
     ciayn_enable_warnings(ciayn_pw_filter)
 
     set_target_properties(ciayn_pw_filter PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
+    )
+
+    # CiAYN Audio application: native stereo pw_filter + EffectChain
+
+    add_executable(ciayn-audio
+        apps/ciayn_pipewire/main.cpp
+    )
+
+    target_link_libraries(ciayn-audio
+        PRIVATE
+            ciayn_backend
+            PkgConfig::PIPEWIRE
+    )
+
+    ciayn_enable_warnings(ciayn-audio)
+
+    set_target_properties(ciayn-audio PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
     )
 endif()
@@ -195,5 +229,14 @@ if(BUILD_TESTING)
 
     ciayn_add_unit_test(ciayn_effect_chain_test
         tests/unit/effect_chain_test.cpp
+    )
+
+    ciayn_add_unit_test(ciayn_stereo_bridge_test
+        tests/unit/stereo_bridge_test.cpp
+    )
+
+    target_link_libraries(ciayn_stereo_bridge_test
+        PRIVATE
+            ciayn_backend
     )
 endif()

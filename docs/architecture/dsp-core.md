@@ -1648,8 +1648,9 @@ test-signal generation. The "full" chain uses EQ with 2 bands, clarity
   constant.
 - User-configurable order (keeping the limiter last), and more stage
   types (up to 8 per `AudioProcessorChain`; chains can be nested).
-- Backend integration: the PipeWire filter adapter calling
-  `accepts()` / `process()`.
+- Backend integration: done in Milestone 12. The native PipeWire filter
+  `ciayn-audio` drives the EffectChain through `StereoBridge`; see
+  [pipewire-backend.md](pipewire-backend.md).
 
 ## Build configuration
 
@@ -1658,9 +1659,14 @@ The DSP core is the CMake static library `ciayn_dsp_core` (headers in
 third-party dependencies. The project's warning flags apply to its
 sources.
 
-The PipeWire prototypes are controlled by `CIAYN_BUILD_PIPEWIRE`
-(default `ON` on Linux, `OFF` elsewhere). With it `OFF`, the DSP core
-and its tests build without PipeWire:
+The PipeWire-independent backend bridge is the static library
+`ciayn_backend` (`src/backend/`), which links `ciayn_dsp_core`. It is
+built and tested in every configuration.
+
+The PipeWire executables (the historical probes and the `ciayn-audio`
+application) are controlled by `CIAYN_BUILD_PIPEWIRE` (default `ON` on
+Linux, `OFF` elsewhere). With it `OFF`, the DSP core, the backend bridge
+and all tests build without PipeWire:
 
 ```sh
 cmake -S . -B build-dsp -G Ninja -DCIAYN_BUILD_PIPEWIRE=OFF
@@ -1708,6 +1714,16 @@ Unit tests (registered through `ciayn_add_unit_test()`):
   bypass, reset, latency arithmetic, rate/block validation, failure
   recovery, irregular blocks, non-finite/extreme input, ceiling
   compliance.
+- `ciayn_stereo_bridge_test` - PipeWire buffer bridge (no server):
+  presets, channel mapping, equivalence with a direct EffectChain,
+  missing/short inputs, missing/undersized outputs, not-ready and
+  rate-mismatch silence, re-preparation and quiescence, shutdown latch,
+  invalid cycles, chunked large cycles, non-finite input, latency
+  conversion.
+
+The live PipeWire validation (`tools/pipewire_validation.py`) is not part
+of CTest. It needs a running server; see
+[pipewire-backend.md](pipewire-backend.md).
 
 All tests are deterministic: they count samples rather than sleeping,
 and compare numbers with explicit tolerances. Performance is measured
@@ -1745,7 +1761,13 @@ Milestone 11 adds the processing chain: a generic fixed-capacity
 `AudioProcessorChain` and the `EffectChain` that runs all five effects in
 the default order, with the Master Limiter last.
 
-The PipeWire filter prototype does not yet use the DSP core.
+Milestone 12 connects the chain to PipeWire. `ciayn-audio` is a native
+stereo `pw_filter` (FL/FR in and out) that processes every graph cycle
+through the EffectChain. It prepares the chain off the real-time thread
+for the graph rate and reports the 751-sample DSP latency as
+`SPA_PARAM_ProcessLatency`. Routing is manual. See
+[pipewire-backend.md](pipewire-backend.md). The mono pass-through
+prototype is kept as a historical test.
 
 ## Future extensions
 
@@ -1753,7 +1775,9 @@ The PipeWire filter prototype does not yet use the DSP core.
 - Other smoothing curves where linear is unsuitable (e.g. exponential).
 - Common processor state reset in the `AudioProcessor` interface.
 - Multichannel DSP modules.
-- PipeWire stereo-port adapter using the validation contract.
+- PipeWire backend: virtual sink / WirePlumber integration, live
+  parameter changes, seamless rate changes (see
+  [pipewire-backend.md](pipewire-backend.md)).
 - FIR Equalizer: real-time band updates with crossfading, and
   partitioned FFT convolution (see "Threading and live updates").
 - Differential Surround: live width (smoothed) and depth (crossfaded
