@@ -31,3 +31,7 @@ CTestTestfile.cmake
 .DS_Store
 Thumbs.db
 EOF
+
+# Python cache files
+__pycache__/
+*.py[cod]
