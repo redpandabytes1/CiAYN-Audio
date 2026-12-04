@@ -12,20 +12,35 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 include(CTest)
 
-find_package(PkgConfig REQUIRED)
+# ------------------------------------------
+# Build options
+# ------------------------------------------
 
-pkg_check_modules(PIPEWIRE
-    REQUIRED
-    IMPORTED_TARGET
-    libpipewire-0.3
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    set(CIAYN_BUILD_PIPEWIRE_DEFAULT ON)
+else()
+    set(CIAYN_BUILD_PIPEWIRE_DEFAULT OFF)
+endif()
+
+option(CIAYN_BUILD_PIPEWIRE
+    "Build the native PipeWire backend prototypes (Linux only)"
+    ${CIAYN_BUILD_PIPEWIRE_DEFAULT}
 )
+
+message(STATUS "CiAYN: PipeWire backend: ${CIAYN_BUILD_PIPEWIRE}")
 
 # ------------------------------------------
 # Common compiler warnings
 # ------------------------------------------
 
 function(ciayn_enable_warnings target)
-    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    if(MSVC)
+        target_compile_options(${target}
+            PRIVATE
+                /W4
+                /permissive-
+        )
+    elseif(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
         target_compile_options(${target}
             PRIVATE
                 -Wall
@@ -52,42 +67,52 @@ target_compile_features(ciayn_dsp_core
 )
 
 # ------------------------------------------
-# Original PipeWire version probe
+# PipeWire backend prototypes (optional)
 # ------------------------------------------
 
-add_executable(ciayn_pipewire_probe
-    apps/pipewire_probe/main.cpp
-)
+if(CIAYN_BUILD_PIPEWIRE)
+    find_package(PkgConfig REQUIRED)
 
-target_link_libraries(ciayn_pipewire_probe
-    PRIVATE
-        PkgConfig::PIPEWIRE
-)
+    pkg_check_modules(PIPEWIRE
+        REQUIRED
+        IMPORTED_TARGET
+        libpipewire-0.3
+    )
 
-ciayn_enable_warnings(ciayn_pipewire_probe)
+    # Original PipeWire version probe
 
-set_target_properties(ciayn_pipewire_probe PROPERTIES
-    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
-)
+    add_executable(ciayn_pipewire_probe
+        apps/pipewire_probe/main.cpp
+    )
 
-# ------------------------------------------
-# Native PipeWire filter
-# ------------------------------------------
+    target_link_libraries(ciayn_pipewire_probe
+        PRIVATE
+            PkgConfig::PIPEWIRE
+    )
 
-add_executable(ciayn_pw_filter
-    apps/pipewire_probe/pw_filter_probe.cpp
-)
+    ciayn_enable_warnings(ciayn_pipewire_probe)
 
-target_link_libraries(ciayn_pw_filter
-    PRIVATE
-        PkgConfig::PIPEWIRE
-)
+    set_target_properties(ciayn_pipewire_probe PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
+    )
 
-ciayn_enable_warnings(ciayn_pw_filter)
+    # Native PipeWire filter
 
-set_target_properties(ciayn_pw_filter PROPERTIES
-    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
-)
+    add_executable(ciayn_pw_filter
+        apps/pipewire_probe/pw_filter_probe.cpp
+    )
+
+    target_link_libraries(ciayn_pw_filter
+        PRIVATE
+            PkgConfig::PIPEWIRE
+    )
+
+    ciayn_enable_warnings(ciayn_pw_filter)
+
+    set_target_properties(ciayn_pw_filter PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
+    )
+endif()
 
 # ------------------------------------------
 # DSP core tests
