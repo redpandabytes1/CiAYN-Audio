@@ -18,6 +18,10 @@ struct AppData {
 
     Port* input_port = nullptr;
     Port* output_port = nullptr;
+
+    // Set by on_state_changed() on PW_FILTER_STATE_ERROR.
+    // Written and read only on the main loop thread.
+    bool had_error = false;
 };
 
 // Real-time processing callback.
@@ -76,12 +80,12 @@ static void on_process(
 // Called when the PipeWire filter changes state.
 // This callback runs on the main loop, not the RT process callback.
 static void on_state_changed(
-    void* /*userdata*/,
-    enum pw_filter_state old_state,
+    void* userdata,
+    [[maybe_unused]] enum pw_filter_state old_state,
     enum pw_filter_state state,
     const char* error)
 {
-    (void)old_state;
+    auto* data = static_cast<AppData*>(userdata);
 
     if (state == PW_FILTER_STATE_ERROR) {
         std::fprintf(
@@ -89,6 +93,11 @@ static void on_state_changed(
             "[CiAYN] PipeWire filter error: %s\n",
             error != nullptr ? error : "Unknown error"
         );
+
+        // A filter in the error state will not recover on its own:
+        // stop the main loop so main() can clean up and exit non-zero.
+        data->had_error = true;
+        pw_main_loop_quit(data->loop);
         return;
     }
 
@@ -99,11 +108,18 @@ static void on_state_changed(
 }
 
 // PipeWire filter events.
-static const pw_filter_events filter_events = {
-    .version = PW_VERSION_FILTER_EVENTS,
-    .state_changed = on_state_changed,
-    .process = on_process
-};
+// Value-initialise every member (unused callbacks become nullptr),
+// then set only the ones we handle. Evaluated at compile time.
+static constexpr pw_filter_events make_filter_events()
+{
+    pw_filter_events events{};
+    events.version = PW_VERSION_FILTER_EVENTS;
+    events.state_changed = on_state_changed;
+    events.process = on_process;
+    return events;
+}
+
+static constexpr pw_filter_events filter_events = make_filter_events();
 
 // Handle Ctrl+C and termination signals.
 static void on_signal(void* userdata, int signal_number)
@@ -256,6 +272,14 @@ int main(int argc, char* argv[])
     pw_main_loop_destroy(data.loop);
 
     pw_deinit();
+
+    if (data.had_error) {
+        std::fprintf(
+            stderr,
+            "[CiAYN] Exiting after PipeWire filter error.\n"
+        );
+        return 1;
+    }
 
     return 0;
 }
