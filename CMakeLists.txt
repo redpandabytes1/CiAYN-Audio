@@ -61,6 +61,7 @@ add_library(ciayn_dsp_core STATIC
     src/dsp/differential_surround.cpp
     src/dsp/reverb_analysis.cpp
     src/dsp/stereo_reverb.cpp
+    src/dsp/clarity_enhancer.cpp
 )
 
 target_include_directories(ciayn_dsp_core
@@ -180,5 +181,9 @@ if(BUILD_TESTING)
 
     ciayn_add_unit_test(ciayn_stereo_reverb_test
         tests/unit/stereo_reverb_test.cpp
+    )
+
+    ciayn_add_unit_test(ciayn_clarity_enhancer_test
+        tests/unit/clarity_enhancer_test.cpp
     )
 endif()

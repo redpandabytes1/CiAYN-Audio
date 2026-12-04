@@ -1210,6 +1210,251 @@ single-machine measurements, not guarantees.
   compensation.
 - Results come from synthetic signals; there is no perceptual evaluation.
 
+## CiAYN Clarity (v1)
+
+Header: `include/ciayn/dsp/clarity_enhancer.hpp`.
+Source: `src/dsp/clarity_enhancer.cpp`.
+
+An independently designed, adaptive spectral clarity enhancer. It is an
+`AudioProcessor` that boosts the presence and detail regions by an amount
+that depends on how strongly low-mid energy dominates them. No
+third-party or proprietary code, coefficients or algorithms are used.
+
+### Architecture
+
+    x_L ─┬─ BP_low ──┐                      (detector only)
+         ├─ BP_pres ─┼──► linked band energies E_low, E_pres, E_det
+         └─ BP_det ──┘        │
+    x_R ─┬─ BP_low ──┘        ▼
+         ├─ BP_pres          masking ratios M_p, M_d (dB)
+         └─ BP_det            │
+                              ▼
+                       targets T_p, T_d ──► attack/release ──► c_p, c_d
+                                                                │
+    y_ch = x_ch + G_p · BP_pres(x_ch) + G_d · BP_det(x_ch)  ◄───┘
+           G = intensity · c · (10^(boost_dB/20) − 1)        (same G for L and R)
+
+### Configuration
+
+| Field | Range | Default | Error |
+|---|---|---|---|
+| `intensity` | 0 – 1 | 0 | `intensity_invalid` |
+| `presence_boost_db` | 0 – 6 | 3 | `presence_invalid` |
+| `detail_boost_db` | 0 – 4 | 1.5 | `detail_invalid` |
+| `masking_sensitivity` | 0 – 1 | 0.5 | `sensitivity_invalid` |
+| `attack_ms` | 1 – 100 | 10 | `attack_invalid` |
+| `release_ms` | 20 – 1000 | 150 | `release_invalid` |
+
+- Every value must be finite and inside its closed range.
+- `set_config()` validates and stores; the next successful `prepare()`
+  applies it. There are no live parameter changes.
+- `prepare()` requires 22.05 kHz ≤ fs ≤ 384 kHz
+  (`sample_rate_invalid` otherwise).
+- Intensity 0 (the default), or both boosts at 0 dB, is an **exact
+  bypass**: the buffers are untouched and `is_bypassed()` is true.
+
+### Filters and frequency ranges
+
+Each channel has its own histories for three RBJ constant-0-dB-peak
+band-pass biquads, in transposed direct form II with double state:
+
+    BP(z) = b0 (1 − z⁻²) / (1 + a1 z⁻¹ + a2 z⁻²)
+    α = sin ω₀ / (2Q),  b0 = α/(1+α),  a1 = −2 cos ω₀ /(1+α),  a2 = (1−α)/(1+α)
+
+| Band | Edges | Centre √(f1 f2) | Q = f0/(f2 − f1) | Role |
+|---|---|---|---|---|
+| Low-mid | 200 – 1500 Hz | 548 Hz | 0.42 | masking detector only |
+| Presence | 1.5 – 5 kHz | 2739 Hz | 0.78 | detector and enhancement |
+| Detail | 5 kHz – min(12 kHz, 0.45 fs) | 7746 Hz | 1.11 | detector and enhancement |
+
+At 22.05 kHz the detail band narrows to 5–9.92 kHz (centre 7044 Hz,
+Q 1.43). Every band centre lies below 0.45 fs at every supported rate.
+
+**Stability.** The poles have radius √((1 − α)/(1 + α)) < 1 for every
+0 < ω₀ < π (checked numerically at 22.05–384 kHz).
+
+**Never attenuates.** The analog prototype BP(s) = 1/(1 + jQ(ω − 1/ω))
+satisfies Re BP = |BP|² ≥ 0, and the bilinear transform preserves this.
+So for any fixed non-negative gains:
+
+    |1 + G_p BP_p + G_d BP_d| ≥ 1 + G_p |BP_p|² + G_d |BP_d|² ≥ 1
+
+- The effect boosts only; no frequency is cut.
+- DC and Nyquist pass with gain exactly 1 (BP has zeros there).
+- The gain at a band centre is 1 + G, i.e. 20 log10(1 + G) dB.
+- Tested at 513 frequencies × 4 gain sets × 3 sample rates (minimum
+  |H| = 1.000000000000000). DC and Nyquist-rate inputs settle to their
+  input values within 1e-6.
+
+### Masking detector and control equation
+
+Stereo-linked: one detector serves both channels.
+
+1. **Band power:** p_b = ½(u_b,L² + u_b,R²) for each band b.
+2. **Smoothed energy:** E_b ← E_b + β(p_b − E_b), with
+   β = 1 − exp(−1/(τ_E fs)) and a fixed τ_E = 10 ms. This removes the 2f
+   ripple of band-limited power.
+3. **Masking ratios**, with ε = 1e-10 (−100 dB) so that silence is well
+   defined:
+
+       M_p = 10 log10((E_low + ε)/(E_pres + ε))
+       M_d = 10 log10((E_low + ε)/(E_det + ε))
+
+4. **Targets:**
+
+       T_x = clamp((M_x − θ(s)) / Δ, 0, 1),   θ(s) = 6 − 18 s dB,   Δ = 18 dB
+
+   θ is 6, −3 and −12 dB for sensitivity 0, 0.5 and 1.
+5. **Attack/release** (§ below) gives the controls c_p and c_d.
+6. **Gains:** G_p = intensity · c_p · (10^(presence_boost_db/20) − 1),
+   and likewise G_d with detail_boost_db.
+
+**Bounded sensitivity.** The fixed 18 dB span limits the slope to
+|dT/dM| ≤ 1/18 per dB, so a 1 dB detector change moves the target by at
+most 0.056. The target is clamped, so the gain can never exceed the
+configured boost.
+
+**Calibration note (deviation from the approved plan).** The plan used
+θ(s) = 12 − 18 s. Measurement showed that the second-order presence
+band-pass leaks enough low-mid energy that even a pure 400 Hz masker
+gives only M_p ≈ 14 dB. With the planned threshold, full presence
+control would have been unreachable at default sensitivity: dull noise
+gave c_p = 0.14 and pink noise 0.03. The constant was therefore lowered
+by 6 dB; the equation form and span are unchanged.
+
+Measured masking and steady controls (48 kHz, default sensitivity,
+deterministic noise):
+
+| Signal | M_p | M_d | c_p | c_d |
+|---|---|---|---|---|
+| Dull (one-pole low-passed) | 4.3 dB | 10.3 dB | 0.48 | 0.78 |
+| Pink (≈ −3 dB/oct) | 3.0 dB | 5.0 dB | 0.35 | 0.46 |
+| White | −3.8 dB | −6.0 dB | 0.00 | 0.00 |
+| Bright (+6 dB/oct) | −8.5 dB | −14.5 dB | 0.00 | 0.00 |
+| 400 Hz tone + quiet 3 kHz probe | 14.3 dB | — | 0.97 | 1.00 |
+
+Sensitivity 0 vs 1 on pink noise gives c_p 0.00 vs 0.85.
+
+### Attack and release
+
+    c ← c + α (T − c),   α = α_att if T > c else α_rel,   α = 1 − exp(−1/(τ fs))
+
+- **Attack** sets how fast enhancement rises when masking appears.
+  **Release** sets how fast it falls when masking goes away.
+- The control is a one-pole output updated every sample, so the gains
+  change continuously and never step.
+- The control stays within [0, 1].
+- The 10 ms detector smoothing adds a short extra delay.
+
+Measured 63 % times (bright noise → 400 Hz masker → bright noise):
+
+| Attack | Measured rise | Release | Measured fall |
+|---|---|---|---|
+| 5 ms | 11.1 ms | 50 ms | 68.2 ms |
+| 20 ms | 27.2 ms | 150 ms | 167.4 ms |
+| 50 ms | 57.2 ms | 500 ms | 517.0 ms |
+
+`LinearSmoother` is not used. It ramps linearly towards a target set
+from a control thread, whereas this control is computed on the audio
+thread every sample and needs asymmetric exponential smoothing. It
+remains the intended tool for future live user parameters.
+
+### Stereo linking
+
+Both channels feed one detector, which is symmetric in L and R, and both
+use the same gains. Tested consequences:
+
+- L-only and R-only content give identical controls and mirrored output.
+- Swapping L and R swaps the outputs bit-exactly.
+- Mono input gives bit-exact mono output.
+- Side-only input (R = −L) stays side-only.
+- Because the gain is common, an off-centre source is never panned by
+  unequal gains.
+
+### Adaptive clarity vs static equalisation
+
+A static EQ (for example a fixed presence peak or treble shelf) applies
+the same gain at a frequency whatever the programme. Here the gain at a
+given frequency depends on the measured spectral balance. The same quiet
+3 kHz probe at intensity 1 and default settings gets:
+
+| Context | 3 kHz gain |
+|---|---|
+| Strong 400 Hz low-mid masker | +3.00 dB |
+| Bright (high-passed) noise | 0.00 dB |
+| Probe alone | +0.05 dB |
+
+Under full masking the measured gains equal the static response with the
+current gains, within 0.05 dB (+3.12 dB at 2739 Hz, +2.09 dB at 7746 Hz).
+The processing is linear-time-varying: a static peaking EQ whose gain is
+steered by the detector, never a fixed curve.
+
+### Robustness and real-time safety
+
+- All state lives in fixed-size arrays (12 biquad states, 3 energies,
+  2 controls), so there is no heap allocation at all.
+- `process()` has no locks, I/O, logging or exceptions, and works on
+  local copies of the state.
+- Output is bit-identical for any block partitioning.
+- **Non-finite input** is replaced by 0 before any filter. Outputs,
+  filter states and controls are bit-identical to processing zeros, so
+  nothing is poisoned. In exact bypass, non-finite input passes through
+  untouched.
+- **Saturation.** Outputs are saturated at ±FLT_MAX, so ±FLT_MAX and
+  1e30 inputs give finite output.
+- **Gain bound.** The worst-case static gain is 1 + G_p + G_d ≤ 2.58
+  (6 dB + 4 dB at full control). Over 30 s of full-scale mixed content
+  at maximum settings, the peak was 1.39 for an input bounded by 0.9,
+  with no energy drift (0.04 dB).
+- **Denormals.** Biquad states and energies below 1e-30 are flushed to
+  0. After content stops, the output reaches exact zero (last nonzero
+  sample 6 ms after the end) with no subnormal outputs.
+- `reset()` restores fresh behaviour bit-exactly. Latency is 0.
+
+### Computational cost
+
+Per stereo frame:
+
+| Stage | Work |
+|---|---|
+| Biquads | 6 × (4 multiplications, 3 additions, 2 flush compares) |
+| Energies | 3 × (4 multiplications, 3 additions) |
+| Masking ratios | 2 divisions, 2 `log10` |
+| Targets and controls | 2 clamps, 2 compares, 4 multiply-adds |
+| Output | 4 multiply-adds, 2 saturations |
+
+That is about 90 arithmetic operations plus 2 `log10`. Memory is fixed
+and small (under 300 bytes of state).
+
+Measured (Intel Core i5-13450HX, GCC 16, `-O3 -DNDEBUG`, 256-frame
+blocks, net of signal generation):
+
+| Setting | Time per stereo frame | Share of one core |
+|---|---|---|
+| Active, 48 kHz | ~41 ns | ~0.20 % |
+| Active, 192 kHz | ~41 ns | ~0.78 % |
+| Bypass | ~0 ns | — |
+
+The two `log10` calls are a large share of the cost. These are
+single-machine measurements.
+
+### Limitations (v1)
+
+- The masking measure is a simple energy ratio between fixed bands. It
+  is not a psychoacoustic masking model (no critical bands, no
+  level-dependent spreading), and there is no look-ahead.
+- Second-order band-pass skirts overlap, so a pure low-mid tone reaches
+  only about 14–17 dB of presence masking. The constants were calibrated
+  for this (see the calibration note).
+- Fixed band edges; the detail band is narrower below 26.7 kHz.
+- Boost only: up to +6 dB presence and +4 dB detail. Peak protection is
+  the Master Limiter's job.
+- Gain modulation follows the programme. Fast attack/release settings
+  can modulate audibly; this has not been evaluated perceptually.
+- No live parameter changes.
+- No claims about perceived clarity or listening quality. Results come
+  from synthetic signals only.
+
 ## Build configuration
 
 The DSP core is the CMake static library `ciayn_dsp_core` (headers in
@@ -1250,6 +1495,13 @@ Unit tests (registered through `ciayn_add_unit_test()`):
   broadband decay versus design, damping, room size, stereo correlation
   and symmetry, block independence, reset, non-finite and extreme input,
   long-run stability.
+- `ciayn_clarity_enhancer_test` - ClarityEnhancer configuration and
+  sample-rate limits, exact bypass, never-attenuate property, DC/Nyquist,
+  band enhancement versus analytic response, context-dependent gain (not a
+  fixed shelf), spectral-balance adaptation, sensitivity, attack/release,
+  stereo linking and symmetry, mono/side compatibility, block
+  independence, reset, non-finite and extreme input, flush, long-run
+  stability.
 
 All tests are deterministic: they count samples rather than sleeping,
 and compare numbers with explicit tolerances. Performance is measured
@@ -1275,11 +1527,15 @@ stereo-linked lookahead sample-peak limiter.
 Milestone 08 added Differential Surround v1 (the third mandatory effect):
 Mid/Side width control and all-pass phase dispersion of the side signal.
 
-Milestone 09 adds the Stereo Reverb v1 (the fourth mandatory effect):
+Milestone 09 added the Stereo Reverb v1 (the fourth mandatory effect):
 early reflections plus an 8-line Hadamard FDN with RT60 and damping
 design, and a non-real-time RT60 estimator.
 
-The remaining mandatory effect (clarity enhancement) is not implemented yet,
+Milestone 10 adds CiAYN Clarity v1 (the fifth mandatory effect): an
+adaptive, stereo-linked presence/detail enhancer controlled by low-mid
+masking.
+
+All five mandatory effects are now implemented,
 and the PipeWire filter prototype does not yet use the DSP core.
 
 ## Future extensions
@@ -1296,7 +1552,8 @@ and the PipeWire filter prototype does not yet use the DSP core.
 - Stereo Reverb: live parameters (crossfaded re-preparation), higher-order
   or shelving absorption filters for per-band T60, delay modulation,
   diffusion all-passes, optional wet-level compensation.
-- Clarity enhancement.
+- Clarity: live parameters, higher-order or critical-band detectors,
+  look-ahead detection, cheaper log approximation.
 - Master Limiter: true-peak (oversampled) detection, a guarantee-preserving
   attack ramp, live parameter changes, block-minimum metering.
 
