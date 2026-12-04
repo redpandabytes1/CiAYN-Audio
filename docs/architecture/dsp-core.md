@@ -863,6 +863,353 @@ These are single-machine measurements, not guarantees.
   perceptual or listening evaluation.
 - Width > 1 can raise peaks; it relies on a downstream limiter.
 
+## Stereo Reverb (v1)
+
+Headers: `include/ciayn/dsp/stereo_reverb.hpp`,
+`include/ciayn/dsp/reverb_analysis.hpp`.
+Sources: `src/dsp/stereo_reverb.cpp`, `src/dsp/reverb_analysis.cpp`.
+
+An original hybrid stereo algorithmic reverb, implemented as an
+`AudioProcessor`. It has a pre-delay, a 12-tap-per-channel early-reflection
+(ER) network and an 8-line feedback delay network (FDN) for the late tail.
+No third-party or proprietary reverb code is used.
+
+### Configuration
+
+| Field | Range | Default | Error |
+|---|---|---|---|
+| `room_size` | 0.5 – 2.0 | 1.0 | `room_size_invalid` |
+| `decay_time_seconds` (T60) | 0.2 – 12 | 2.0 | `decay_invalid` |
+| `damping_frequency_hz` (f_d) | 500 – 20000 | 6000 | `damping_invalid` |
+| `pre_delay_ms` | 0 – 100 | 15 | `pre_delay_invalid` |
+| `wet` | 0 – 1 | 0.25 | `wet_invalid` |
+| `dry` | 0 – 1 | 1.0 | `dry_invalid` |
+| `stereo_width` | 0 – 2 | 1.0 | `width_invalid` |
+
+Every value must be finite and inside its closed range. `set_config()`
+validates and stores; the configuration is applied only by the next
+successful `prepare()`. There is no live replacement.
+
+`prepare()` additionally checks, in this order:
+
+1. 8 kHz ≤ fs ≤ 192 kHz, else `sample_rate_invalid`.
+2. f_d < 0.45 fs, else `damping_above_limit`. The value is rejected, not
+   clamped. So the default 6 kHz needs fs > 13.3 kHz (it fails at
+   8–12 kHz), and 20 kHz needs fs > 44.44 kHz (it fails at 44.1 kHz).
+3. Delay memory ≤ 4 MiB, else `memory_limit_exceeded`. This is defensive:
+   the worst valid configuration needs 0.86 MiB.
+
+### Signal flow (per stereo frame, arithmetic in double)
+
+1. **Sanitise.** Non-finite input samples become 0. The rest of the frame
+   behaves exactly as if the sample were 0 (tested bit-exactly).
+2. **Pre-delay / ER ring.** Write x into a stereo float ring. The
+   pre-delayed input is u = x[n − P], with P = round(pre_delay_ms · fs / 1000).
+3. **Early reflections.** 12 taps per output channel, read at n − P − D_k:
+
+   | k | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 |
+   |---|---|---|---|---|---|---|---|---|---|---|---|---|
+   | L τ (ms) | 3.1 | 7.3 | 11.2 | 14.9 | 19.7 | 23.3 | 28.1 | 32.9 | 37.4 | 42.6 | 47.9 | 52.7 |
+   | R τ (ms) | 4.3 | 8.1 | 12.6 | 16.4 | 20.8 | 25.0 | 29.6 | 34.2 | 39.1 | 44.0 | 49.4 | 53.9 |
+
+   - D_k = max(1, round(room_size · τ_k · fs / 1000)).
+   - Gains: a_k = sign_k · κ · 0.88^k, with
+     sign = (+,−,+,+,−,+,−,−,+,−,+,−). κ ≈ 0.344 makes Σ a_k² = 0.5 for each
+     output channel.
+   - Both channels use the same gains, so ER energy is exactly mirrored.
+   - Taps 2, 5, 8 and 11 read the *opposite* input channel (stereo
+     distribution); the other 8 read the same side.
+   - L and R tap times differ, so mono input gives different early
+     patterns in each channel.
+4. **FDN** (N = 8): see below.
+5. **Wet width and mix.**
+   - W = ER + late.
+   - M = ½(W_L + W_R), S = ½(W_L − W_R) · stereo_width.
+   - y_L = dry · x_L + wet · (M + S), y_R = dry · x_R + wet · (M − S).
+   - Each output is saturated to ±FLT_MAX before the float conversion.
+6. **Bypass paths.**
+   - wet = 0 and dry = 1: exact bypass. The buffers are untouched, so
+     non-finite input also passes through untouched.
+   - wet = 0 otherwise: y = dry · x (sanitised), and no reverb state is
+     advanced.
+
+### Feedback delay network
+
+    s_i[n] = w_i[n − m_i]                          delay-line outputs
+    q_i[n] = (1 − a_i) s_i[n] + a_i q_i[n − 1]     one-pole damping
+    f      = H · (g_1 q_1, …, g_8 q_8)ᵀ            feedback mix
+    w_i[n] = f_i + bL_i u_L[n] + bR_i u_R[n]       line writes
+    late_L = Σ cL_i s_i,   late_R = Σ cR_i s_i     stereo decode
+
+In the z-domain, with D = diag(z^−m_i), G = diag(g_i),
+Λ = diag((1 − a_i)/(1 − a_i z⁻¹)):
+
+    s(z) = D(z) [ H G Λ(z) s(z) + b_L U_L(z) + b_R U_R(z) ]
+
+**Feedback matrix.** H = H₈/√8, where H₈ is the Sylvester Hadamard matrix,
+(H₈)_jk = (−1)^popcount(j AND k):
+
+    + + + + + + + +
+    + − + − + − + −
+    + + − − + + − −
+    + − − + + − − +
+    + + + + − − − −
+    + − + − − + − +
+    + + − − − − + +
+    + − − + − + + −
+
+H is symmetric and orthogonal (HᵀH = I), and every entry has magnitude
+1/√8, so each line feeds every line equally. It is evaluated as a fast
+Walsh–Hadamard transform (24 additions/subtractions). The 1/√8 factor is
+folded into g_i.
+
+**Delay lengths.**
+- Base values at room_size 1: 29.7, 37.1, 41.1, 43.7, 47.9, 53.3, 59.9,
+  67.1 ms.
+- m_i = next prime ≥ max(round(room · base_i · fs/1000), m_{i−1} + 1).
+- The lengths are distinct, increasing primes, so they are pairwise
+  coprime (no common periodicities). This is tested for 12 rate/room
+  combinations.
+- At 48 kHz and room 1, Σm_i = 18,270 samples.
+
+**Stereo injection and decoding.** Each vector is σ/√8 (unit norm), with
+these sign patterns:
+
+| Vector | Signs |
+|---|---|
+| b_L | (+,+,+,+,+,−,+,−) |
+| b_R | (+,+,−,−,+,−,−,+) |
+| c_L | (+,+,+,+,+,+,−,−) |
+| c_R | (+,−,+,−,+,−,−,+) |
+
+- b_L ⊥ b_R and c_L ⊥ c_R.
+- Neither injection vector is a Hadamard column. After one pass through
+  H, the left and right inputs therefore excite two *disjoint* sets of
+  four lines.
+
+### Stability
+
+The loop operator is T(z) = H G Λ(z) D(z). On the unit circle:
+
+- ‖H‖₂ = 1 (orthogonal);
+- |z^−m| = 1;
+- for 0 ≤ a < 1, the one-pole gain is at most 1, with the maximum at DC:
+  |(1 − a)/(1 − a e^{−jω})| ≤ (1 − a)/(1 − a) = 1.
+
+Hence ‖T‖_∞ ≤ max_i g_i < 1, and by the small-gain theorem
+(I − T)⁻¹ is stable for every valid configuration.
+
+- **Worst case:** room 0.5 and T60 = 12 s give max g_i = 0.99149
+  (measured), at least 0.85 % loss per loop pass.
+- **Finite precision.** Storing line samples as float adds a relative
+  rounding error of at most 2⁻²⁴ ≈ 6·10⁻⁸, far below that margin.
+  Saturation and the denormal flush only reduce magnitudes.
+- **Measured.** At the worst-case configuration, 60 s of full-scale noise
+  stays bounded (peak 8.4; energy in 40–60 s equals 20–40 s within
+  0.003 dB). After the input stops, the energy falls every second for 20 s.
+
+### RT60 and feedback gains
+
+    g_i = 10^(−3 m_i / (fs · T60))
+
+- This is g_i = γ^{m_i}, with per-sample factor γ = 10^(−3/(fs·T60)).
+  Substituting z → z/γ maps the gain-scaled FDN onto the lossless one
+  (G = I, Λ = I).
+- The lossless FDN's poles all lie on |z| = 1 because H is orthogonal.
+- So without damping every pole lies on |z| = γ, and every mode decays by
+  60 dB in exactly T60 seconds (proportional loss, Jot).
+- With damping this holds exactly only at DC, where Λ = 1.
+- RT60 does not depend on room_size, because g_i compensates for m_i.
+
+### Damping
+
+`damping_frequency_hz` is defined as the frequency at which the
+**designed** decay time is T60/2.
+
+- Each line solves |L_i(e^{jω_d})| = g_i. Squaring gives
+  A a² − 2B a + A = 0, with A = 1 − g_i² and B = 1 − g_i² cos ω_d.
+- The root in [0, 1) is a_i = A / (B + √(B² − A²)), a form that is
+  numerically stable as g → 1.
+
+Designed decay time of line i at frequency f:
+
+    T_i(f) = T60 / (1 + ln|L_i(f)| / ln g_i)
+
+- T_i(0) = T60 and T_i(f_d) = T60/2 for every line (tested to 1e-9).
+- Above f_d the decay keeps shortening, down to its value at Nyquist,
+  where |L| = (1 − a)/(1 + a).
+- Lines with different m_i have slightly different a_i, so away from 0
+  and f_d their T_i(f) differ slightly. The tests compare measurements
+  with the range over all lines.
+- A one-pole filter has a gentle 6 dB/octave slope, so damping also
+  shortens the decay somewhat *below* f_d.
+
+### Measuring the decay (`estimate_rt60`)
+
+`estimate_rt60` is a non-real-time analysis utility that allocates; the
+audio path never calls it.
+
+1. Energy h²[n] = h_L² + h_R² of the wet-only impulse response,
+   optionally band-filtered (the tests use an RBJ constant-0 dB-peak
+   band-pass, Q 1.4, about one octave).
+2. Schroeder backward integration E[n] = Σ_{k≥n} h²[k], in dB relative
+   to E[0].
+3. A least-squares line over −5 … −35 dB (T30), extrapolated:
+   T60 = −60 / (slope_dB_per_sample · fs). The result reports r².
+
+The impulse response is 2·T60 + 0.5 s long, so integration-truncation
+error is negligible. The estimator recovers synthetic exponential decays
+to a relative error below 10⁻⁶.
+
+Measured at 48 kHz, room 1:
+
+| Configured | Damping | Broadband T30 | 250 Hz | 1 kHz | 8 kHz |
+|---|---|---|---|---|---|
+| T60 0.5 s | 20 kHz | 0.390 s | 0.513 s | 0.481 s | — |
+| T60 2 s | 20 kHz | 1.698 s | 1.992 s | 1.966 s | 1.587 s |
+| T60 5 s | 20 kHz | 4.321 s | 4.983 s | 4.917 s | — |
+| T60 2 s | 6 kHz (default) | — | 1.980 s | — | 1.059 s |
+| T60 2 s | 2 kHz | — | — | — | 0.502 s |
+
+What the measurements show:
+
+- **Low and mid bands** match the design within 5 % (250 Hz within 3 % of
+  T60).
+- **8 kHz at the defaults** (1.059 s) lies within 1 % of the upper end of
+  the designed band range (0.554 – 1.051 s).
+- **Broadband T30 is shorter than the configured T60** (by 13–22 %),
+  even with 20 kHz damping. The broadband energy decay mixes all bands,
+  and the one-pole filters shorten the upper bands. The configured value
+  is the designed decay at low frequencies, **not** the broadband decay
+  of the output. The tests only assert broadband T30 within
+  0.7–1.0 × T60.
+- The decay is not claimed to equal T60 at every frequency.
+
+### Pre-delay, latency and room size
+
+- `latency_samples()` is 0: the dry path is not delayed.
+- `pre_delay_samples()` (P) delays only the wet path. The first wet
+  sample is at frame P + min(D_0^L, D_0^R), which is 149 frames at 48 kHz
+  and room 1 (tested exactly for P = 0, 15 and 100 ms). The late tail
+  starts at P + m_0.
+- Room size scales both the ER times and the FDN delays (Σm_i ratios
+  0.5 : 1 : 2 within 1 %):
+  - the first reflection arrives later;
+  - mode density Σm_i/fs grows (0.19, 0.38 and 0.76 modes/Hz for room
+    0.5, 1 and 2);
+  - initial echo density per second gets *lower*;
+  - the decay time is unchanged (250 Hz T30 within 1 % across rooms).
+
+### Stereo behaviour (measured, wet-only, deterministic noise)
+
+| Input | Wet L/R correlation | L/R energy |
+|---|---|---|
+| Mono noise (L = R) | 0.042 | 0.16 dB apart |
+| Independent stereo noise | 0.007 | — |
+| Mono noise, stereo_width 2 | −0.57 | — |
+
+- **stereo_width 0** makes the wet signal exactly mono (L == R,
+  bit-exact).
+- **Width 2** amplifies the wet side signal above the mid. That produces
+  *negative* correlation for mono input, which can reduce mono
+  compatibility of the wet signal.
+- **Impulse in L vs impulse in R:** total wet energy differs by 0.07 dB,
+  and the same-side balance is 2.63 dB vs 2.54 dB. The responses are not
+  bit-mirrored, because L and R use different tap times and injection
+  vectors.
+- No claim is made about perceived spaciousness or listening quality.
+
+### Levels
+
+The wet level is not normalised against decay time.
+
+- **ER:** energy is fixed at 0.5 per channel.
+- **Late tail:** for a unit impulse, the energy is roughly
+  fs·T60 / (13.8 · Σm_i). That is about −4 dB at the defaults, about
+  +4 dB at T60 = 12 s and about −14 dB at T60 = 0.2 s (approximate, from
+  the proportional-loss model).
+- **Total:** the default wet-only impulse response energy is 1.96 (L + R)
+  for a unit impulse in both channels.
+
+Peak protection remains the responsibility of the Master Limiter, placed
+after the reverb.
+
+### Real-time safety
+
+- All delay storage (FDN lines and the stereo pre-delay/ER ring) is
+  allocated in `prepare()`, built first and committed on success.
+- `process()` performs no allocation, locking, I/O, logging or
+  exceptions, and relies on the caller's `accepts()` validation.
+- Each block works on local copies of the read/write positions and
+  filter states, written back at the end. Output is bit-identical for any
+  block partitioning (tested with irregular sizes 1 … 512).
+- **Denormals.** Damping states and line writes below 1e-30 are flushed
+  to 0, deterministically per sample. A T60 = 0.2 s tail reaches exact
+  zero (last nonzero sample at 1.89 s) with no subnormal outputs.
+- **Finite output.** Non-finite input is sanitised. Line writes and
+  outputs are saturated at ±FLT_MAX, so ±FLT_MAX and 1e30 inputs give
+  finite output.
+- `reset()` clears all lines, the ring, the damping states and the
+  positions; afterwards the output is bit-identical to a freshly prepared
+  processor.
+
+### Computational and memory cost
+
+Per stereo frame there are about 170 double-precision operations, whatever
+the sample rate or settings (except the bypass paths):
+
+| Stage | Operations |
+|---|---|
+| Early reflections | 24 multiply-adds |
+| Damping | 8 × (2 multiplications, 1 addition, 1 compare) |
+| Feedback gains | 8 multiplications |
+| Hadamard transform | 24 additions/subtractions |
+| Injection | 2 multiplications, 16 multiply-adds by ±1 |
+| Decode | 16 multiply-adds by ±1, 2 multiplications |
+| Line writes | 8 clamps and flushes |
+| Width and mix | about 12 |
+
+Memory traffic per frame is 8 line reads and 8 writes plus 26 ring
+accesses.
+
+Delay memory, in bytes:
+
+    4 · ( Σ m_i  +  2 · (P + D_max + 1) )
+
+The worst case (192 kHz, room 2, pre-delay 100 ms) is
+4 · (145,882 + 2 · 39,899) = **902,720 bytes (0.86 MiB)**, tested exactly.
+Fixed state is under 1 KiB.
+
+Measured (Intel Core i5-13450HX, GCC 16, `-O3 -DNDEBUG`, 256-frame
+blocks, net of test-signal generation; the cost is the same for the
+default and the worst-case configuration):
+
+| Sample rate | Time per stereo frame | Share of one core |
+|---|---|---|
+| 48 kHz | ~51 ns | ~0.25 % |
+| 96 kHz | ~51 ns | ~0.49 % |
+| 192 kHz | ~51 ns | ~0.99 % |
+| Exact bypass | ~0 ns | — |
+
+The pre-implementation estimate of 15–35 ns per frame was optimistic. The
+loop is scalar double precision with conditional ring wrapping. These are
+single-machine measurements, not guarantees.
+
+### Limitations and future work (v1)
+
+- No live parameter changes: stop, `set_config()`, then `prepare()`.
+- First-order damping only (6 dB/octave). There is no separate
+  low-frequency decay control and no per-band T60 design (for example
+  shelving or graphic absorption filters).
+- Broadband decay is shorter than the configured T60 (see above).
+- The FDN has no delay-length modulation, so long, sparse tails can show
+  static modal ringing. The ER pattern is fixed (no diffusion all-passes).
+- Supported rates are 8 kHz–192 kHz, and the damping frequency must be
+  below 0.45 fs.
+- Wet level grows with decay time. There is no automatic gain
+  compensation.
+- Results come from synthetic signals; there is no perceptual evaluation.
+
 ## Build configuration
 
 The DSP core is the CMake static library `ciayn_dsp_core` (headers in
@@ -897,6 +1244,12 @@ Unit tests (registered through `ciayn_add_unit_test()`):
   width, mono compatibility and mono-sum preservation, all-pass magnitude
   and stability, depth-dependent phase dispersion, correlation against
   theory, symmetry, block independence, reset, finite output.
+- `ciayn_stereo_reverb_test` - StereoReverb configuration and sample-rate
+  limits, memory bound, delay/gain/damping design, exact dry bypass,
+  pre-delay onset, tail flush, wet/dry mixing, RT60 estimator, band and
+  broadband decay versus design, damping, room size, stereo correlation
+  and symmetry, block independence, reset, non-finite and extreme input,
+  long-run stability.
 
 All tests are deterministic: they count samples rather than sleeping,
 and compare numbers with explicit tolerances. Performance is measured
@@ -919,10 +1272,14 @@ effects), with configuration changes only while processing is stopped.
 Milestone 07 added the Master Limiter v1 (the second mandatory effect): a
 stereo-linked lookahead sample-peak limiter.
 
-Milestone 08 adds Differential Surround v1 (the third mandatory effect):
+Milestone 08 added Differential Surround v1 (the third mandatory effect):
 Mid/Side width control and all-pass phase dispersion of the side signal.
 
-The remaining two mandatory effects are not implemented yet,
+Milestone 09 adds the Stereo Reverb v1 (the fourth mandatory effect):
+early reflections plus an 8-line Hadamard FDN with RT60 and damping
+design, and a non-real-time RT60 estimator.
+
+The remaining mandatory effect (clarity enhancement) is not implemented yet,
 and the PipeWire filter prototype does not yet use the DSP core.
 
 ## Future extensions
@@ -936,7 +1293,9 @@ and the PipeWire filter prototype does not yet use the DSP core.
   partitioned FFT convolution (see "Threading and live updates").
 - Differential Surround: live width (smoothed) and depth (crossfaded
   coefficients), frequency-dependent width, opt-in mono decorrelation.
-- Reverberation.
+- Stereo Reverb: live parameters (crossfaded re-preparation), higher-order
+  or shelving absorption filters for per-band T60, delay modulation,
+  diffusion all-passes, optional wet-level compensation.
 - Clarity enhancement.
 - Master Limiter: true-peak (oversampled) detection, a guarantee-preserving
   attack ramp, live parameter changes, block-minimum metering.

@@ -59,6 +59,8 @@ add_library(ciayn_dsp_core STATIC
     src/dsp/fir_equalizer.cpp
     src/dsp/master_limiter.cpp
     src/dsp/differential_surround.cpp
+    src/dsp/reverb_analysis.cpp
+    src/dsp/stereo_reverb.cpp
 )
 
 target_include_directories(ciayn_dsp_core
@@ -174,5 +176,9 @@ if(BUILD_TESTING)
 
     ciayn_add_unit_test(ciayn_differential_surround_test
         tests/unit/differential_surround_test.cpp
+    )
+
+    ciayn_add_unit_test(ciayn_stereo_reverb_test
+        tests/unit/stereo_reverb_test.cpp
     )
 endif()
