@@ -652,6 +652,217 @@ O(1)); the per-insertion worst case still applies to individual frames.
 - `metered_gain()` reports the end-of-block value only.
 - Non-finite samples are silenced, not concealed or interpolated.
 
+## Differential Surround (v1)
+
+Header: `include/ciayn/dsp/differential_surround.hpp`.
+Source: `src/dsp/differential_surround.cpp`.
+
+An original Mid/Side stereo spatial processor, implemented as an
+`AudioProcessor`. It changes the level and the phase structure of the
+*existing* stereo difference signal. It never touches the mid (mono)
+component.
+
+### Configuration
+
+| Parameter | Default | Range | Meaning |
+|---|---|---|---|
+| `width` | 1.0 | 0 .. 2 | side gain: 0 = mono, 1 = unchanged, 2 = side doubled |
+| `depth` | 0.0 | 0 .. 1 | phase dispersion of the side signal: 0 = none |
+
+Values must be finite. `set_config()` (and the constructor) validate and
+store; the configuration is applied only by the next successful
+`prepare()`, never while processing. At the defaults the processor is an
+**exact bypass**: `process()` returns without touching the buffers.
+
+### Mid/Side mathematics
+
+Per frame, in double precision:
+
+    M  = 0.5 (L + R)          S = 0.5 (L - R)
+    S' = width * A(S)          A = 8 all-pass sections (skipped when depth = 0)
+    L_out = M + S'            R_out = M - S'
+
+`M` and `S` are exact in double for float inputs. Because the mid is never
+processed:
+
+    L_out + R_out = 2M = L + R           (exactly, before rounding)
+
+Each output is rounded once to float, so in practice
+
+    |(L_out + R_out) - (L + R)| <= 2^-24 (|L_out| + |R_out|)
+
+The tests check twice this bound over 15 width/depth combinations.
+
+**Mono compatibility.** A mono input (L = R) has S = 0. From a freshly
+prepared or reset state the all-pass network maps 0 to exactly 0, so
+L_out = R_out = L bit for bit for every configuration: no side content is
+synthesised. After stereo content, the network's decaying tail (the
+filtered *past* side signal) continues briefly. In the tests it was
+below 1e-6 within 2000 frames and the output was exactly mono from frame
+1089 (width 1.5, depth 1).
+
+**What v1 does not do.** It processes existing stereo differences only.
+A mono recording stays mono at every setting; v1 does not synthesise
+width or decorrelate mono material.
+
+### All-pass section
+
+Each of the 8 sections is a first-order all-pass in transposed direct
+form II (one state variable):
+
+    H(z) = (c + z^-1) / (1 + c z^-1)
+    y = c x + s,    s <- x - c y
+
+- **Unit magnitude.** For real c, the numerator and denominator have equal
+  magnitude on the unit circle, so |H(e^jw)| = 1 at every frequency.
+  Tested analytically within 1e-12. The processed side impulse response has
+  energy 1 within 1e-6, and the sine gain is 1 within 1e-4.
+- **Stability.** The single pole is at z = -c, so the section is stable
+  exactly when |c| < 1. Coefficients are computed in double and clamped to
+  |c| <= 0.9999, which keeps every pole strictly inside the unit circle
+  even when depth is tiny.
+- **Coefficient from break frequency** (bilinear transform; the phase is
+  -90 degrees at f_b):
+
+      c = (tan(pi f_b / fs) - 1) / (tan(pi f_b / fs) + 1)
+
+  f_b -> 0 gives c -> -1; f_b -> fs/2 gives c -> +1 (identity below
+  Nyquist).
+
+### Depth: phase dispersion without dry/wet mixing
+
+The full-depth break frequencies are log-spaced from 150 Hz to 9 kHz,
+`f_i = 150 * 60^(i/7)` for i = 0..7, each capped at 0.45 fs. At depth d
+each break frequency is interpolated on a log axis between Nyquist and
+its full-depth value:
+
+    f_i(d) = (fs/2) * (f_i / (fs/2))^d
+
+- d = 0: the network is bypassed exactly.
+- Small d: every break frequency sits near Nyquist, so the network is
+  close to identity in the audio band (less than 5 degrees below 4 kHz at
+  d = 0.001). Small depths therefore approach bypass continuously.
+- Larger d moves the break frequencies down, adding phase lag. The total
+  side-path phase lag increases strictly with depth at every frequency
+  (measured at 48 kHz):
+
+| Depth | 250 Hz | 1 kHz | 4 kHz |
+|---|---|---|---|
+| 0.25 | 17 deg | 69 deg | 271 deg |
+| 0.5 | 52 deg | 198 deg | 596 deg |
+| 0.75 | 141 deg | 434 deg | 866 deg |
+| 1.0 | 327 deg | 677 deg | 1040 deg |
+
+The side signal is *replaced* by its all-passed version; it is never
+mixed with a dry copy. A dry/wet mix of a signal with a phase-shifted copy
+of itself has frequency-dependent cancellation (comb or notch filtering);
+replacing the signal keeps the side magnitude response flat.
+
+### Measured effect on stereo signals
+
+All values are from the unit tests (48 kHz, deterministic signals).
+
+| Signal | Setting | L/R zero-lag correlation | Side/mid energy |
+|---|---|---|---|
+| Correlated + independent noise | width 2, depth 0 | 0.799 -> 0.381 | 0.112 -> 0.448 (x4) |
+| Panned white noise (L = x, R = 0.5x) | depth 0 | 1.000 | unchanged |
+| same | depth 0.25 / 1.0 | 0.800 / 0.800 | unchanged |
+| Panned 1 kHz sine | depth 0.25 / 0.5 / 1.0 | 0.818 / 0.973 / 0.890 | unchanged |
+| Independent mid and side noise | depth 1 | 0.835 -> 0.835 | unchanged |
+
+How to read these, honestly:
+
+- **Width** changes the side/mid energy ratio by exactly width^2. This is
+  the control that reliably changes measured width.
+- **Depth** changes the inter-channel *phase* relationship, frequency by
+  frequency. For a single panned source, L and R stay fully coherent at
+  every frequency: no linear time-invariant processing can reduce
+  per-frequency coherence. What changes is the inter-channel phase.
+  - For broadband white noise the zero-lag correlation depends only on the
+    cascade's first impulse-response sample h0 = product of c_i. It drops
+    to the limit (m - s)/(m + s) (0.8 here) as soon as h0 is near 0, and
+    does not keep falling with more depth.
+  - For a sine, the correlation depends on the side phase at that
+    frequency and is not monotonic in depth: it rises again whenever the
+    phase approaches a multiple of 180 degrees.
+  - The tests check these values against closed-form theory, within 0.01
+    (noise) and 1e-3 (sines).
+- When mid and side are already independent, an all-pass on the side
+  cannot change their correlation (measured: unchanged).
+- Total power is preserved at width 1 for any depth (within 1 % on test
+  noise).
+
+No claim is made that every recording sounds wider. The audible result
+depends on how much correlated side content the recording has, and
+perceptual evaluation is outside these tests.
+
+### Levels
+
+Width > 1 raises the side level and can raise sample peaks above the
+input peaks (L_out = M + 2S can exceed both inputs). Phase dispersion can
+also change peak values without changing power. The Master Limiter
+belongs after this processor. Non-finite input samples are replaced by 0
+whenever the processor is not bypassed, so they cannot poison the
+all-pass state. Outputs are saturated at +/-FLT_MAX before narrowing to
+float, so the output is always finite (this only matters for inputs near
+FLT_MAX). In exact bypass the buffers are left untouched.
+
+### Real-time safety
+
+- No heap storage: the 8 coefficients and 8 states live in `std::array`.
+- `process()` performs no allocation, locking, I/O, logging or
+  exceptions, and relies on the caller's `accepts()` validation.
+- **Denormals.** An all-pass state below 1e-30 (about -600 dB) is set to 0.
+  This is decided per sample, so output stays bit-identical for any block
+  partitioning, and it can only remove signal, never create it. After
+  stereo content followed by silence, the output reached exact zero at
+  frame 3444 with no subnormal outputs.
+- State persists across blocks. `reset()` zeroes the 8 states; afterwards
+  the output is bit-identical to a freshly prepared processor.
+  `latency_samples()` is 0: there is no fixed delay, only
+  frequency-dependent phase (and group) delay on the side signal.
+
+### Computational cost
+
+Per stereo frame, with K = 8 sections:
+
+| Stage | Work |
+|---|---|
+| Sanitise | 2 `isfinite` tests |
+| Encode | 1 addition, 1 subtraction, 2 multiplications |
+| All-pass (only if depth > 0) | per section: 2 multiplications, 1 addition, 1 subtraction, 1 absolute value and comparison |
+| Width | 1 multiplication |
+| Decode | 1 addition, 1 subtraction, 2 clamps, 2 conversions |
+
+That is 4K + 7 = 39 arithmetic operations plus K comparisons with the
+all-pass active, 7 without it, and none in bypass. The cost is O(1) per
+frame and independent of block size, with no memory traffic beyond the
+samples and 16 doubles.
+
+Measured (Intel Core i5-13450HX, GCC 16, `-O3 -DNDEBUG`, 256-frame
+blocks, 48 kHz, net of test-signal generation):
+
+| Setting | Time per stereo frame | Share of one core |
+|---|---|---|
+| Defaults (bypass) | ~0.6 ns | ~0.003 % |
+| Width only | ~3.2 ns | ~0.015 % |
+| Depth 0.5 or 1 (all-pass active) | ~11.5 ns | ~0.06 % |
+
+These are single-machine measurements, not guarantees.
+
+### Limitations and future work (v1)
+
+- No live parameter changes: stop, `set_config()`, then `prepare()`.
+  Live width could use `LinearSmoother`; live depth needs coefficient
+  crossfading, because switching all-pass coefficients abruptly clicks.
+- Depth is one global control. Frequency-dependent width (for example,
+  keeping bass narrow) is not implemented.
+- Mono sources are not widened. Mono decorrelation would have to be a
+  separate, opt-in algorithm with its own mono-compatibility analysis.
+- Correlation numbers come from synthetic test signals. There is no
+  perceptual or listening evaluation.
+- Width > 1 can raise peaks; it relies on a downstream limiter.
+
 ## Build configuration
 
 The DSP core is the CMake static library `ciayn_dsp_core` (headers in
@@ -682,6 +893,10 @@ Unit tests (registered through `ciayn_add_unit_test()`):
 - `ciayn_master_limiter_test` - MasterLimiter configuration, lookahead,
   linking, release, edge cases, non-finite input, ceiling compliance
   sweep, and a bit-exact comparison with a brute-force reference.
+- `ciayn_differential_surround_test` - DifferentialSurround bypass,
+  width, mono compatibility and mono-sum preservation, all-pass magnitude
+  and stability, depth-dependent phase dispersion, correlation against
+  theory, symmetry, block independence, reset, finite output.
 
 All tests are deterministic: they count samples rather than sleeping,
 and compare numbers with explicit tolerances. Performance is measured
@@ -701,10 +916,13 @@ first processing utility (`GainProcessor`).
 Milestone 06 added the FIR Equalizer v1 (the first of the five mandatory
 effects), with configuration changes only while processing is stopped.
 
-Milestone 07 adds the Master Limiter v1 (the second mandatory effect): a
+Milestone 07 added the Master Limiter v1 (the second mandatory effect): a
 stereo-linked lookahead sample-peak limiter.
 
-The remaining three mandatory effects are not implemented yet,
+Milestone 08 adds Differential Surround v1 (the third mandatory effect):
+Mid/Side width control and all-pass phase dispersion of the side signal.
+
+The remaining two mandatory effects are not implemented yet,
 and the PipeWire filter prototype does not yet use the DSP core.
 
 ## Future extensions
@@ -716,7 +934,8 @@ and the PipeWire filter prototype does not yet use the DSP core.
 - PipeWire stereo-port adapter using the validation contract.
 - FIR Equalizer: real-time band updates with crossfading, and
   partitioned FFT convolution (see "Threading and live updates").
-- Differential Surround.
+- Differential Surround: live width (smoothed) and depth (crossfaded
+  coefficients), frequency-dependent width, opt-in mono decorrelation.
 - Reverberation.
 - Clarity enhancement.
 - Master Limiter: true-peak (oversampled) detection, a guarantee-preserving

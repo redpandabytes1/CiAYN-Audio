@@ -58,6 +58,7 @@ add_library(ciayn_dsp_core STATIC
     src/dsp/fir_design.cpp
     src/dsp/fir_equalizer.cpp
     src/dsp/master_limiter.cpp
+    src/dsp/differential_surround.cpp
 )
 
 target_include_directories(ciayn_dsp_core
@@ -169,5 +170,9 @@ if(BUILD_TESTING)
 
     ciayn_add_unit_test(ciayn_master_limiter_test
         tests/unit/master_limiter_test.cpp
+    )
+
+    ciayn_add_unit_test(ciayn_differential_surround_test
+        tests/unit/differential_surround_test.cpp
     )
 endif()
