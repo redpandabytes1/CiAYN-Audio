@@ -1,0 +1,153 @@
+#pragma once
+
+#include <ciayn/dsp/audio_block.hpp>
+#include <ciayn/dsp/audio_processor.hpp>
+
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <vector>
+
+namespace ciayn::dsp {
+
+struct MasterLimiterConfig {
+    static constexpr double min_ceiling_db = -12.0;
+    static constexpr double max_ceiling_db = 0.0;
+    static constexpr double min_lookahead_ms = 0.0;
+    static constexpr double max_lookahead_ms = 20.0;
+    static constexpr double min_release_ms = 1.0;
+    static constexpr double max_release_ms = 2000.0;
+
+    // Highest supported sample rate (bounds lookahead memory).
+    static constexpr std::uint32_t max_sample_rate = 768000;
+
+    // Sample-peak ceiling in dBFS (not true peak).
+    double ceiling_db{-1.0};
+
+    // Lookahead (= added latency) in milliseconds. 0 is allowed.
+    double lookahead_ms{5.0};
+
+    // Release time constant tau in milliseconds: the gain deficit decays
+    // as exp(-t / tau).
+    double release_ms{100.0};
+};
+
+enum class LimiterError {
+    none,
+    sample_rate_invalid,
+    ceiling_invalid,
+    lookahead_invalid,
+    release_invalid,
+};
+
+[[nodiscard]]
+const char* to_string(LimiterError error) noexcept;
+
+// Sample-rate-independent validation. Reports the first problem found.
+[[nodiscard]]
+LimiterError validate_config(const MasterLimiterConfig& config) noexcept;
+
+// Stereo-linked lookahead sample-peak limiter (v1).
+//
+// Per stereo frame n (c = linear ceiling, L = lookahead frames,
+// g = gain, initially 1):
+//   1. Sanitise: non-finite samples become 0.
+//      p[n] = max(|left[n]|, |right[n]|).
+//   2. P = max of p over the inclusive window [n-L, n]
+//      (monotonic deque of (peak, frame index)).
+//   3. req = (P > c) ? c / P : 1.
+//   4. If req < g: g = req (immediate attack).
+//      Else: g = min(1 - (1 - g) * alpha, req) (exponential release,
+//      capped at the safe gain).
+//   5. Output the frame delayed by L samples, both channels times g.
+//
+// The output frame n-L is always inside the window, so for finite input
+// |output| <= c * (1 + 1e-6) (float rounding tolerance). This is a
+// sample-peak guarantee only; inter-sample (true) peaks may exceed c.
+//
+// Threading
+// ---------
+// set_config(), prepare() and reset() run on a control thread while
+// processing is stopped. gain() reads audio-thread state: call it only
+// from the audio thread or while processing is stopped. metered_gain()
+// is safe from any thread (lock-free atomic published once per block).
+class MasterLimiter final : public AudioProcessor {
+public:
+    static_assert(std::atomic<float>::is_always_lock_free,
+                  "MasterLimiter metering requires lock-free std::atomic<float>");
+
+    explicit MasterLimiter(MasterLimiterConfig config = {}) noexcept;
+
+    // Validates and stores a configuration, applied at the next prepare().
+    // On error the stored configuration is unchanged.
+    [[nodiscard]]
+    LimiterError set_config(const MasterLimiterConfig& config) noexcept;
+
+    [[nodiscard]]
+    const MasterLimiterConfig& config() const noexcept { return config_; }
+
+    // Result of the most recent set_config() or prepare().
+    [[nodiscard]]
+    LimiterError last_error() const noexcept { return last_error_; }
+
+    // Clears delay line, peak window and gain state without allocating.
+    // Processing must be stopped.
+    void reset() noexcept;
+
+    // Lookahead delay in frames; 0 when unprepared.
+    [[nodiscard]]
+    std::uint32_t latency_samples() const noexcept;
+
+    // Current linear gain. Audio thread only (or while stopped).
+    [[nodiscard]]
+    double gain() const noexcept { return gain_; }
+
+    // Linear gain at the end of the most recent block. Any thread.
+    [[nodiscard]]
+    float metered_gain() const noexcept
+    {
+        return metered_gain_.load(std::memory_order_relaxed);
+    }
+
+    // Prepared derived values (for documentation/tests).
+    [[nodiscard]]
+    double ceiling_linear() const noexcept { return ceiling_; }
+
+    [[nodiscard]]
+    double release_coefficient() const noexcept { return alpha_; }
+
+private:
+    bool on_prepare(std::uint32_t sample_rate,
+                    std::uint32_t max_frames) override;
+
+    void do_process(const AudioBlock& block) noexcept override;
+
+    // Monotonic (strictly decreasing) deque in preallocated ring arrays.
+    void window_push(float peak) noexcept;
+
+    MasterLimiterConfig config_;
+    LimiterError last_error_{LimiterError::none};
+
+    // Prepared parameters.
+    double ceiling_{1.0};
+    double alpha_{0.0};
+    std::uint32_t lookahead_{0};
+
+    // Audio-thread state (allocated in prepare()).
+    std::vector<float> delay_left_;
+    std::vector<float> delay_right_;
+    std::uint32_t delay_pos_{0};
+
+    std::vector<float> window_peak_;
+    std::vector<std::uint64_t> window_index_;
+    std::uint32_t window_head_{0};
+    std::uint32_t window_size_{0};
+
+    std::uint64_t frame_{0};
+    double gain_{1.0};
+
+    // Published once per block for any-thread metering.
+    std::atomic<float> metered_gain_{1.0F};
+};
+
+} // namespace ciayn::dsp

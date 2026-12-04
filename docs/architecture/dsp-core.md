@@ -439,6 +439,219 @@ Remaining work for real-time band updates:
 5. Partitioned (uniform or non-uniform) FFT convolution, to cut the
    per-sample cost of long filters and make 4095/8191 taps cheaper.
 
+## Master Limiter (v1)
+
+Header: `include/ciayn/dsp/master_limiter.hpp`.
+Source: `src/dsp/master_limiter.cpp`.
+
+A stereo-linked lookahead **sample-peak** limiter, implemented as an
+`AudioProcessor`. It is the final safety stage; it is not a loudness
+maximiser and does not claim true-peak compliance.
+
+### Configuration
+
+| Parameter | Default | Valid range |
+|---|---|---|
+| `ceiling_db` (sample peak, dBFS) | -1.0 | -12 .. 0 |
+| `lookahead_ms` | 5.0 | 0 .. 20 |
+| `release_ms` (time constant tau) | 100.0 | 1 .. 2000 |
+
+All values must be finite. `set_config()` (and the constructor) validate
+and store a configuration; it is applied only by the next successful
+`prepare()`, never while processing. `prepare()` also rejects sample rates
+above 768 kHz (bounding lookahead memory) and derives:
+
+    c     = 10^(ceiling_db / 20)                      linear ceiling
+    L     = round(lookahead_ms * fs / 1000)           lookahead frames
+    alpha = exp(-1 / (tau * fs)),  tau = release_ms / 1000
+
+### Per-frame algorithm
+
+Gain g starts at 1. For every stereo frame n:
+
+1. **Sanitise.** `l = finite(left[n]) ? left[n] : 0`, likewise `r`.
+2. **Linked peak.** `p[n] = max(|l|, |r|)`.
+3. **Window maximum.** `P = max p[k]` over the inclusive window
+   `[n - L, n]`, maintained by a monotonic deque of (peak, frame index):
+   expire the front entry if its index is below `n - L`, pop back entries
+   whose peak is `<= p[n]`, push `(p[n], n)`; the front is `P`.
+4. **Required gain.** `req = (P > c) ? c / P : 1`, i.e.
+   `min(1, c / P)`. A zero (or any `<= c`) window peak never divides,
+   because `c > 0`.
+5. **Envelope.**
+   - If `req < g`: `g = req` (immediate attack).
+   - Otherwise: `candidate = 1 - (1 - g) * alpha`, `g = min(candidate, req)`
+     (exponential release toward 1, always capped at the required gain).
+6. **Output.** Write `l, r` into the delay line and read the frame from
+   L frames earlier (when `L = 0`, use `l, r` directly). Output
+   `float(double(x_delayed) * g)` on both channels: the same linked gain.
+
+### Guarantee and tolerance
+
+The frame being output, `n - L`, is always inside the window `[n - L, n]`,
+so `P >= |x[n - L]|`. The envelope never exceeds `req` (attack sets it
+equal; release is capped by `min`), so whenever `|x[n - L]| > c`:
+
+    |y[n]| = |x[n - L]| * g <= |x[n - L]| * c / P <= c
+
+For finite input the output sample peak is therefore at most the
+ceiling, up to rounding of the final multiply (computed in double, rounded
+once to float). The documented tolerance is
+
+    |y| <= c * (1 + 1e-6)        (about 8.7e-6 dB)
+
+There is no hidden output clipper; the unit tests assert this bound over
+486 combinations of sample rate, lookahead, ceiling, release and test
+signal. In those tests, and in 8.2 M additional loud-noise samples
+measured during development, no output sample exceeded `c` at all.
+
+### Lookahead, attack and group delay
+
+- The audio is delayed by L frames; `latency_samples()` reports L.
+- A peak entering the window at input frame k lowers `req`, and therefore
+  `g`, at frame k: L frames **before** that peak reaches the output at
+  frame k + L. The attenuation itself is instantaneous; lookahead makes it
+  happen early, so the audio leading up to the peak is already attenuated
+  when the peak arrives.
+- There is no attack ramp. A ramp that only starts when a peak is
+  detected would reach the required gain too late; any ramp must be
+  complete by the time the peak is output, i.e. derived from the window
+  (see Limitations), to keep the guarantee.
+- The gain stays at or below the peak's requirement for the L + 1 frames
+  the peak spends in the window, ending with its own output frame.
+
+| Lookahead | 44.1 kHz | 48 kHz | 96 kHz |
+|---|---|---|---|
+| 0 ms | 0 | 0 | 0 |
+| 5 ms (default) | 221 frames | 240 frames | 480 frames |
+| 20 ms | 882 frames | 960 frames | 1920 frames |
+
+(`llround` rounds 220.5 up to 221.) This latency adds to the FIR
+equalizer's when both are in the chain.
+
+### Release behaviour
+
+While the required gain stays at 1 after a peak, the gain deficit
+`d = 1 - g` obeys `d[n] = alpha * d[n - 1]`, so
+
+    d(t) = d0 * exp(-t / tau),   alpha = exp(-1 / (tau * fs))
+
+`release_ms` is the time constant tau: 63.2 % of the gain reduction is
+recovered after tau, 90 % after 2.30 tau, 99 % after 4.61 tau (for example,
+tau = 100 ms at 48 kHz gives alpha = exp(-1/4800) = 0.99979169). If later
+material needs a lower gain than the recovering envelope, the `min` cap
+holds the gain at exactly that required gain, so release never raises it
+above a safe value; a new peak below the current gain attenuates
+immediately.
+
+### Stereo linking
+
+Detection uses the larger absolute value of the two channels, and one gain
+is applied to both. A peak in either channel attenuates both by the same
+factor, preserving the stereo image (no left/right image shift).
+
+### Sample peak versus true peak
+
+The limiter guarantees **sample** peaks. The reconstructed analogue
+waveform (after a D/A converter) or a resampled signal can have
+inter-sample peaks above the highest sample: commonly up to about 3 dB
+for loud, bright program material near the ceiling, and more for
+pathological signals. v1 does not estimate or limit
+true peaks and makes no true-peak (e.g. ITU-R BS.1770 dBTP) claim. A
+ceiling of -1 dBFS leaves some headroom, but it is not a guarantee.
+
+### Non-finite input
+
+NaN and +/-infinity samples are replaced by 0 before detection and before
+entering the delay line, so they are output as silence, never propagate,
+and do not trigger gain reduction. Each channel is sanitised separately.
+The other channel of the same frame is processed normally.
+
+### Edge cases
+
+- **Zero lookahead (L = 0):** the window is the current frame only and
+  there is no delay line. The limiter reduces gain on the same frame as the
+  peak: immediate sample-peak limiting with no added delay.
+- **First L output frames:** they come from the delay line, which is
+  initialised to silence, so they are silence. The gain may already be
+  reacting to peaks in the first L input frames.
+- **Release after a peak:** the gain is held for the L + 1 frames the peak
+  is in the window, then recovers exponentially as above.
+- **Block boundaries:** delay line, deque, gain and frame counter persist
+  across blocks; any block partitioning gives bit-identical output.
+- **reset():** zeroes the delay line, empties the deque (equivalent to a
+  window of silence), sets the gain to 1 and the frame counter to 0.
+  It does not allocate. Output after `reset()` is bit-identical to a
+  freshly prepared limiter. Processing must be stopped.
+- **Failed prepare():** invalid configuration or sample rate leaves the
+  limiter unprepared, with the reason in `last_error()`. New storage is
+  built completely before being committed.
+
+### Threading and metering
+
+- `set_config()`, `prepare()` and `reset()`: control thread, processing
+  stopped.
+- `gain()`: returns audio-thread-owned state; call it only from the audio
+  thread or while processing is stopped.
+- `metered_gain()`: safe from any thread. At the end of every
+  `process()` call the audio thread publishes the final gain of the block
+  into a `std::atomic<float>` (relaxed store; lock-free required by
+  `static_assert`, reported at runtime by the unit tests). The UI must use
+  only this value; it shows the end-of-block gain, not the block minimum.
+
+### Computational cost
+
+Per stereo frame:
+
+| Stage | Work |
+|---|---|
+| Sanitise | 2 `isfinite` tests |
+| Linked peak | 2 absolute values, 1 max |
+| Window maximum | 1 expiry test (at most 1 front pop), k back pops (k >= 0) each with 1 comparison, 1 push |
+| Required gain | 1 comparison; 1 division only while P > c |
+| Envelope | 1 comparison; release path: 1 multiply, 2 subtractions, 1 min |
+| Delay and output | 2 reads, 2 writes, 1 index wrap (skipped when L = 0); 2 double multiplications, 2 float conversions |
+
+**Sliding-maximum cost.** Every frame's peak is pushed once and popped at
+most once, so deque operations are **amortised O(1) per frame**. A single
+insertion is **O(L) in the worst case**: after a strictly decreasing run
+of up to L + 1 peaks, a larger peak pops all of them at once. Over any B
+consecutive frames the work is at most B pushes and B + L + 1 pops, so a
+block costs O(B + L) in the worst case. Everything else is O(1) per frame
+and independent of L. (A van Herk/Gil-Werman filter would give constant
+worst-case work per frame; it is not used in v1.)
+
+**Memory.** Allocated once in `prepare()`: 2L floats (delay line) plus
+L + 1 peaks (float) and frame indices (uint64) for the deque, about
+20L + 12 bytes (19 KB at 48 kHz/20 ms; 307 KB at the 768 kHz/20 ms
+maximum). `process()` never allocates, locks, logs or performs I/O.
+
+**Measured** (development machine: Intel Core i5-13450HX, GCC 16,
+`-O3 -DNDEBUG`, generic x86-64, 256-frame blocks, 48 kHz stereo, 20 s of
+audio per case):
+
+| Lookahead | Loud noise (x4 over ceiling) | Worst-case deque runs |
+|---|---|---|
+| 0 ms | 15.7 ns/frame (0.08 % of one core) | 7.8 ns/frame |
+| 5 ms | 13.8 ns/frame (0.07 %) | 6.4 ns/frame |
+| 20 ms | 14.1 ns/frame (0.07 %) | 7.7 ns/frame |
+
+Single-machine measurements, not guarantees. The worst-case-deque signal
+is cheaper on average because its long pop runs are rare (amortised
+O(1)); the per-insertion worst case still applies to individual frames.
+
+### Limitations (v1)
+
+- Sample-peak only; inter-sample peaks can exceed the ceiling (see above).
+- Instantaneous gain steps (at the start of the lookahead window and when
+  a louder peak arrives) cause brief broadband modulation. A smoother
+  attack that keeps the guarantee is possible, e.g. averaging the
+  envelope over the window, since every value in it is at or below the
+  peak's requirement; not implemented in v1.
+- No live parameter changes; configuration requires stop + prepare().
+- `metered_gain()` reports the end-of-block value only.
+- Non-finite samples are silenced, not concealed or interpolated.
+
 ## Build configuration
 
 The DSP core is the CMake static library `ciayn_dsp_core` (headers in
@@ -466,6 +679,9 @@ Unit tests (registered through `ciayn_add_unit_test()`):
 - `ciayn_fir_equalizer_test` - FirEqualizer processing, measured
   frequency response, channel isolation, block independence, reset,
   stability.
+- `ciayn_master_limiter_test` - MasterLimiter configuration, lookahead,
+  linking, release, edge cases, non-finite input, ceiling compliance
+  sweep, and a bit-exact comparison with a brute-force reference.
 
 All tests are deterministic: they count samples rather than sleeping,
 and compare numbers with explicit tolerances. Performance is measured
@@ -482,10 +698,13 @@ interface, and made the DSP core build independently of PipeWire.
 Milestone 05 added the parameter system (`LinearSmoother`) and the
 first processing utility (`GainProcessor`).
 
-Milestone 06 adds the FIR Equalizer v1 (the first of the five mandatory
+Milestone 06 added the FIR Equalizer v1 (the first of the five mandatory
 effects), with configuration changes only while processing is stopped.
 
-The remaining four mandatory effects are not implemented yet,
+Milestone 07 adds the Master Limiter v1 (the second mandatory effect): a
+stereo-linked lookahead sample-peak limiter.
+
+The remaining three mandatory effects are not implemented yet,
 and the PipeWire filter prototype does not yet use the DSP core.
 
 ## Future extensions
@@ -500,7 +719,8 @@ and the PipeWire filter prototype does not yet use the DSP core.
 - Differential Surround.
 - Reverberation.
 - Clarity enhancement.
-- Master Limiter.
+- Master Limiter: true-peak (oversampled) detection, a guarantee-preserving
+  attack ramp, live parameter changes, block-minimum metering.
 
 ## Portability
 
