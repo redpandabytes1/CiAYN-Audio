@@ -244,9 +244,22 @@ std::string random_hex(std::size_t bytes)
 }
 
 bool DirLock::lock(int dirfd, const char* name, Kind kind, std::chrono::milliseconds timeout,
-                   std::string& error)
+                   std::string& error, Failure* failure)
 {
+    if (failure != nullptr)
+        *failure = Failure::error;
     fd_.reset(::openat(dirfd, name, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600));
+    if (!fd_.valid() && kind == Kind::shared && (errno == EACCES || errno == EROFS || errno == EPERM)) {
+        // Read-only directory or file system: an existing lock file can
+        // still be locked through a read-only descriptor.
+        error = err("open lock", name);
+        fd_.reset(::openat(dirfd, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC));
+        if (!fd_.valid()) {
+            if (errno == ENOENT && failure != nullptr)
+                *failure = Failure::no_lock_file;
+            return false;
+        }
+    }
     if (!fd_.valid()) {
         error = err("open lock", name);
         return false;
@@ -260,14 +273,20 @@ bool DirLock::lock(int dirfd, const char* name, Kind kind, std::chrono::millisec
     const int op = (kind == Kind::exclusive ? LOCK_EX : LOCK_SH) | LOCK_NB;
     const auto deadline = std::chrono::steady_clock::now() + timeout;
     for (;;) {
-        if (::flock(fd_.get(), op) == 0)
+        if (::flock(fd_.get(), op) == 0) {
+            if (failure != nullptr)
+                *failure = Failure::none;
+            error.clear();
             return true;
+        }
         if (errno != EWOULDBLOCK && errno != EINTR) {
             error = err("flock", name);
             break;
         }
         if (std::chrono::steady_clock::now() >= deadline) {
             error = std::string("timed out waiting for ") + name;
+            if (failure != nullptr)
+                *failure = Failure::timeout;
             break;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(5));

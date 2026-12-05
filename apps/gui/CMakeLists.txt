@@ -30,6 +30,7 @@ qt_add_qml_module(ciayn_gui_module
         src/runtime_client.h src/runtime_client.cpp
         src/engine_control.h src/engine_control.cpp
         src/preset_manager.h src/preset_manager.cpp
+        src/preset_jobs.h src/preset_jobs.cpp
     QML_FILES
         qml/Main.qml
         qml/Theme.qml
@@ -49,6 +50,7 @@ qt_add_qml_module(ciayn_gui_module
         qml/components/ConnectionPill.qml
         qml/components/ControlNote.qml
         qml/components/PresetList.qml
+        qml/components/PresetTransferDialogs.qml
         qml/pages/DashboardPage.qml
         qml/pages/EqualizerPage.qml
         qml/pages/ClarityPage.qml

@@ -5,9 +5,11 @@
 #include "src/preset_manager.h"
 
 #include <QCoreApplication>
+#include <QDir>
 #include <QElapsedTimer>
 #include <QEventLoop>
 #include <QFile>
+#include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -17,6 +19,7 @@
 #include <QQuickItem>
 #include <QQuickWindow>
 #include <QTimer>
+#include <QUrl>
 
 #include <cmath>
 #include <csignal>
@@ -202,6 +205,122 @@ double probeValue(QObject* control, const QVariantMap& meta, double current)
     return lo;
 }
 
+// The M18 transfer UI: file dialogs, background jobs, previews.
+class PresetUi {
+public:
+    PresetUi(Driver& d, QObject* root, PresetManager& presets) : d_(d), root_(root), presets_(presets) {}
+
+    QObject* obj(const QString& name)
+    {
+        QObject* o = find(root_, name);
+        if (o == nullptr)
+            d_.fail(QStringLiteral("UI object %1 missing").arg(name));
+        return o;
+    }
+    bool opened(const QString& dialog)
+    {
+        QObject* o = find(root_, dialog);
+        return o != nullptr && waitUntil([&] { return o->property("opened").toBool(); }, 5000);
+    }
+    bool closed(const QString& dialog)
+    {
+        QObject* o = find(root_, dialog);
+        return o != nullptr && waitUntil([&] { return !o->property("opened").toBool(); }, 5000);
+    }
+    bool press(const QString& name)
+    {
+        QObject* b = obj(name);
+        if (b == nullptr)
+            return false;
+        if (!b->property("enabled").toBool() || !b->property("visible").toBool()) {
+            d_.fail(QStringLiteral("%1 is not enabled").arg(name));
+            return false;
+        }
+        d_.click(b);
+        return true;
+    }
+    // The button opens the FileDialog; the platform dialog cannot be typed
+    // into reliably offscreen, so it is closed and the chosen file handed to
+    // the same handler its onAccepted calls.
+    bool chooseFile(const QString& button, const QString& dialog, const QString& path)
+    {
+        if (!press(button))
+            return false;
+        QObject* fd = obj(dialog);
+        if (fd == nullptr || !waitUntil([&] { return fd->property("visible").toBool(); }, 5000)) {
+            d_.fail(QStringLiteral("%1 did not open").arg(dialog));
+            return false;
+        }
+        QMetaObject::invokeMethod(fd, "reject");
+        pump(50);
+        QMetaObject::invokeMethod(obj(QStringLiteral("presetTransfer")), "acceptFile", Q_ARG(QVariant, QVariant(dialog)),
+                                  Q_ARG(QVariant, QVariant(QUrl::fromLocalFile(path).toString())));
+        pump(50);
+        return true;
+    }
+    QString resultText()
+    {
+        QObject* r = find(root_, QStringLiteral("presetTransferResult"));
+        return r != nullptr ? r->property("text").toString() : QString();
+    }
+    QString detailsText()
+    {
+        QObject* r = find(root_, QStringLiteral("presetTransferDetails"));
+        return r != nullptr ? r->property("text").toString() : QString();
+    }
+    bool jobDone(const QString& expect)
+    {
+        const bool ok = waitUntil([&] { return !presets_.busy() && resultText().contains(expect); }, 30000);
+        if (!ok)
+            d_.fail(QStringLiteral("expected a result containing '%1', got '%2'").arg(expect, resultText()));
+        return ok;
+    }
+    QVariantMap importPlan() { return dialogPlan(QStringLiteral("presetImportDialog")); }
+    QVariantMap restorePlan() { return dialogPlan(QStringLiteral("presetRestoreDialog")); }
+    QString idOf(const QString& name)
+    {
+        for (const QVariant& v : presets_.presets())
+            if (v.toMap().value(QStringLiteral("name")).toString() == name)
+                return v.toMap().value(QStringLiteral("id")).toString();
+        return {};
+    }
+    // Opens the restore preview of `file` and waits for its plan.
+    bool previewRestore(const QString& file)
+    {
+        if (!chooseFile(QStringLiteral("presetRestore"), QStringLiteral("presetRestoreFile"), file)
+            || !opened(QStringLiteral("presetRestoreDialog")))
+            return false;
+        return waitUntil([&] { return !presets_.busy() && restorePlan().contains(QStringLiteral("verified")); }, 15000);
+    }
+    // Switches the open restore preview to Replace and waits for the plan.
+    bool chooseReplace()
+    {
+        QObject* dlg = find(root_, QStringLiteral("presetRestoreDialog"));
+        find(root_, QStringLiteral("presetRestoreMode"))->setProperty("currentIndex", 1);
+        pump(50);
+        QMetaObject::invokeMethod(dlg, "refresh");
+        return waitUntil([&] { return !presets_.busy() && restorePlan().value(QStringLiteral("mode")).toString() == QStringLiteral("replace"); },
+                         15000);
+    }
+    // Ticks the confirmation (as the checkbox does) and presses Restore.
+    void confirmRestore()
+    {
+        find(root_, QStringLiteral("presetRestoreDialog"))->setProperty("confirmed", true);
+        pump(50);
+        press(QStringLiteral("presetRestoreOk"));
+    }
+
+private:
+    QVariantMap dialogPlan(const QString& name)
+    {
+        QObject* dlg = find(root_, name);
+        return dlg != nullptr ? dlg->property("plan").toMap() : QVariantMap();
+    }
+    Driver& d_;
+    QObject* root_;
+    PresetManager& presets_;
+};
+
 int finish(Driver& d, const QStringList& warnings)
 {
     for (const QString& w : warnings)
@@ -247,6 +366,10 @@ int runControlsSelfTest(QObject* root, CiaynController& controller, EngineContro
                 continue;
             }
             QObject* field = find(control, QStringLiteral("field"));
+            // A previous control may have started a reconfiguration, which
+            // disables every field until it completes: wait for it.
+            if (field != nullptr)
+                static_cast<void>(waitUntil([&] { return field->property("enabled").toBool(); }, 15000));
             if (field == nullptr || !field->property("enabled").toBool()) {
                 d.fail(QStringLiteral("%1: field %2 (control live=%3 known=%4 enabled=%5 connected=%6)")
                            .arg(id, field == nullptr ? QStringLiteral("missing") : QStringLiteral("disabled"))
@@ -841,6 +964,372 @@ int runPresetsSelfTest(QObject* root, CiaynController& controller, EngineControl
             d.log(QStringLiteral("external delete detected: %1 (%2)")
                       .arg(engine.presetText(), engine.detachedFrom().value(QStringLiteral("reason")).toString()));
     }
+
+    // ---------------------------------------------------------------- M18
+    // Export, import, backup and restore through the real dialogs. File
+    // choice: the button opens the FileDialog, the test sets selectedFile
+    // and accepts (as a user picking a file would).
+    const QString work = QFileInfo(presets.directory()).path() + QStringLiteral("/transfer");
+    QDir().mkpath(work);
+    PresetUi ui(d, root, presets);
+
+    // 15. Export a custom preset.
+    QVariantMap portableValues = presets.read(QStringLiteral("neutral")).value(QStringLiteral("parameters")).toMap();
+    if (portableValues.isEmpty()) {
+        for (const QString& id : engine.parameterIds())
+            portableValues.insert(id, engine.param(id).value(QStringLiteral("engineValue")));
+    }
+    portableValues.insert(QStringLiteral("limiter.ceiling_db"), -7.0);
+    const QString portable = presets.createPreset(QStringLiteral("Portable"), QStringLiteral("travels"), portableValues)
+                                 .value(QStringLiteral("id")).toString();
+    if (portable.isEmpty())
+        d.fail(QStringLiteral("could not create Portable"));
+    const QString exported = work + QStringLiteral("/Portable.ciayn-preset.json");
+    if (ui.chooseFile(QStringLiteral("presetExport_") + portable, QStringLiteral("presetExportFile"), exported)
+        && ui.jobDone(QStringLiteral("Exported")) && QFileInfo::exists(exported))
+        d.log(QStringLiteral("export: %1").arg(ui.resultText()));
+    else
+        d.fail(QStringLiteral("export: file %1 missing").arg(exported));
+
+    // 16. Import preview: Cancel changes nothing; Import restores the same id.
+    presets.removePreset(portable, 0, QString());
+    if (ui.chooseFile(QStringLiteral("presetImport"), QStringLiteral("presetImportFile"), exported)
+        && opened(QStringLiteral("presetImportDialog"))) {
+        waitUntil([&] { return !ui.importPlan().isEmpty() && !presets.busy(); }, 5000);
+        if (ui.importPlan().value(QStringLiteral("status")).toString() != QStringLiteral("ready"))
+            d.fail(QStringLiteral("import preview: status %1").arg(ui.importPlan().value(QStringLiteral("status")).toString()));
+        press(QStringLiteral("presetImportCancel"));
+        closed(QStringLiteral("presetImportDialog"));
+        pump(300);
+        if (presets.exists(portable))
+            d.fail(QStringLiteral("cancelled import wrote a preset"));
+    } else {
+        d.fail(QStringLiteral("import preview dialog did not open"));
+    }
+    if (ui.chooseFile(QStringLiteral("presetImport"), QStringLiteral("presetImportFile"), exported)
+        && opened(QStringLiteral("presetImportDialog"))) {
+        waitUntil([&] { return ui.importPlan().value(QStringLiteral("status")).toString() == QStringLiteral("ready") && !presets.busy(); }, 5000);
+        press(QStringLiteral("presetImportOk"));
+        if (ui.jobDone(QStringLiteral("Imported")) && presets.exists(portable)
+            && fileValue(portable, QStringLiteral("limiter.ceiling_db")).toDouble() == -7.0)
+            d.log(QStringLiteral("import: %1 (same id %2)").arg(ui.resultText(), portable.left(8)));
+        else
+            d.fail(QStringLiteral("import did not recreate Portable"));
+    }
+
+    // 17. The same file again: already present, nothing written.
+    if (ui.chooseFile(QStringLiteral("presetImport"), QStringLiteral("presetImportFile"), exported)
+        && opened(QStringLiteral("presetImportDialog"))) {
+        waitUntil([&] { return !presets.busy() && ui.importPlan().value(QStringLiteral("status")).toString() == QStringLiteral("already_present"); }, 5000);
+        if (ui.importPlan().value(QStringLiteral("status")).toString() != QStringLiteral("already_present")
+            || obj(QStringLiteral("presetImportOk"))->property("text").toString() != QStringLiteral("Close"))
+            d.fail(QStringLiteral("re-import: status %1").arg(ui.importPlan().value(QStringLiteral("status")).toString()));
+        else
+            d.log(QStringLiteral("re-import: already present"));
+        press(QStringLiteral("presetImportOk"));
+        closed(QStringLiteral("presetImportDialog"));
+    }
+
+    // 18. Name conflict: a different "Portable" exists; imported renamed.
+    {
+        presets.removePreset(portable, 0, QString());
+        QVariantMap other = portableValues;
+        other.insert(QStringLiteral("limiter.ceiling_db"), -3.0);
+        const QString local = presets.createPreset(QStringLiteral("Portable"), {}, other).value(QStringLiteral("id")).toString();
+        if (ui.chooseFile(QStringLiteral("presetImport"), QStringLiteral("presetImportFile"), exported)
+            && opened(QStringLiteral("presetImportDialog"))) {
+            waitUntil([&] { return !presets.busy() && ui.importPlan().value(QStringLiteral("status")).toString() == QStringLiteral("conflict"); }, 5000);
+            QObject* field = find(root, QStringLiteral("presetImportName"));
+            if (field == nullptr || !field->property("visible").toBool())
+                d.fail(QStringLiteral("name conflict: no name field"));
+            press(QStringLiteral("presetImportOk"));
+            ui.jobDone(QStringLiteral("Imported"));
+            const QString renamed = idOf(QStringLiteral("Portable (imported)"));
+            if (renamed.isEmpty() || fileValue(local, QStringLiteral("limiter.ceiling_db")).toDouble() != -3.0)
+                d.fail(QStringLiteral("name conflict: 'Portable (imported)' missing or local changed"));
+            else
+                d.log(QStringLiteral("name conflict: imported as 'Portable (imported)', local kept"));
+        }
+    }
+
+    // 19. Back up the library (slowed: the progress strip is seen).
+    const QString backup = work + QStringLiteral("/library.ciayn-backup");
+    {
+        presets.faults().fsync_delay_ms = 150;
+        bool stripSeen = false;
+        if (ui.chooseFile(QStringLiteral("presetBackup"), QStringLiteral("presetBackupFile"), backup)) {
+            QObject* strip = obj(QStringLiteral("presetJobStrip"));
+            waitUntil([&] {
+                stripSeen = stripSeen || (strip != nullptr && strip->property("visible").toBool());
+                return !presets.busy() && !ui.resultText().isEmpty();
+            }, 30000);
+        }
+        presets.faults() = {};
+        if (!ui.jobDone(QStringLiteral("Backed up")) || !QFileInfo::exists(backup) || !stripSeen)
+            d.fail(QStringLiteral("backup: strip seen %1, file %2").arg(stripSeen).arg(QFileInfo::exists(backup)));
+        else
+            d.log(QStringLiteral("backup: %1 (progress strip shown)").arg(ui.resultText()));
+    }
+    const int librarySize = static_cast<int>(presets.presets().size());
+
+    // 20. Merge restore after a deletion: the preset comes back.
+    const QString victim = idOf(QStringLiteral("Portable (imported)"));
+    presets.removePreset(victim, 0, QString());
+    if (ui.previewRestore(backup)) {
+        if (!ui.restorePlan().value(QStringLiteral("verified")).toBool()
+            || !obj(QStringLiteral("presetRestoreOk"))->property("enabled").toBool())
+            d.fail(QStringLiteral("merge restore: not verified / Restore disabled"));
+        press(QStringLiteral("presetRestoreOk"));
+        if (ui.jobDone(QStringLiteral("Restored")) && presets.exists(victim))
+            d.log(QStringLiteral("merge restore: %1").arg(ui.resultText()));
+        else
+            d.fail(QStringLiteral("merge restore did not bring back the deleted preset"));
+    } else {
+        d.fail(QStringLiteral("restore preview did not open"));
+    }
+
+    // 21. Replace restore: an extra preset is removed. Needs the checkbox;
+    //     Cancel first changes nothing.
+    const QString extra = presets.duplicatePreset(QStringLiteral("neutral"), QStringLiteral("Extra")).value(QStringLiteral("id")).toString();
+    if (ui.previewRestore(backup) && ui.chooseReplace()) {
+        if (ui.restorePlan().value(QStringLiteral("counts")).toMap().value(QStringLiteral("remove")).toInt() != 1)
+            d.fail(QStringLiteral("replace preview: 'Extra' not listed for removal"));
+        if (obj(QStringLiteral("presetRestoreOk"))->property("enabled").toBool()
+            || !obj(QStringLiteral("presetRestoreConfirm"))->property("visible").toBool())
+            d.fail(QStringLiteral("replace: Restore enabled without the confirmation"));
+        press(QStringLiteral("presetRestoreCancel"));
+        closed(QStringLiteral("presetRestoreDialog"));
+        pump(300);
+        if (!presets.exists(extra))
+            d.fail(QStringLiteral("cancelled replace removed a preset"));
+    }
+    if (ui.previewRestore(backup) && ui.chooseReplace()) {
+        find(root, QStringLiteral("presetRestoreDialog"))->setProperty("confirmed", true);
+        pump(50);
+        press(QStringLiteral("presetRestoreOk"));
+        ui.jobDone(QStringLiteral("Restored"));
+        const QVariantMap r = presets.lastResult();
+        const QString snap = r.value(QStringLiteral("snapshot")).toString();
+        if (presets.exists(extra) || !r.value(QStringLiteral("exact")).toBool() || !ui.resultText().contains(QStringLiteral("exactly"))
+            || snap.isEmpty() || !QFileInfo::exists(snap) || static_cast<int>(presets.presets().size()) != librarySize)
+            d.fail(QStringLiteral("replace restore: extra kept %1, exact %2, snapshot '%3', rows %4/%5")
+                       .arg(presets.exists(extra)).arg(r.value(QStringLiteral("exact")).toBool()).arg(snap)
+                       .arg(presets.presets().size()).arg(librarySize));
+        else
+            d.log(QStringLiteral("replace restore: %1").arg(ui.resultText()));
+    }
+
+    // 22. A corrupted backup: the exact failure, Restore disabled.
+    {
+        const QString bad = work + QStringLiteral("/bad.ciayn-backup");
+        QFile::remove(bad);
+        QFile::copy(backup, bad);
+        QFile f(bad);
+        f.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner);
+        if (f.open(QIODevice::ReadWrite)) {
+            f.seek(f.size() / 2);
+            f.write("!");
+            f.close();
+        }
+        if (ui.chooseFile(QStringLiteral("presetRestore"), QStringLiteral("presetRestoreFile"), bad)
+            && opened(QStringLiteral("presetRestoreDialog"))) {
+            waitUntil([&] { return !presets.busy() && ui.restorePlan().contains(QStringLiteral("code")); }, 10000);
+            const QString text = obj(QStringLiteral("presetRestoreIntegrity"))->property("text").toString();
+            if (obj(QStringLiteral("presetRestoreOk"))->property("enabled").toBool() || !text.contains(QStringLiteral("cannot be used")))
+                d.fail(QStringLiteral("corrupted backup: '%1'").arg(text));
+            else
+                d.log(QStringLiteral("corrupted backup refused: %1").arg(text));
+            press(QStringLiteral("presetRestoreCancel"));
+            closed(QStringLiteral("presetRestoreDialog"));
+        }
+    }
+
+    // 23. A backup with an excluded (unsafe) file: the restore says
+    //     "with omissions" and lists it.
+    {
+        const QString link = presets.directory() + QStringLiteral("/") + QString(32, QLatin1Char('e')) + QStringLiteral(".json");
+        QFile::link(exported, link);
+        const QString withLink = work + QStringLiteral("/excluded.ciayn-backup");
+        if (ui.chooseFile(QStringLiteral("presetBackup"), QStringLiteral("presetBackupFile"), withLink))
+            ui.jobDone(QStringLiteral("left out"));
+        QFile::remove(link);
+        if (ui.chooseFile(QStringLiteral("presetRestore"), QStringLiteral("presetRestoreFile"), withLink)
+            && opened(QStringLiteral("presetRestoreDialog"))
+            && waitUntil([&] { return !presets.busy() && ui.restorePlan().value(QStringLiteral("verified")).toBool(); }, 10000)
+            && ui.chooseReplace()) {
+            const QString om = obj(QStringLiteral("presetRestoreOmissions"))->property("text").toString();
+            if (!om.contains(QStringLiteral("not be exact")))
+                d.fail(QStringLiteral("omissions not previewed: '%1'").arg(om));
+            find(root, QStringLiteral("presetRestoreDialog"))->setProperty("confirmed", true);
+            pump(50);
+            press(QStringLiteral("presetRestoreOk"));
+            ui.jobDone(QStringLiteral("omissions"));
+            const QString details = obj(QStringLiteral("presetTransferDetails"))->property("text").toString();
+            if (presets.lastResult().value(QStringLiteral("exact")).toBool() || !details.contains(QString(32, QLatin1Char('e'))))
+                d.fail(QStringLiteral("excluded file: exact %1, details '%2'")
+                           .arg(presets.lastResult().value(QStringLiteral("exact")).toBool()).arg(details));
+            else
+                d.log(QStringLiteral("restore with omissions: %1 | %2").arg(ui.resultText(), details));
+        } else {
+            d.fail(QStringLiteral("restore of the backup with an excluded file did not preview"));
+        }
+    }
+
+    // 24. The active preset replaced outside the GUI (the store, as the CLI
+    //     would): the engine itself detaches it as "replaced".
+    {
+        const QString pid = idOf(QStringLiteral("Portable"));
+        press(QStringLiteral("presetLoad_") + pid);
+        if (opened(QStringLiteral("presetDiscardDialog")))
+            press(QStringLiteral("presetDiscardOk"));
+        if (opened(QStringLiteral("reconfigureDialog")))
+            press(QStringLiteral("reconfigureApply"));
+        if (!waitUntil([&] { return engine.presetId() == pid && engine.settled() && !engine.presetModified(); }, 10000)) {
+            d.fail(QStringLiteral("Portable not loaded (%1)").arg(engine.presetText()));
+        } else {
+            const QVariantMap before = engineValues();
+            QVariantMap v = presets.read(pid).value(QStringLiteral("parameters")).toMap();
+            v.insert(QStringLiteral("limiter.ceiling_db"), -9.0);
+            presets.updatePreset(pid, presets.preset(pid).value(QStringLiteral("revision")).toInt(), v);
+            if (!waitUntil([&] {
+                    return engine.presetSource() == QStringLiteral("unsaved")
+                           && engine.detachedFrom().value(QStringLiteral("reason")).toString() == QStringLiteral("replaced");
+                }, 5000)
+                || !engine.presetText().contains(QStringLiteral("replaced")) || engineValues() != before)
+                d.fail(QStringLiteral("replaced elsewhere: %1").arg(engine.presetText()));
+            else
+                d.log(QStringLiteral("replaced elsewhere: '%1', sound unchanged").arg(engine.presetText()));
+        }
+    }
+    return finish(d, warnings);
+}
+
+int runLiveTransferSelfTest(QObject* root, CiaynController& controller, EngineControl& engine, PresetManager& presets,
+                            const QStringList& warnings)
+{
+    Driver d(root, controller, engine, "live-transfer");
+    PresetUi ui(d, root, presets);
+    const int holdMs = qEnvironmentVariableIsEmpty("CIAYN_LIVE_HOLD_MS") ? 4000
+                                                                         : qEnvironmentVariableIntValue("CIAYN_LIVE_HOLD_MS");
+    const QString work = qEnvironmentVariable("CIAYN_LIVE_TRANSFER_DIR");
+    if (work.isEmpty() || !QDir::isAbsolutePath(work)) {
+        d.fail(QStringLiteral("CIAYN_LIVE_TRANSFER_DIR (absolute) is required"));
+        return finish(d, warnings);
+    }
+    if (!waitUntil([&] { return engine.connected() && engine.sampleRate() > 0 && engine.settled(); }, 20000)) {
+        d.fail(QStringLiteral("not connected to the engine: %1").arg(engine.connectionText()));
+        return finish(d, warnings);
+    }
+    const QString p1 = ui.idOf(QStringLiteral("P1 transfer"));
+    if (p1.isEmpty() || !waitUntil([&] { return engine.presetId() == p1; }, 5000)) {
+        d.fail(QStringLiteral("the engine does not run P1 from startup (%1)").arg(engine.presetText()));
+        return finish(d, warnings);
+    }
+    const auto state = [&](const QString& name, const QString& extra = {}) {
+        d.log(QStringLiteral("state %1 instance=%2 preset=\"%3\" source=%4 latency=%5%6")
+                  .arg(name, engine.instanceId(), engine.presetText(), engine.presetSource())
+                  .arg(engine.latencySamples())
+                  .arg(extra.isEmpty() ? QString() : QStringLiteral(" ") + extra));
+        pump(holdMs);
+    };
+    const auto loadP1 = [&] {
+        if (!ui.press(QStringLiteral("presetLoad_") + p1))
+            return false;
+        d.confirmDiscard();
+        return waitUntil([&] { return engine.presetId() == p1 && engine.settled() && !engine.presetModified(); }, 15000);
+    };
+    state(QStringLiteral("ready"));
+
+    // 1. Export P1, delete it (active and startup; replacement Neutral),
+    //    import it through the preview, set it as startup, load it live.
+    const QString exported = work + QStringLiteral("/P1.ciayn-preset.json");
+    if (!ui.chooseFile(QStringLiteral("presetExport_") + p1, QStringLiteral("presetExportFile"), exported)
+        || !ui.jobDone(QStringLiteral("Exported")))
+        return finish(d, warnings);
+    if (ui.press(QStringLiteral("presetDelete_") + p1) && ui.opened(QStringLiteral("presetDeleteDialog"))) {
+        find(root, QStringLiteral("presetReplacement"))->setProperty("currentIndex", 0);   // Neutral
+        ui.press(QStringLiteral("presetDeleteOk"));
+    }
+    if (!waitUntil([&] { return !presets.exists(p1) && engine.presetSource() == QStringLiteral("unsaved"); }, 5000)) {
+        d.fail(QStringLiteral("delete of P1: %1").arg(engine.presetText()));
+        return finish(d, warnings);
+    }
+    state(QStringLiteral("deleted"));
+    if (ui.chooseFile(QStringLiteral("presetImport"), QStringLiteral("presetImportFile"), exported)
+        && ui.opened(QStringLiteral("presetImportDialog"))
+        && waitUntil([&] { return !presets.busy() && ui.importPlan().value(QStringLiteral("status")).toString() == QStringLiteral("ready"); }, 5000)) {
+        ui.press(QStringLiteral("presetImportOk"));
+        ui.jobDone(QStringLiteral("Imported"));
+    }
+    if (!presets.exists(p1)) {
+        d.fail(QStringLiteral("import did not recreate P1 with its id"));
+        return finish(d, warnings);
+    }
+    ui.press(QStringLiteral("presetStartup_") + p1);
+    if (presets.startup() != QStringLiteral("custom:") + p1)
+        d.fail(QStringLiteral("Set as startup: %1").arg(presets.startup()));
+    if (!loadP1()) {
+        d.fail(QStringLiteral("imported P1 not loaded (%1)").arg(engine.presetText()));
+        return finish(d, warnings);
+    }
+    state(QStringLiteral("imported"));
+
+    // 2. Back up; replace-restore an empty backup, then the full one.
+    const QString backup = work + QStringLiteral("/library.ciayn-backup");
+    if (!ui.chooseFile(QStringLiteral("presetBackup"), QStringLiteral("presetBackupFile"), backup)
+        || !ui.jobDone(QStringLiteral("Backed up")))
+        return finish(d, warnings);
+    if (ui.previewRestore(work + QStringLiteral("/empty.ciayn-backup")) && ui.chooseReplace()) {
+        ui.confirmRestore();
+        ui.jobDone(QStringLiteral("Restored"));
+    }
+    if (presets.exists(p1)
+        || !waitUntil([&] { return engine.presetSource() == QStringLiteral("unsaved"); }, 5000)) {
+        d.fail(QStringLiteral("empty restore: P1 kept %1, engine %2").arg(presets.exists(p1)).arg(engine.presetText()));
+        return finish(d, warnings);
+    }
+    state(QStringLiteral("emptied"), QStringLiteral("reason=%1").arg(engine.detachedFrom().value(QStringLiteral("reason")).toString()));
+    if (ui.previewRestore(backup) && ui.chooseReplace()) {
+        ui.confirmRestore();
+        ui.jobDone(QStringLiteral("Restored"));
+    }
+    const bool exact = presets.lastResult().value(QStringLiteral("exact")).toBool();
+    if (!presets.exists(p1) || presets.startup() != QStringLiteral("custom:") + p1 || !exact
+        || !ui.resultText().contains(QStringLiteral("exactly"))) {
+        d.fail(QStringLiteral("full restore: P1 %1, startup %2, exact %3, '%4'")
+                   .arg(presets.exists(p1)).arg(presets.startup()).arg(exact).arg(ui.resultText()));
+        return finish(d, warnings);
+    }
+    d.log(QStringLiteral("restore: %1").arg(ui.resultText()));
+    if (!loadP1()) {
+        d.fail(QStringLiteral("restored P1 not loaded (%1)").arg(engine.presetText()));
+        return finish(d, warnings);
+    }
+    state(QStringLiteral("restored"), QStringLiteral("exact=1 startup=%1").arg(presets.startup()));
+
+    // 3. The script updates P1 with ciayn-presets (not the GUI): the engine
+    //    detaches it as replaced by itself.
+    d.log(QStringLiteral("state await-update id=%1").arg(p1));
+    if (!waitUntil([&] {
+            return engine.presetSource() == QStringLiteral("unsaved")
+                   && engine.detachedFrom().value(QStringLiteral("reason")).toString() == QStringLiteral("replaced");
+        }, 30000)) {
+        d.fail(QStringLiteral("CLI update not detected: %1").arg(engine.presetText()));
+        return finish(d, warnings);
+    }
+    QObject* active = find(root, QStringLiteral("presetActiveText"));
+    const QString shown = active != nullptr ? active->property("text").toString() : QString();
+    if (!shown.contains(QStringLiteral("replaced")))
+        d.fail(QStringLiteral("the GUI does not show the replacement: '%1'").arg(shown));
+    state(QStringLiteral("replaced"), QStringLiteral("shown=\"%1\"").arg(shown));
+
+    // 4. Load the (updated) P1 again.
+    if (!loadP1()) {
+        d.fail(QStringLiteral("updated P1 not loaded (%1)").arg(engine.presetText()));
+        return finish(d, warnings);
+    }
+    state(QStringLiteral("updated"));
+    d.log(QStringLiteral("done"));
     return finish(d, warnings);
 }
 

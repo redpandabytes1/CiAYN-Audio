@@ -27,6 +27,10 @@
 //   --self-test-presets
 //                     the preset workflow through the real UI against
 //                     ciayn-control-sim (see controls_self_test.h)
+//   --self-test-live-transfer
+//                     M18 export / import / backup / restore through the real
+//                     UI on the real engine (needs CIAYN_GUI_TEST_TARGET_SINK=
+//                     ciayn-test-* and --preset-dir; see controls_self_test.h)
 //   --self-test-routing
 //                     live test: press Enable, Bypass, Resume and Stop in the
 //                     real UI, waiting for each state. Refuses to run unless
@@ -369,8 +373,13 @@ int main(int argc, char* argv[])
     const QCommandLineOption presetsTestOpt(
         QStringLiteral("self-test-presets"),
         QStringLiteral("Drive the preset workflow against ciayn-control-sim (pass the simulator's --preset-dir)."));
+    const QCommandLineOption liveTransferTestOpt(
+        QStringLiteral("self-test-live-transfer"),
+        QStringLiteral("Live export/import/backup/restore on the real engine (needs CIAYN_GUI_TEST_TARGET_SINK=ciayn-test-* "
+                       "and --preset-dir)."));
     parser.addOptions({helperOpt, binaryOpt, settingsOpt, selfTestOpt, screenshotsOpt, controlSocketOpt,
-                       controlsTestOpt, liveControlsTestOpt, routingTestOpt, presetDirOpt, presetsTestOpt});
+                       controlsTestOpt, liveControlsTestOpt, routingTestOpt, presetDirOpt, presetsTestOpt,
+                       liveTransferTestOpt});
     parser.process(app);
 
     const QString appDir = QCoreApplication::applicationDirPath();
@@ -391,10 +400,16 @@ int main(int argc, char* argv[])
     const bool controlsTest = parser.isSet(controlsTestOpt);
     const bool liveControlsTest = parser.isSet(liveControlsTestOpt);
     const bool presetsTest = parser.isSet(presetsTestOpt);
-    const bool selfTest = parser.isSet(selfTestOpt) || routingTest || controlsTest || liveControlsTest || presetsTest;
-    if ((routingTest || liveControlsTest)
+    const bool liveTransferTest = parser.isSet(liveTransferTestOpt);
+    const bool selfTest = parser.isSet(selfTestOpt) || routingTest || controlsTest || liveControlsTest || presetsTest
+                          || liveTransferTest;
+    if (liveTransferTest && !parser.isSet(presetDirOpt)) {
+        std::fprintf(stderr, "--self-test-live-transfer needs --preset-dir (the engine's temporary preset directory).\n");
+        return 2;
+    }
+    if ((routingTest || liveControlsTest || liveTransferTest)
         && !qEnvironmentVariable("CIAYN_GUI_TEST_TARGET_SINK").startsWith(QStringLiteral("ciayn-test-"))) {
-        std::fprintf(stderr, "--self-test-routing / --self-test-live-controls need "
+        std::fprintf(stderr, "--self-test-routing / --self-test-live-controls / --self-test-live-transfer need "
                              "CIAYN_GUI_TEST_TARGET_SINK=ciayn-test-<name> (a temporary test sink); "
                              "refusing to touch real routing.\n");
         return 2;
@@ -476,6 +491,8 @@ int main(int argc, char* argv[])
                            ? ciayn::gui::runPresetsSelfTest(root, controller, engineControl, presetManager, warnings)
                        : liveControlsTest
                            ? ciayn::gui::runLiveControlsSelfTest(root, controller, engineControl, warnings)
+                       : liveTransferTest
+                           ? ciayn::gui::runLiveTransferSelfTest(root, controller, engineControl, presetManager, warnings)
                            : runSelfTest(app, root, controller, &settings, warnings, parser.value(screenshotsOpt));
         settings.sync();
         return rc;

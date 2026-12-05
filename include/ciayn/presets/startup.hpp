@@ -9,6 +9,7 @@
 #include <ciayn/control/parameters.hpp>
 #include <ciayn/control/secure_dir.hpp>
 
+#include <chrono>
 #include <string>
 
 namespace ciayn::presets {
@@ -27,7 +28,12 @@ struct StartupLoad {
 
 // `dir` empty: PresetStore::default_dir(). The directory is never created
 // here.
-[[nodiscard]] StartupLoad load_startup(const std::string& request, const std::string& dir);
+// The library is read only under its shared lock; while a writer holds it
+// (a restore), resolution is retried in rounds of `busy_round`, at most
+// `busy_limit` in total, then neutral is used with a "busy" error.
+[[nodiscard]] StartupLoad load_startup(const std::string& request, const std::string& dir,
+                                       std::chrono::milliseconds busy_limit = std::chrono::seconds(10),
+                                       std::chrono::milliseconds busy_round = std::chrono::milliseconds(500));
 
 // For the start-up banner: "neutral", "demo" or "'Name' (custom:<id>)".
 [[nodiscard]] std::string describe_start(const StartupLoad& s);

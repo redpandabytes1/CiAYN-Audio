@@ -13,6 +13,8 @@
 #include <ciayn/control/live_controller.hpp>
 #include <ciayn/control/param_json.hpp>
 #include <ciayn/dsp/fir_design.hpp>
+#include <ciayn/presets/preset_store.hpp>
+#include <ciayn/presets/probe.hpp>
 
 #include "rt_guard.hpp"
 #include "test_check.hpp"
@@ -479,6 +481,160 @@ void detach()
     check(n.ctl->identity().source == PresetIdentity::Source::custom, "(k2) no preset directory: no self-check");
 }
 
+// M18 §4.7: the self-check with the preset library's probe detects a
+// replaced file (another process, e.g. ciayn-presets), not only a deleted
+// one, and never touches the audio.
+void probe_self_check()
+{
+    char tmpl[] = "/tmp/ciayn-probe-XXXXXX";
+    if (::mkdtemp(tmpl) == nullptr) {
+        check(false, "mkdtemp");
+        return;
+    }
+    const std::string dir = std::string(tmpl) + "/presets";
+    ciayn::presets::PresetStore store;   // "another process"
+    static_cast<void>(store.open(dir, true));
+    const ChainConfig c = factory(Preset::demo);
+    ciayn::presets::Preset p;
+    static_cast<void>(store.create("Watched", "", c, {}, 0, p));
+
+    const auto make = [&](Rig& r, ciayn::presets::StoreProbe*& probe) {
+        auto pr = std::make_unique<ciayn::presets::StoreProbe>(Fd(::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC)));
+        probe = pr.get();
+        r.ctl->set_preset_probe(std::move(pr));
+    };
+    auto t = Clock::now() + 10s;
+    const auto tick = [&](Rig& r) {
+        t += 1001ms;
+        r.ctl->check_active_preset(t);
+    };
+
+    Rig r(c, custom(p.id, "Watched", p.revision), 48000);
+    ciayn::presets::StoreProbe* probe = nullptr;
+    make(r, probe);
+    tick(r);
+    const auto reads = probe->file_reads();
+    tick(r);
+    check(r.ctl->identity().source == PresetIdentity::Source::custom && reads == 1 && probe->file_reads() == 1,
+          "(m18) probe: unchanged file stays custom; an unchanged stat is not read again");
+
+    // A rename elsewhere: name and revision follow, not modified.
+    ciayn::presets::Preset q;
+    static_cast<void>(store.rename(p.id, p.revision, "Renamed", nullptr, q));
+    tick(r);
+    check(r.ctl->identity().source == PresetIdentity::Source::custom && r.ctl->identity().name == "Renamed"
+              && r.ctl->identity().revision == q.revision && !r.ctl->preset_modified(),
+          "(m18) renamed by another process: still custom, name and revision refreshed, not modified");
+
+    // The lock held by a writer: no verdict this round; detected after.
+    ChainConfig other = c;
+    other.limiter.ceiling_db = -9.0;
+    {
+        ciayn::control::DirLock held;
+        std::string error;
+        static_cast<void>(held.lock(store.dir_fd(), ".lock", ciayn::control::DirLock::Kind::exclusive, 1000ms, error));
+        // Replace the content behind the lock (as a restore would).
+        ciayn::presets::Preset w = q;
+        w.config = other;
+        ++w.revision;
+        static_cast<void>(ciayn::control::write_atomic(store.dir_fd(), p.id + ".json", ciayn::presets::serialize(w),
+                                                       ciayn::control::WriteMode::replace, error));
+        tick(r);
+        check(r.ctl->identity().source == PresetIdentity::Source::custom,
+              "(m18) library locked by a writer: no verdict this round (never reads during a change)");
+    }
+    const ChainConfig before = r.ctl->desired();
+    const auto issued = r.ctl->tickets_issued();
+    const std::size_t queued = r.bridge.queued();
+    tick(r);
+    check(r.ctl->identity().source == PresetIdentity::Source::unsaved && r.ctl->identity().detached_reason == "replaced"
+              && r.ctl->identity().detached_id == p.id && r.ctl->preset_modified(),
+          "(m18) replaced content: unsaved, detached_from reason 'replaced', modified");
+    check(same_config(r.ctl->desired(), before) && r.ctl->tickets_issued() == issued && r.bridge.queued() == queued,
+          "(m18) replaced: all 21 values unchanged, no ticket, nothing queued");
+
+    // ciayn-presets update with other values, through the store API.
+    Rig u(c, custom(p.id, "Renamed", 0), 48000);
+    ciayn::presets::StoreProbe* up = nullptr;
+    make(u, up);
+    ciayn::presets::Preset cur;
+    static_cast<void>(store.read(p.id, cur));
+    static_cast<void>(store.update(p.id, cur.revision, c, cur));   // back to c: matches what u loaded
+    tick(u);
+    check(u.ctl->identity().source == PresetIdentity::Source::custom && u.ctl->identity().revision == cur.revision,
+          "(m18) the file now equals the loaded values: custom, revision refreshed");
+    static_cast<void>(store.update(p.id, cur.revision, other, cur));
+    tick(u);
+    check(u.ctl->identity().source == PresetIdentity::Source::unsaved && u.ctl->identity().detached_reason == "replaced",
+          "(m18) updated elsewhere with other values: detached as replaced within 1 s");
+
+    // The running values saved elsewhere (a GUI "Update preset" before its adopt).
+    static_cast<void>(store.update(p.id, cur.revision, c, cur));
+    Rig s(c, custom(p.id, "Renamed", cur.revision), 48000);
+    ciayn::presets::StoreProbe* sp = nullptr;
+    make(s, sp);
+    tick(s);
+    const RequestOutcome set = s.ctl->set_parameters({{ParamId::limiter_ceiling, ParamValue{-9.0, {}}}}, false);
+    static_cast<void>(s.wait(set.ticket, true));
+    // Now desired != loaded; the running values are written to the file.
+    static_cast<void>(store.update(p.id, cur.revision, s.ctl->desired(), cur));
+    tick(s);
+    check(s.ctl->identity().source == PresetIdentity::Source::custom && !s.ctl->preset_modified()
+              && s.ctl->identity().revision == cur.revision,
+          "(m18) the running values saved elsewhere: stays custom, not modified");
+
+    // Garbage, an interrupted restore, deletion.
+    Rig g(c, custom(p.id, "X", 0), 48000);
+    ciayn::presets::StoreProbe* gp = nullptr;
+    make(g, gp);
+    { std::ofstream f(dir + "/.restore-journal"); f << "{}"; }
+    { std::ofstream f(dir + "/" + p.id + ".json"); f << "garbage"; }
+    tick(g);
+    check(g.ctl->identity().source == PresetIdentity::Source::custom,
+          "(m18) interrupted restore journal present: skipped");
+    std::filesystem::remove(dir + "/.restore-journal");
+    tick(g);
+    check(g.ctl->identity().source == PresetIdentity::Source::unsaved && g.ctl->identity().detached_reason == "replaced",
+          "(m18) file overwritten with garbage: replaced");
+    Rig m(c, custom(p.id, "X", 0), 48000);
+    ciayn::presets::StoreProbe* mp = nullptr;
+    make(m, mp);
+    std::filesystem::remove(dir + "/" + p.id + ".json");
+    tick(m);
+    check(m.ctl->identity().source == PresetIdentity::Source::unsaved && m.ctl->identity().detached_reason == "missing",
+          "(m18) deleted: missing (M17 behaviour kept)");
+
+    // A directory created after the engine started (path-based probe):
+    // absent -> no verdict; once created, a replaced preset is detected.
+    {
+        const std::string later = std::string(tmpl) + "/later";
+        ciayn::presets::PresetStore ls;
+        static_cast<void>(ls.open(later, true));
+        ciayn::presets::Preset lp;
+        static_cast<void>(ls.create("Late", "", c, {}, 0, lp));
+        // A directory that does not exist: nothing is judged.
+        Rig a(c, custom(lp.id, "Late", lp.revision), 48000);
+        a.ctl->set_preset_probe(ciayn::presets::make_store_probe(Fd(), std::string(tmpl) + "/absent"));
+        tick(a);
+        check(a.ctl->identity().source == PresetIdentity::Source::custom,
+              "(m18) path probe, directory absent: no verdict (as M17 without a directory)");
+        Rig b(c, custom(lp.id, "Late", lp.revision), 48000);
+        b.ctl->set_preset_probe(ciayn::presets::make_store_probe(Fd(), later));
+        tick(b);
+        check(b.ctl->identity().source == PresetIdentity::Source::custom, "(m18) path probe: opened lazily, unchanged");
+        ChainConfig later_values = c;
+        later_values.limiter.ceiling_db = -9.0;
+        ciayn::presets::Preset lq;
+        static_cast<void>(ls.update(lp.id, lp.revision, later_values, lq));
+        tick(b);
+        check(b.ctl->identity().source == PresetIdentity::Source::unsaved && b.ctl->identity().detached_reason == "replaced"
+                  && same_config(b.ctl->desired(), c),
+              "(m18) path probe (directory created after start): replaced detected, values kept");
+        check(ciayn::presets::make_store_probe(Fd(), "") == nullptr, "(m18) no directory and no path: no probe");
+    }
+    std::filesystem::remove_all(tmpl);
+}
+
 // Factory loads keep their M15 behaviour.
 void factory_loads()
 {
@@ -549,6 +705,7 @@ int main()
     adopt_and_modified();
     startup();
     detach();
+    probe_self_check();
     factory_loads();
     rt_safety();
     request_size();

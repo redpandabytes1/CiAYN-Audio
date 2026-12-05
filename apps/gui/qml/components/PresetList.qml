@@ -7,7 +7,8 @@ import CiAYN.Gui
 
 // Presets card (M17): factory presets (read-only) and the user's saved
 // presets, with Load, Set as startup, Duplicate, Rename, Delete, Save as and
-// Update. The active row and "modified" come from the engine's identity
+// Update; M18: Export per preset, Import, Back up and Restore (previewed,
+// run in the background with progress). The active row and "modified" come from the engine's identity
 // (get_status), never from the selection; the startup marker from the
 // preset store (startup.json). Every change goes through PresetManager /
 // EngineControl, whose messages are shown verbatim.
@@ -183,7 +184,7 @@ Card {
                     ActionButton {
                         objectName: "presetStartup_" + row.modelData.id
                         text: qsTr("Set as startup")
-                        enabled: row.usable && row.modelData.startup !== true && PresetManager.available
+                        enabled: row.usable && row.modelData.startup !== true && PresetManager.available && !PresetManager.busy
                         onClicked: root.report(PresetManager.setStartup(row.custom ? "custom:" + row.modelData.id
                                                                                    : row.modelData.id),
                                                qsTr("“%1” is now the startup preset.").arg(row.modelData.title))
@@ -191,21 +192,28 @@ Card {
                     ActionButton {
                         objectName: "presetDuplicate_" + row.modelData.id
                         text: qsTr("Duplicate…")
-                        enabled: row.usable && PresetManager.available
+                        enabled: row.usable && PresetManager.available && !PresetManager.busy
                         onClicked: nameDialog.openFor("duplicate", row.modelData)
                     }
                     ActionButton {
                         objectName: "presetRename_" + row.modelData.id
                         visible: row.custom
                         text: qsTr("Rename…")
-                        enabled: row.usable
+                        enabled: row.usable && !PresetManager.busy
                         onClicked: nameDialog.openFor("rename", row.modelData)
+                    }
+                    ActionButton {
+                        objectName: "presetExport_" + row.modelData.id
+                        text: qsTr("Export…")
+                        enabled: row.usable && PresetManager.available && !PresetManager.busy
+                        onClicked: transfer.startExport(row.modelData)
                     }
                     ActionButton {
                         objectName: "presetDelete_" + row.modelData.id
                         visible: row.custom
                         text: qsTr("Delete…")
                         variant: "danger"
+                        enabled: !PresetManager.busy
                         onClicked: deleteDialog.openFor(row.modelData)
                     }
                 }
@@ -221,15 +229,84 @@ Card {
             objectName: "presetSaveAs"
             text: qsTr("Save as…")
             enabled: root.live && EngineControl.settled && EngineControl.presetsSupported && PresetManager.available
+                     && !PresetManager.busy
             onClicked: nameDialog.openFor("save", ({}))
         }
         ActionButton {
             objectName: "presetUpdate"
             text: root.source === "custom" ? qsTr("Update “%1”").arg(EngineControl.preset) : qsTr("Update")
             enabled: root.live && root.source === "custom" && EngineControl.presetModified && EngineControl.settled
+                     && !PresetManager.busy
             onClicked: updateDialog.open()
         }
         Item { Layout.fillWidth: true }
+        ActionButton {
+            objectName: "presetImport"
+            text: qsTr("Import…")
+            enabled: PresetManager.available && !PresetManager.busy
+            onClicked: transfer.startImport()
+        }
+        ActionButton {
+            objectName: "presetBackup"
+            text: qsTr("Back up…")
+            enabled: PresetManager.available && !PresetManager.busy
+            onClicked: transfer.startBackup()
+        }
+        ActionButton {
+            objectName: "presetRestore"
+            text: qsTr("Restore…")
+            enabled: PresetManager.available && !PresetManager.busy
+            onClicked: transfer.startRestore()
+        }
+    }
+    // Background preset job (M18): stage, progress, Cancel.
+    RowLayout {
+        objectName: "presetJobStrip"
+        visible: PresetManager.busy
+        Layout.fillWidth: true
+        spacing: Theme.s2
+        Label {
+            objectName: "presetJobText"
+            text: PresetManager.progressText
+            color: Theme.textMuted
+            font.pixelSize: Theme.fontLabel
+        }
+        ProgressBar {
+            objectName: "presetJobBar"
+            Layout.fillWidth: true
+            from: 0
+            to: 1
+            indeterminate: PresetManager.progress < 0
+            value: Math.max(0, PresetManager.progress)
+        }
+        ActionButton {
+            objectName: "presetJobCancel"
+            text: PresetManager.canCancel ? qsTr("Cancel") : qsTr("Finishing…")
+            enabled: PresetManager.canCancel
+            onClicked: PresetManager.cancelJob()
+        }
+    }
+    Label {
+        objectName: "presetTransferResult"
+        visible: transfer.resultText.length > 0
+        text: transfer.resultText
+        color: transfer.resultIsError ? Theme.error : Theme.textMuted
+        font.pixelSize: Theme.fontLabel
+        wrapMode: Text.WordWrap
+        Layout.fillWidth: true
+    }
+    Label {
+        objectName: "presetTransferDetails"
+        visible: transfer.resultDetails.length > 0
+        text: transfer.resultDetails.map(x => "• " + x).join("\n")
+        color: Theme.warn
+        font.pixelSize: Theme.fontLabel
+        wrapMode: Text.WordWrap
+        Layout.fillWidth: true
+    }
+    PresetTransferDialogs {
+        id: transfer
+        objectName: "presetTransfer"
     }
     Label {
         objectName: "presetMessage"

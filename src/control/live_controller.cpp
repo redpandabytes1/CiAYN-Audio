@@ -622,11 +622,43 @@ RequestOutcome LiveController::detach_preset(const std::string& id, const std::s
 
 void LiveController::check_active_preset(Clock::time_point now)
 {
-    if (!preset_dir_.valid() || identity_.source != PresetIdentity::Source::custom || composite_ || reconfigure_)
+    if ((!preset_dir_.valid() && !probe_) || identity_.source != PresetIdentity::Source::custom || composite_
+        || reconfigure_)
         return;
     if (now - last_preset_check_ < std::chrono::seconds(1))
         return;
     last_preset_check_ = now;
+    if (probe_) {
+        using V = ActivePresetProbe::Verdict;
+        const ActivePresetProbe::Result r = probe_->check(identity_.id);
+        switch (r.verdict) {
+        case V::missing:
+            static_cast<void>(detach_preset(identity_.id, "missing"));
+            break;
+        case V::invalid:
+            static_cast<void>(detach_preset(identity_.id, "replaced"));
+            break;
+        case V::changed:
+            if (same_config(r.config, loaded_)) {
+                // Renamed (or re-saved unchanged) elsewhere.
+                identity_.name = r.name;
+                identity_.revision = r.revision;
+            } else if (same_config(r.config, desired_)) {
+                // The running values were saved into this preset elsewhere.
+                identity_.name = r.name;
+                identity_.revision = r.revision;
+                loaded_ = desired_;
+            } else {
+                static_cast<void>(detach_preset(identity_.id, "replaced"));
+            }
+            break;
+        case V::unchanged:
+        case V::busy:
+        case V::unknown:
+            break;
+        }
+        return;
+    }
     struct stat st {};
     const std::string name = identity_.id + ".json";
     if (::fstatat(preset_dir_.get(), name.c_str(), &st, AT_SYMLINK_NOFOLLOW) != 0 && errno == ENOENT)

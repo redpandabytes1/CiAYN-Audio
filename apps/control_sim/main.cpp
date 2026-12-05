@@ -24,7 +24,11 @@
 #include <ciayn/control/live_controller.hpp>
 #include <ciayn/control/protocol.hpp>
 #include <ciayn/control/secure_dir.hpp>
+#include <ciayn/presets/probe.hpp>
 #include <ciayn/presets/startup.hpp>
+
+#include <fcntl.h>
+#include <memory>
 
 #include <atomic>
 #include <chrono>
@@ -184,6 +188,8 @@ int main(int argc, char** argv)
     copt.inject_worker_start_failure = no_worker;
     LiveController controller(bridge, start.identity, copt);
     controller.set_startup_report(start.report);
+    if (auto probe = ciayn::presets::make_store_probe(start.preset_dir, start.dir))
+        controller.set_preset_probe(std::move(probe));
     controller.set_preset_dir(std::move(start.preset_dir));
 
     SimAudio audio(bridge);

@@ -514,7 +514,7 @@ int main(int argc, char* argv[])
 
     std::optional<ciayn::app::ControlHost> control;
     if (endpoint.is_open()) {
-        control.emplace(loop, bridge, start.identity, start.report, std::move(start.preset_dir), "manual",
+        control.emplace(loop, bridge, start.identity, start.report, std::move(start.preset_dir), start.dir, "manual",
                         std::move(endpoint), control_path);
         app.control = &*control;
     }

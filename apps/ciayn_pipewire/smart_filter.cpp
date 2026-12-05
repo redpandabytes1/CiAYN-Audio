@@ -532,7 +532,7 @@ int run_smart_filter(presets::StartupLoad start, const char* smart_target, contr
 
     std::optional<ControlHost> control;
     if (endpoint.is_open()) {
-        control.emplace(loop, bridge, start.identity, start.report, std::move(start.preset_dir), "smart",
+        control.emplace(loop, bridge, start.identity, start.report, std::move(start.preset_dir), start.dir, "smart",
                         std::move(endpoint), std::move(control_path));
         s.control = &*control;
     }

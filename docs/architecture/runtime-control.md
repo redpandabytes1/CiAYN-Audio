@@ -1,4 +1,4 @@
-# CiAYN Audio - Runtime Control API (v1, Milestone 15; M16 and M17 additions)
+# CiAYN Audio - Runtime Control API (v1, Milestone 15; M16, M17 and M18 additions)
 
 ## Purpose
 
@@ -222,8 +222,38 @@ User presets; all additive. Details in [presets.md](presets.md).
   `reconfigure_in_progress` (M16 clients already retry).
 - The engine checks, at most once a second when serving `get_status` /
   `get_parameters`, that its active custom preset's file still exists. If
-  not, it detaches itself (`reason: "missing"`).
+  not, it detaches itself (`reason: "missing"`). M18 extends this check
+  (below).
 - `load_preset neutral|demo` responses are unchanged.
+
+### Additions in M18 (protocol still v1)
+
+No new command or field. The engine's active-preset self-check now also
+detects a **replaced** file, without the GUI:
+
+- `LiveController::set_preset_probe(std::unique_ptr<ActivePresetProbe>)`.
+  The interface is in `ciayn_control`; `ciayn-audio` and
+  `ciayn-control-sim` inject `presets::StoreProbe`, so `ciayn_control`
+  still does not depend on `ciayn_presets`. It runs on the control thread
+  only, at most once a second, never on the RT path, and not while a
+  staged configuration or a reconfiguration is pending.
+- The probe takes the preset library's shared lock without waiting (busy,
+  or an interrupted restore journal → no verdict this round), reads the
+  file only if its inode, size or times changed, and compares the parsed
+  parameters exactly with what was loaded.
+- Verdicts: deleted → `detach` with `reason: "missing"` (as M17);
+  unreadable, invalid, incompatible or different parameters →
+  **`reason: "replaced"`** (a new value of the existing
+  `detached_from.reason`): identity `unsaved`, `preset_modified` true; the
+  audio, the desired values and tickets are untouched and nothing is
+  queued. Equal parameters with a new name or revision (a rename or an
+  identical save elsewhere) → the identity's name and revision follow, still
+  custom and not modified.
+- If the engine started before the preset directory existed, the probe
+  opens it by path once it appears; until then there is no verdict.
+- Startup resolution never reads the library while a restore holds it: it
+  retries for up to 10 s, then starts neutral with a "busy"
+  `startup.error`. Details in [presets.md](presets.md#readers-during-a-restore).
 
 ## Parameters
 

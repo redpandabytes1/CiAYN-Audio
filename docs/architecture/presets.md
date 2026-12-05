@@ -1,4 +1,4 @@
-# CiAYN Audio - User Presets & Profile Management (v1, Milestone 17)
+# CiAYN Audio - User Presets & Profile Management (v1, Milestone 17; M18 import, export & backup)
 
 ## Purpose
 
@@ -17,6 +17,11 @@ factory preset. M17 adds **user presets**:
 The factory presets `neutral` and `demo` are unchanged. They stay compiled
 in and read-only; "Duplicate" turns one into an editable user preset.
 
+M18 makes presets portable: single-preset **export** and **import** (with a
+preview and an explicit conflict policy), a whole-library **backup** in one
+checksummed file, and a transactional **restore** with crash recovery. See
+[Import, export, backup and restore (M18)](#import-export-backup-and-restore-m18).
+
 ## Components
 
 | Component | Where | Qt |
@@ -29,6 +34,8 @@ in and read-only; "Duplicate" turns one into an editable user preset.
 | `ciayn-ctl preset custom:…`, `save-as`, `delete` | `tools/ciayn-ctl` | – |
 | `ciayn-routing --preset startup --preset-dir DIR` | `tools/ciayn-routing` | – |
 | `PresetManager` (QML singleton), Presets card and dialogs | `apps/gui/src/preset_manager.*`, `qml/components/PresetList.qml` | yes (GUI only) |
+| M18: SHA-256 / base64 (`digest`), export / import (`transfer`), backup / restore plans (`backup`), the restore transaction (`restore.cpp`), the engine's active-preset probe (`probe`) | `include/ciayn/presets/`, `src/presets/` | no |
+| M18: `PresetJobs` worker thread, transfer dialogs | `apps/gui/src/preset_jobs.*`, `qml/components/PresetTransferDialogs.qml` | yes (GUI only) |
 
 `ldd` of `ciayn-audio`, `ciayn-control-sim`, `ciayn-preset-info` and
 `ciayn-presets` shows no Qt.
@@ -124,9 +131,11 @@ means `neutral`.
   A crash leaves either the complete old file or the complete new file.
   Leftover temporary files are ignored and removed after 10 minutes.
 - **Lock:** every change holds `flock(LOCK_EX)` on `presets/.lock`, which
-  is never removed, for milliseconds. The engine's startup resolution
-  takes `LOCK_SH` (waiting at most 500 ms, then reading without it; the
-  files are atomic either way).
+  is never removed, for milliseconds. Since M18 **every reader** (list,
+  show, startup, export, backup, the engine's startup resolution and its
+  self-check) holds `LOCK_SH` and never reads without it: a lock that
+  cannot be taken in time gives a *busy* result, never an unlocked read
+  (see [Readers during a restore](#readers-during-a-restore)).
 - Corrupt files are never deleted automatically and never loaded.
   Directory errors (EACCES, ENOSPC, EROFS, …) are reported as such; nothing
   is half-written.
@@ -221,7 +230,10 @@ neutral|demo|startup|custom:<id>` and `--preset-dir DIR`. In `main()`,
 before the controller and before any prepare:
 
 1. the request is resolved through the store (`startup` reads
-   `startup.json`) under the shared lock;
+   `startup.json`) under the shared lock. While a restore holds the
+   library, resolution is retried in 500 ms rounds for up to 10 s, then
+   the engine starts with neutral and `startup.error` "preset library busy
+   (a restore is in progress); started with Neutral" (M18);
 2. on success, the configuration is stored into the chain and the identity
    set; the banner and `get_status.startup` report
    `{requested, loaded: "custom:<id>", error: null}`;
@@ -252,7 +264,7 @@ then removed from the GUI settings.
 ## Tools
 
 `ciayn-presets` (C++, no Qt; `--json`, `--preset-dir`; exit 0 ok, 1
-refused, 2 usage/validation):
+refused, 2 usage/validation, 3 backup integrity failure):
 
 ```
 ciayn-presets list
@@ -264,6 +276,13 @@ ciayn-presets rename ID --revision R --name N
 ciayn-presets duplicate ID|NAME|neutral|demo --name N
 ciayn-presets delete ID|NAME [--revision R] [--startup-replacement SEL]
 ciayn-presets startup [get | set neutral|demo|custom:ID]
+ciayn-presets export ID|NAME|neutral|demo --output FILE [--force]           # M18
+ciayn-presets import FILE [--name N] [--on-conflict rename|skip] [--dry-run]
+ciayn-presets backup --output FILE [--force]
+ciayn-presets verify-backup FILE      # with an existing library: also the restore preview
+ciayn-presets restore FILE [--mode merge|replace] [--on-conflict keep-local|keep-both|use-backup]
+                           [--startup keep|backup] [--dry-run] [--yes]
+ciayn-presets recover                 # report / finish an interrupted restore
 ```
 
 `--values` accepts `show --json` output or a bare parameter object.
@@ -370,9 +389,244 @@ as the GUI.
 ## Limitations (v1)
 
 - Changes to the startup selection apply at the next start.
-- No import/export UI (files can be copied; `ciayn-presets validate FILE`
-  checks one), no sync, no per-device profiles.
+- No sync and no per-device profiles. Backup checksums detect corruption,
+  not tampering (see M18 below).
+- An explicit restart (or a crash restart) of the engine briefly passes
+  **unprocessed** audio to the output until the new engine processes
+  (about 50 ms measured in the M18 live test). The startup preset applies
+  from the new engine's first processed block; the unprocessed interval
+  itself is routing behaviour, unchanged by M17/M18.
 - Labels are asserted by the client (same-user socket). The engine
   validates every value; the identity is display information.
-- An engine without a usable preset directory relies on `detach_preset`
-  alone (no self-check).
+- An engine whose preset directory does not exist yet makes no judgement
+  about its active preset until the directory appears (M18: the probe then
+  opens it); until then it relies on `detach_preset` alone.
+
+## Import, export, backup and restore (M18)
+
+### Export
+
+An export **is a schema-v1 preset document** plus one top-level member:
+
+```json
+"export": {"format": "ciayn-preset-export", "format_version": 1,
+           "exported_at": "2026-12-05T12:00:00Z",
+           "exported_by": {"app": "ciayn-audio", "version": "0.1.0"},
+           "origin": "custom" | "factory", "factory": "demo"}
+```
+
+It passes the M17 parser unchanged (unknown members are kept), so an M17
+installation can use it when copied as `<id>.json`. A custom export keeps
+the id, revision, dates, source and unknown members; a factory export is a
+fresh document named "Neutral (factory)" / "Demo (factory)" with a new id.
+No paths, user or host names are written. The output file is created
+atomically (0600, `O_NOFOLLOW` parent, `RENAME_NOREPLACE`); an existing
+file is replaced only with `--force` or the dialog's confirmation.
+
+### Import
+
+Inputs (an export, or a raw `<id>.json` from another installation) are read
+with `O_NOFOLLOW|O_NONBLOCK`, must be regular files ≤ 128 KiB, and go
+through the same validation as a locally created preset. The **preview**
+(read-only) reports `ready`, `needs_migration`, `already_present`,
+`conflict`, `incompatible` (refused) or `corrupted` (refused), the origin,
+the exporting version, warnings and a parameter summary. Nothing is ever
+overwritten:
+
+| Situation | Result |
+|---|---|
+| id unused, name free | created with the **same id** |
+| same id, identical content | `already_present`: nothing written |
+| same id, different content | created with a **new id** |
+| name taken (case-insensitive) | `rename` (default: "Name (imported)", "Name (imported 2)", …), `skip`, or an explicit `--name` |
+
+The commit re-plans under the exclusive lock and refuses with `conflict` if
+the library changed since the preview (a fingerprint over every preset
+file's id, revision and SHA-256, plus the startup selection). The stored
+file has revision 1 and an `imported {at, by_version, original_id,
+original_name, export}` member.
+
+### Backup format
+
+One JSON file, `*.ciayn-backup`, uncompressed (no dependency, no
+decompression bomb, entries addressed by validated id, never by path):
+
+```json
+{"format": "ciayn-preset-backup", "format_version": 1, "created_at": "…",
+ "created_by": {"app": "ciayn-audio", "version": "0.1.0"}, "preset_schema_version": 1,
+ "startup": {"selection": "custom:<id>", "explicit": true},
+ "entries": [{"file": "<id>.json", "id": "<id>", "name": "Late night", "status": "ok",
+              "schema_version": 1, "revision": 3, "bytes": 2871, "sha256": "<hex>",
+              "content": "<base64 of the exact bytes>"}],
+ "excluded": [{"file": "<id>.json", "reason": "is a symbolic link"}],
+ "manifest_sha256": "<hex>"}
+```
+
+- **Every safe, validly named preset file is included byte-exact**, with
+  its status: `ok`, `upgraded`, `incompatible` or `invalid` (unknown name,
+  schema and revision are null).
+- Files failing the safety checks (symlink, hard link, foreign owner,
+  > 64 KiB, not regular) are **never read** and listed in `excluded`.
+- Never included: `.lock`, temporary and `.restore-*` files, the journal,
+  `snapshots/`, factory presets, GUI settings.
+- Limits: ≤ 1000 entries, ≤ 64 KiB each, ≤ 96 MiB in all.
+- **Verification** refuses the whole archive on any problem: strict parse,
+  format and version (newer → refused), every `file == id + ".json"`
+  (`../`, `/`, `startup.json`, non-hex, duplicates → refused), strict
+  base64, length, per-entry SHA-256, the re-parsed status, duplicate ids or
+  names, and the **manifest digest** (SHA-256 over the sorted file, bytes,
+  checksum and status lines, the startup and the excluded list). A startup
+  reference to a missing or unusable entry is a warning.
+- These are **integrity checks, not authenticity**: someone editing the
+  file deliberately can recompute them.
+
+### Restore
+
+The preview (read-only) lists, per entry: `add`, `already_present`,
+`replace` (use the backup's), `keep_both` (restored as "X (restored)" with
+a new id), `add_readonly` (an invalid or incompatible entry, restored
+byte-exact, listed as such and never loadable), `omitted` with a reason, and
+in replace mode `remove`. It also lists local unsafe files ("not managed";
+never touched), the startup change, and whether a safety snapshot is
+needed.
+
+- **Merge** (default) adds the backup's presets. Same id with different
+  content follows `--on-conflict keep-local` (default), `keep-both` or
+  `use-backup`. `--startup keep` (default) or `backup`, following any id
+  remapping; an unusable reference becomes neutral with a warning.
+- **Replace** (`--yes` / the dialog's checkbox) makes the library the
+  backup, ids kept, and removes local presets that are not in it.
+- **Omissions are always listed** (`excluded_at_backup`,
+  `conflict_kept_local`, `skipped_by_policy`, `conflict_unrewritable`: an
+  unparsed entry's id cannot be rewritten for keep-both).
+- **`exact`** is true only for a replace restore of a backup with no
+  excluded file, every entry restored with its id and bytes, the startup as
+  recorded, and no unsafe local file left. Otherwise the result says
+  "restored with omissions" and lists them; nothing claims an exact
+  restoration it did not make.
+- Before a replace or an overwrite, a **safety snapshot** of the current
+  library is written to `presets/snapshots/pre-restore-<UTC>-<hex>.ciayn-backup`
+  (0700 directory; the 5 newest are kept) and its path is shown.
+
+**Transaction.** Every instant, each preset-named file is complete and
+`startup.json` names an existing file.
+
+| Phase | Lock | Action |
+|---|---|---|
+| A. snapshot | shared | the safety backup (replace / use-backup) |
+| B. stage | shared | each new content to `.restore-<txn>-<id>.new` (fsync) |
+| C. begin | **exclusive** | recover any interrupted restore; re-plan; a changed library → abort, nothing changed |
+| D. journal | excl. | `.restore-journal`: `prepared`, old / safe / new startup, create / replace / remove lists |
+| E. originals | excl. | copy each file to be replaced or removed to `.orig`; journal `applying` |
+| F. safe startup | excl. | `startup.json` → neutral if it names a replaced or removed file |
+| G. apply | excl. | create (`RENAME_NOREPLACE`), replace (`renameat`), remove (`unlinkat`), fsync |
+| H. final startup | excl. | the new startup |
+| I. commit | excl. | journal `committed` |
+| J. cleanup | excl. | remove staging files and the journal; prune snapshots |
+
+The large writes (A, B) run under the shared lock; the exclusive section is
+small renames and fsyncs. An error in C–I rolls back at once. Cancellation
+is honoured until C; from C the restore completes or rolls back. **Recovery**
+(`recover_pending`) runs under the exclusive lock before every change,
+before every `ciayn-presets` command and when the GUI finds a pending
+journal: `prepared` / `applying` → roll back (startup to neutral if needed,
+created files removed, originals renamed back, the old startup written);
+`committed` → cleanup only. Every step is idempotent, so a crash during
+recovery is recovered again. Orphaned staging files without a journal are
+removed only after 10 minutes.
+
+### Readers during a restore
+
+No code reads preset files or `startup.json` without `LOCK_SH`, and a
+restore holds `LOCK_EX` from C to J, so no reader ever sees a restore in
+progress:
+
+- `list`, `show`, `startup`, export, backup and previews wait up to 2 s
+  (the GUI 300 ms), then return `busy` ("the preset library is being
+  changed (a restore may be in progress); try again"). The GUI keeps its list and retries after 500 ms.
+- The engine's startup resolution retries in 500 ms rounds for up to 10 s,
+  then starts neutral with a "busy" `startup.error`.
+- An **interrupted** journal (its writer died) is read through its logical
+  view, read-only: `prepared` / `applying` → the pre-restore state (old
+  startup, `.orig` copies, created files absent); `committed` → the files.
+- The engine's self-check tries the lock once without waiting; busy → no
+  verdict that round.
+
+### The engine detects a replaced preset by itself
+
+`LiveController` takes an optional `ActivePresetProbe` (interface in
+`ciayn_control`); `ciayn-audio` and `ciayn-control-sim` inject
+`presets::StoreProbe` (in `ciayn_presets`; the dependency direction is
+unchanged). At most once a second, from `get_status` / `get_parameters`,
+on the control thread:
+
+1. `LOCK_SH` without waiting (busy → no verdict); a pending journal → no
+   verdict;
+2. `fstatat` of `<id>.json`: missing → detach, reason `missing`;
+3. unchanged inode, size and times since the last verified read → nothing
+   is read;
+4. otherwise the file is read and parsed: unreadable, invalid,
+   incompatible, or parameters different from what was loaded → detach,
+   reason **`replaced`** (identity unsaved, `detached_from {id, name,
+   reason}`, modified; the audio, the desired values and tickets are
+   untouched). Equal parameters but a new name or revision → the identity
+   follows (still custom, not modified).
+
+So `ciayn-presets update`, a restore or a manual edit is detected without
+the GUI. A probe on a directory that does not exist yet opens it once it
+appears. Without a probe the M17 `fstatat` check is unchanged.
+
+### Validation (M18)
+
+- `ciayn_digest_test`: NIST SHA-256 vectors, random buffers against
+  `sha256sum`, base64 round trips and strict decoding.
+- `ciayn_transfer_test`: bit-exact round trips, factory exports, every
+  conflict rule, refused inputs (truncation, invalid UTF-8, duplicate keys,
+  NaN, unknown parameter, schema 2, symlink, FIFO, directory, oversize),
+  migration, rate warnings, the fingerprint check, output faults, and no
+  local information in the output.
+- `ciayn_backup_test`: full, empty and mixed libraries, unsafe files
+  excluded, and every tampering / truncation / limit case refused.
+- `ciayn_restore_test`: merge policies, replace, invalid preservation,
+  omissions, startup handling, and the fault matrix: an error and a crash
+  at every phase (per file in B, E and G), recovery, a crash during
+  recovery, orphaned staging files, cancellation; readers during a restore
+  and an interrupted journal.
+- `ciayn_preset_store_test`: readers with a writer holding the lock
+  (busy, zero file reads), a retry that outlasts the hold, startup busy.
+- `ciayn_load_config_test`: the probe (replaced, renamed, garbage,
+  missing, busy, journal, cached stat, a directory created after the
+  start, no probe).
+- `ciayn_presets_tool_test`: every new command and exit code, `--dry-run`,
+  the engine detecting a CLI update without a GUI, and a busy startup (a
+  1.5 s hold loads the preset; a 12 s hold starts neutral; nothing is read
+  during the hold).
+- GUI: `ciayn_gui_preset_manager_test` (a 60 MB library backed up,
+  verified and restored with the GUI thread never pausing ≥ 100 ms,
+  progress, cancel, busy library, recovery on reload) and
+  `ciayn_gui_qml_presets_test` (the transfer dialogs through the real UI).
+- **Live** (manual): `tests/gui/live_gui_transfer.py`, the real GUI on the
+  real engine with a temporary `ciayn-test-gui-transfer` sink and preset
+  directory:
+
+```bash
+python3 -I tests/gui/live_gui_transfer.py build/bin/ciayn-audio-gui build/bin/ciayn-audio \
+    build/bin/ciayn-presets /tmp/ciayn-m18
+```
+
+  Export → delete → import → load, backup → replace-restore empty → full
+  (exact), a CLI update detected by the engine, the updated preset loaded,
+  and a restart that runs it from the first output block; all measured in
+  the audio, no gap, the same process until the explicit restart, 0
+  xruns, the default output and `~/.config/CiAYN` untouched.
+
+  **Finding (restart bypass):** during the explicit `ciayn-routing
+  restart`, while the old engine has stopped and the new one is not yet
+  processing, routing sends the stream **unprocessed** to the target sink
+  (measured: about 50 ms, stereo and at full level, then the new engine's
+  first processed block). This is the existing routing behaviour (M13: when
+  CiAYN's sink disappears, WirePlumber falls back to the real sink) and M18
+  does not change it. The live test therefore checks the startup preset
+  from the new engine's **first processed block** on: every block from
+  there is the startup preset; an engine that started with Neutral would
+  never produce one and fails the check.

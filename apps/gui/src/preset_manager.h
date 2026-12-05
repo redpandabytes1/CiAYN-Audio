@@ -13,6 +13,15 @@
 //
 // The GUI never writes preset files itself: PresetStore does (atomic
 // writes, revision checks, the deletion order of the startup preset).
+//
+// M18: export, import, backup, verification, restore preview, restore and
+// recovery run on a worker thread (PresetJobs), one at a time, with
+// progress, cancellation and a result map delivered through jobFinished().
+// While a job runs, `busy` is true and the list is not reloaded.
+// Readers wait at most 300 ms for the library lock: a library held by a
+// restore keeps the previous list and retries.
+
+#include "preset_jobs.h"
 
 #include <ciayn/presets/preset_store.hpp>
 
@@ -48,8 +57,22 @@ class PresetManager final : public QObject {
     Q_PROPERTY(QString startup READ startup NOTIFY changed)
     Q_PROPERTY(QString startupName READ startupName NOTIFY changed)
     Q_PROPERTY(int revision READ revision NOTIFY changed)
+    // M18 background jobs.
+    Q_PROPERTY(bool busy READ busy NOTIFY jobChanged)
+    Q_PROPERTY(QString jobKind READ jobKind NOTIFY jobChanged)
+    Q_PROPERTY(double progress READ progress NOTIFY jobChanged)      // 0..1, -1 = unknown
+    Q_PROPERTY(QString progressText READ progressText NOTIFY jobChanged)
+    Q_PROPERTY(bool canCancel READ canCancel NOTIFY jobChanged)
+    Q_PROPERTY(QVariantMap lastResult READ lastResult NOTIFY jobChanged)
 
 public:
+    // The library as GUI rows (internal; public for QVariant).
+    struct Listing {
+        QVariantList rows;
+        QString startup{QStringLiteral("neutral")};
+        QString error;
+        bool busy{false};
+    };
     // `dir` empty: PresetStore::default_dir().
     explicit PresetManager(const QString& dir, QObject* parent = nullptr);
     ~PresetManager() override;
@@ -65,6 +88,12 @@ public:
     QString startup() const { return startup_; }
     QString startupName() const { return displayName(startup_); }
     int revision() const noexcept { return revision_; }
+    bool busy() const noexcept { return jobs_.running(); }
+    QString jobKind() const { return jobs_.running() ? jobs_.kind() : QString(); }
+    double progress() const noexcept { return progress_; }
+    QString progressText() const { return progressText_; }
+    bool canCancel() const noexcept { return jobs_.running() && cancellable_; }
+    QVariantMap lastResult() const { return lastResult_; }
 
     Q_INVOKABLE void reload();
     // "" if `name` is acceptable for a new / renamed preset.
@@ -93,6 +122,28 @@ public:
     // Compact JSON of a custom preset's parameters ("" if unreadable).
     QString parametersJson(const QString& id) const;
 
+    // ---- M18 jobs (background). Each returns false if another job runs;
+    // the outcome arrives through jobFinished(kind, result). `file` may be
+    // a path or a file: URL.
+    Q_INVOKABLE bool exportPreset(const QString& id, const QString& file, bool overwrite);
+    // result: {ok, status, action, name, finalName, finalId, origin, exportedBy,
+    //          warnings, summary, idConflict, nameConflict, migration, importable,
+    //          error, fingerprint, file}
+    Q_INVOKABLE bool previewImport(const QString& file, const QString& name, const QString& onConflict);
+    Q_INVOKABLE bool importPreset(const QString& file, const QString& name, const QString& onConflict,
+                                  const QString& fingerprint);
+    Q_INVOKABLE bool createBackup(const QString& file, bool overwrite);
+    // result: {ok, verified, error, warnings, entries, excluded, items, omitted,
+    //          notManaged, startupBefore, startupAfter, needsSnapshot, exact,
+    //          fingerprint, counts, file}
+    Q_INVOKABLE bool previewRestore(const QString& file, const QString& mode, const QString& onConflict,
+                                    const QString& startup);
+    Q_INVOKABLE bool restoreBackup(const QString& file, const QString& mode, const QString& onConflict,
+                                   const QString& startup, const QString& fingerprint);
+    Q_INVOKABLE bool recover();
+    Q_INVOKABLE void cancelJob();
+    Q_INVOKABLE static QString localPath(const QString& fileOrUrl);
+
     // One-time migration of the M14-M16 GUI preference: written as the
     // startup selection unless startup.json exists. Returns true if written.
     bool migratePreferredPreset(const QString& preferred);
@@ -102,11 +153,18 @@ public:
 
 signals:
     void changed();
+    void jobChanged();
+    void jobFinished(const QString& kind, const QVariantMap& result);
 
 private:
     bool open(presets::PresetStore& store, bool create, QVariantMap* failure) const;
     QVariantMap result(const presets::OpResult& r) const;
     void rewatch();
+    static Listing listLibrary(const QString& dir, const presets::PresetStore::Faults& faults);
+    void apply(const Listing& l);
+    bool startJob(const QString& kind, PresetJobs::Work work);
+    void onJobProgress(const QString& kind, const QString& stage, qint64 done, qint64 total);
+    void onJobFinished(const QString& kind, const QVariantMap& result);
 
     QString dir_;
     QString error_;
@@ -116,6 +174,14 @@ private:
     QFileSystemWatcher watcher_;
     QTimer debounce_;
     presets::PresetStore::Faults faults_;
+    PresetJobs jobs_;
+    double progress_{-1.0};
+    QString progressText_;
+    bool cancellable_{false};
+    bool reloadPending_{false};
+    QVariantMap lastResult_;
 };
 
 } // namespace ciayn::gui
+
+Q_DECLARE_METATYPE(ciayn::gui::PresetManager::Listing)

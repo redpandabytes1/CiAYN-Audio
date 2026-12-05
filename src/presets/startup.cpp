@@ -3,6 +3,8 @@
 #include <ciayn/presets/preset_store.hpp>
 
 #include <cerrno>
+#include <chrono>
+#include <cstdio>
 #include <fcntl.h>
 #include <unistd.h>
 
@@ -15,7 +17,8 @@ bool valid_preset_request(const std::string& request)
     return request.rfind("custom:", 0) == 0 && valid_id(request.substr(7));
 }
 
-StartupLoad load_startup(const std::string& request, const std::string& dir_arg)
+StartupLoad load_startup(const std::string& request, const std::string& dir_arg,
+                         std::chrono::milliseconds busy_limit, std::chrono::milliseconds busy_round)
 {
     StartupLoad out;
     out.report.present = true;
@@ -45,7 +48,20 @@ StartupLoad load_startup(const std::string& request, const std::string& dir_arg)
         out.identity = control::PresetIdentity::factory("neutral");
         return out;
     }
-    Resolved r = store.resolve(request);
+    // Never read the library while a writer (a restore) holds it: wait in
+    // locked rounds, at most busy_limit, then start neutral (M18 §4.3).
+    Resolved r = store.resolve(request, busy_round);
+    const auto give_up = std::chrono::steady_clock::now() + busy_limit;
+    bool logged = false;
+    while (r.busy && std::chrono::steady_clock::now() < give_up) {
+        if (!logged) {
+            logged = true;
+            std::fprintf(stderr, "ciayn: preset library busy, waiting\n");
+        }
+        r = store.resolve(request, busy_round);
+    }
+    if (r.busy)
+        r.error = "preset library busy (a restore is in progress); started with Neutral";
     if (!r.error.empty() && !open_error.empty())
         r.error = "preset directory " + out.dir + ": " + open_error;
     out.config = r.config;

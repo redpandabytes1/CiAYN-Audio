@@ -36,8 +36,22 @@ int runLiveControlsSelfTest(QObject* root, CiaynController& controller, EngineCo
 // confirm), Duplicate, Rename of the active preset, Set as startup, the
 // "discard unsaved changes" prompt, and Delete in its three cases (active,
 // startup, both) with the startup replacement; each result is verified in
-// the engine (ciayn-ctl) and in the preset files.
+// the engine (ciayn-ctl) and in the preset files. M18: export, import
+// (cancel, confirm, already present, name conflict), backup with the
+// progress strip, merge and replace restores (cancel, confirmation),
+// a corrupted backup, a restore with omissions, and an active preset
+// replaced outside the GUI (the engine's own "replaced" detection).
 int runPresetsSelfTest(QObject* root, CiaynController& controller, EngineControl& engine,
                        PresetManager& presets, const QStringList& warnings);
+// --self-test-live-transfer (M18, manual): against the real engine on a
+// ciayn-test-* sink, with the engine's preset directory: export P1 ("P1
+// transfer"), delete and import it, set it as startup, load it; back up,
+// replace-restore an empty backup ($CIAYN_LIVE_TRANSFER_DIR/empty.ciayn-backup)
+// and then the full one (exact); wait while tests/gui/live_gui_transfer.py
+// updates P1 with ciayn-presets (the engine detaches it as "replaced");
+// load it again. Prints "[live-transfer] state ..." markers and holds
+// ($CIAYN_LIVE_HOLD_MS) for the measurements.
+int runLiveTransferSelfTest(QObject* root, CiaynController& controller, EngineControl& engine,
+                            PresetManager& presets, const QStringList& warnings);
 
 } // namespace ciayn::gui

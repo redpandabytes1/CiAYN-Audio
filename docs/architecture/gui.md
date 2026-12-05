@@ -520,3 +520,76 @@ storage, engine commands and deletion rules are in
   the files; no routing command is ever run.
 - The M16 self-tests use `presetLoad_demo` (the card's Load button) instead
   of the old tile, and accept the discard prompt.
+
+## Preset import, export, backup and restore (Milestone 18)
+
+Formats, conflict rules and the restore transaction are in
+[presets.md](presets.md#import-export-backup-and-restore-m18).
+
+### Source files
+- `src/preset_jobs.{h,cpp}`: `PresetJobs`, a `QObject` on its own
+  `QThread`. It runs one job at a time; each job opens its own
+  `PresetStore` and calls the Qt-free library. Progress (*reading*,
+  *hashing*, *verifying*, *snapshot*, *staging*, *applying*, *cleanup*)
+  is throttled to 20 updates a second and delivered queued; the result map
+  arrives once, queued. Cancel is an atomic flag the library polls.
+- `src/preset_manager.{h,cpp}`: `exportPreset`, `previewImport`,
+  `importPreset`, `createBackup`, `previewRestore`, `restoreBackup`,
+  `recover`, `cancelJob`; properties `busy`, `jobKind`, `progress`,
+  `progressText`, `canCancel`, `lastResult`; signal `jobFinished(kind,
+  result)`. After a job the worker also lists the library, so the GUI
+  thread never lists a large library itself. A chosen file must be an
+  absolute path.
+- `qml/components/PresetTransferDialogs.qml`: the file dialogs
+  (`QtQuick.Dialogs`), the import preview and the restore preview.
+
+### Behaviour
+- **Export…** on every row (custom and factory). **Import…**, **Back
+  up…** and **Restore…** in the card's footer.
+- **Import preview:** a status pill (Ready, Needs migration, Already
+  present, Name conflict, Incompatible, Corrupted), origin, exporting
+  version, warnings, the parameters that differ from Neutral; on a name
+  conflict an editable name or "Skip". Import is enabled only when the
+  file is importable; Cancel writes nothing.
+- **Restore preview:** integrity ("Backup verified: all N checksums
+  match", or the exact failure with Restore disabled), Merge / Replace,
+  the conflict and startup policies, a per-entry list (added, already
+  present, overwritten, added as a copy, restored read-only, omitted,
+  removed), an "Omissions — this restore will not be exact" section, and
+  the startup change. Replace and overwriting need the confirmation
+  checkbox, which says a safety copy is saved first; Cancel is the default.
+- **While a job runs:** a strip shows the stage, a progress bar and Cancel
+  ("Finishing…" once a restore can no longer be cancelled). Every preset
+  change is disabled; Load and the live controls stay available. Reloads
+  triggered by the file watcher wait until the job ends.
+- **Results** stay in the card: "Restored exactly" only when the restore
+  was exact, otherwise "Restored with omissions" and every omission, the
+  safety-copy path, and errors verbatim (including "busy").
+- **Library busy:** if another program holds the library (a restore), the
+  list is kept, the message is shown, and the GUI retries after 500 ms. An
+  interrupted restore is recovered before the list is read.
+- **Replaced elsewhere:** when the engine detaches the active preset
+  because its file was replaced, the card shows "Unsaved (was “X”,
+  replaced elsewhere)".
+
+### Tests
+- `ciayn_gui_preset_manager_test`: a 60 MB library (1000 × 60 KiB) is
+  backed up, verified and restored with slowed writes while a GUI-thread
+  timer ticks every 10 ms. The largest pause measured was 11–19 ms
+  (limit 100 ms). Also checked: ≥ 10 monotonic progress updates per job,
+  one completion, `busy`, one job at a time, cancel during staging
+  (nothing changed), a corrupted backup, export / import result maps, a
+  busy library (list kept, automatic retry), and recovery of an
+  interrupted restore on reload.
+- `ciayn_gui_qml_presets_test` (`--self-test-presets`, extended): export;
+  import cancelled, then confirmed with the same id; already present; a
+  name conflict; backup with the progress strip; merge restore; replace
+  restore cancelled, then confirmed (exact, safety copy); a corrupted
+  backup; a restore with omissions; an active preset replaced outside the
+  GUI (the engine's own detection). File choice: the button opens the
+  FileDialog; the test closes it and hands the file to the same handler
+  its `onAccepted` calls (the offscreen platform dialog cannot be typed
+  into).
+- `--self-test-live-transfer` with `tests/gui/live_gui_transfer.py`
+  (manual): the same workflow on the real engine, measured in the audio
+  (see presets.md).

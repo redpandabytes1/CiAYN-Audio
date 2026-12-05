@@ -23,7 +23,7 @@ An independent, cross-platform audio enhancement application.
 
 ## Current status
 
-**Milestone 17: User Presets & Profile Management v1.**
+**Milestone 18: Preset Import, Export & Backup v1.**
 
 | Milestone | Result |
 |---|---|
@@ -34,6 +34,7 @@ An independent, cross-platform audio enhancement application.
 | M14 | `ciayn-audio-gui`: routing control (enable, stop, global bypass, preset) and read-only views of the five effects with their real values. See [docs/architecture/gui.md](docs/architecture/gui.md). |
 | M15 | Runtime control: a local, user-only socket on the running `ciayn-audio` to query it and change DSP parameters and presets live, without restarting. It uses lock-free hand-over to the audio thread and honest `applied` / `superseded` acknowledgements. CLI: `tools/ciayn-ctl`. See [docs/architecture/runtime-control.md](docs/architecture/runtime-control.md). |
 | M16 | The GUI's effect pages control the running engine live through the runtime-control API: every parameter, the EQ band editor, presets without a restart, a confirmation for changes that need a short reconfiguration, and the limiter's live gain reduction. Each change shows only what the engine reported (pending, applied, rejected, …). See [docs/architecture/gui.md](docs/architecture/gui.md#gui-v2-live-controls-milestone-16). |
+| M18 | Preset import, export and backup: single-preset export and previewed import with explicit conflict rules, a checksummed whole-library backup, and a transactional restore (merge or replace, safety snapshot, crash recovery, every omission listed). The engine detects a preset replaced outside the GUI by itself. Long operations run in the background in the GUI. See [docs/architecture/presets.md](docs/architecture/presets.md#import-export-backup-and-restore-m18). |
 | M17 | User presets: versioned JSON files in `~/.config/CiAYN/presets`, written atomically. They are loaded into the running engine as one complete configuration without a restart, and the *startup preset* is restored before the first audio cycle, including after a crash restart. Managed from the GUI's Presets card, `ciayn-presets` and `ciayn-ctl`. See [docs/architecture/presets.md](docs/architecture/presets.md). |
 
 ## Build instructions
@@ -91,6 +92,13 @@ build/bin/ciayn-presets startup set custom:<id>
 tools/ciayn-ctl --wait preset "custom:Late night"
 tools/ciayn-ctl save-as "My sound"
 tools/ciayn-ctl delete "My sound" --startup-replacement neutral
+
+# Import, export and backup (M18)
+build/bin/ciayn-presets export "Late night" --output late-night.ciayn-preset.json
+build/bin/ciayn-presets import late-night.ciayn-preset.json --dry-run
+build/bin/ciayn-presets backup --output presets.ciayn-backup
+build/bin/ciayn-presets verify-backup presets.ciayn-backup
+build/bin/ciayn-presets restore presets.ciayn-backup --mode merge --dry-run
 ```
 
 Changes made with `ciayn-ctl set` last until the engine stops unless they
@@ -128,4 +136,15 @@ python3 -I tests/gui/live_gui_controls.py build/bin/ciayn-audio-gui build/bin/ci
 
 ```bash
 python3 tests/gui/live_gui_presets.py build/bin/ciayn-audio build/bin/ciayn-presets /tmp/ciayn-m17
+```
+
+- `tests/gui/live_gui_transfer.py` (M18, needs numpy): export, import,
+  backup and restore through the real GUI on the real engine, a preset
+  updated with the CLI and detected by the engine, and a restart with the
+  startup preset, measured in the audio (a temporary preset directory;
+  `~/.config/CiAYN` is not touched):
+
+```bash
+python3 -I tests/gui/live_gui_transfer.py build/bin/ciayn-audio-gui build/bin/ciayn-audio \
+    build/bin/ciayn-presets /tmp/ciayn-m18
 ```

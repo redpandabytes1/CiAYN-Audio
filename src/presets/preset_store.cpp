@@ -16,7 +16,6 @@ namespace {
 constexpr const char* lock_name = ".lock";
 constexpr const char* startup_name = "startup.json";
 constexpr std::chrono::milliseconds exclusive_wait{2000};
-constexpr std::chrono::milliseconds shared_wait{500};
 
 OpResult fail(std::string code, std::string message)
 {
@@ -98,17 +97,111 @@ OpResult PresetStore::lock_exclusive(control::DirLock& lock) const
     return {};
 }
 
+OpResult PresetStore::lock_shared(control::DirLock& lock, std::chrono::milliseconds wait) const
+{
+    if (!dir_.valid())
+        return fail("io_error", "the preset store is not open");
+    std::string error;
+    control::DirLock::Failure why = control::DirLock::Failure::none;
+    if (lock.lock(dir_.get(), lock_name, control::DirLock::Kind::shared, wait, error, &why))
+        return {};
+    if (why == control::DirLock::Failure::no_lock_file)
+        return {};   // read-only directory without a lock file: no writer can hold it
+    if (why == control::DirLock::Failure::timeout)
+        return fail("busy", "the preset library is being changed (a restore may be in progress); try again");
+    return fail("io_error", error);
+}
+
 std::vector<Entry> PresetStore::list() const
 {
     std::vector<Entry> out;
+    static_cast<void>(list(out));
+    return out;
+}
+
+OpResult PresetStore::list(std::vector<Entry>& out) const
+{
+    out.clear();
+    control::DirLock lock;
+    if (OpResult r = lock_shared(lock, reader_wait_); !r.ok)
+        return r;
+    return list_u(out);
+}
+
+OpResult PresetStore::scan(LibraryScan& out) const
+{
+    control::DirLock lock;
+    if (OpResult r = lock_shared(lock, reader_wait_); !r.ok)
+        return r;
+    return scan_u(out);
+}
+
+OpResult PresetStore::read_raw(const std::string& id, std::string& bytes) const
+{
+    if (!valid_id(id))
+        return fail("invalid_value", "not a preset id: '" + id + "'");
+    control::DirLock lock;
+    if (OpResult r = lock_shared(lock, reader_wait_); !r.ok)
+        return r;
+    std::string error;
+    ++file_reads_;
+    const control::ReadResult r = control::read_regular(dir_.get(), file_of(id), max_file_bytes, identity_, bytes, error);
+    if (r == control::ReadResult::missing)
+        return fail("not_found", "no preset with id " + id);
+    if (r != control::ReadResult::ok)
+        return fail("invalid_value", error);
+    return {};
+}
+
+OpResult PresetStore::scan_u(LibraryScan& out, bool with_bytes) const
+{
+    out = LibraryScan{};
     if (!dir_.valid())
-        return out;
+        return fail("io_error", "the preset store is not open");
     const int dup = ::fcntl(dir_.get(), F_DUPFD_CLOEXEC, 0);
     DIR* d = dup >= 0 ? ::fdopendir(dup) : nullptr;
     if (d == nullptr) {
         if (dup >= 0)
             ::close(dup);
-        return out;
+        return fail("io_error", std::string("reading the preset directory: ") + std::strerror(errno));
+    }
+    ::rewinddir(d);
+    std::vector<std::string> ids;
+    while (const dirent* e = ::readdir(d)) {
+        std::string id;
+        if (preset_file_name(e->d_name, id))
+            ids.push_back(id);
+    }
+    ::closedir(d);
+    std::sort(ids.begin(), ids.end());
+    for (const std::string& id : ids) {
+        RawFile f;
+        f.id = id;
+        ++file_reads_;
+        f.result = control::read_regular(dir_.get(), file_of(id), max_file_bytes, identity_, f.bytes, f.error);
+        if (f.result == control::ReadResult::missing)
+            continue;   // removed meanwhile (cannot happen under a lock held by all writers)
+        if (!with_bytes)
+            f.bytes.clear();
+        out.files.push_back(std::move(f));
+    }
+    std::string error;
+    ++file_reads_;
+    out.startup_result = control::read_regular(dir_.get(), startup_name, 4096, identity_, out.startup_bytes, error);
+    return {};
+}
+
+OpResult PresetStore::list_u(std::vector<Entry>& out) const
+{
+    out.clear();
+    if (!dir_.valid())
+        return fail("io_error", "the preset store is not open");
+    const int dup = ::fcntl(dir_.get(), F_DUPFD_CLOEXEC, 0);
+    DIR* d = dup >= 0 ? ::fdopendir(dup) : nullptr;
+    if (d == nullptr) {
+        if (dup >= 0)
+            ::close(dup);
+        return fail("io_error", std::string("reading the preset directory: ") + std::strerror(errno));
     }
     ::rewinddir(d);
     std::vector<std::string> ids;
@@ -123,6 +216,7 @@ std::vector<Entry> PresetStore::list() const
         entry.id = id;
         std::string text;
         std::string error;
+        ++file_reads_;
         const control::ReadResult r =
             control::read_regular(dir_.get(), file_of(id), max_file_bytes, identity_, text, error);
         if (r == control::ReadResult::missing)
@@ -149,10 +243,20 @@ std::vector<Entry> PresetStore::list() const
         });
         return lx != ly ? lx < ly : a.id < b.id;
     });
-    return out;
+    return {};
 }
 
 OpResult PresetStore::read(const std::string& id, Preset& out) const
+{
+    if (!valid_id(id))
+        return fail("invalid_value", "not a preset id: '" + id + "'");
+    control::DirLock lock;
+    if (OpResult r = lock_shared(lock, reader_wait_); !r.ok)
+        return r;
+    return read_u(id, out);
+}
+
+OpResult PresetStore::read_u(const std::string& id, Preset& out) const
 {
     if (!valid_id(id))
         return fail("invalid_value", "not a preset id: '" + id + "'");
@@ -160,6 +264,7 @@ OpResult PresetStore::read(const std::string& id, Preset& out) const
         return fail("io_error", "the preset store is not open");
     std::string text;
     std::string error;
+    ++file_reads_;
     const control::ReadResult r =
         control::read_regular(dir_.get(), file_of(id), max_file_bytes, identity_, text, error);
     if (r == control::ReadResult::missing)
@@ -176,7 +281,10 @@ OpResult PresetStore::read(const std::string& id, Preset& out) const
 
 OpResult PresetStore::check_name_free(const std::string& name, const std::string& except_id) const
 {
-    for (const Entry& e : list())
+    std::vector<Entry> entries;
+    if (OpResult r = list_u(entries); !r.ok)
+        return r;
+    for (const Entry& e : entries)
         if (e.id != except_id && !e.preset.name.empty() && same_name(e.preset.name, name))
             return fail("exists", "a preset named '" + e.preset.name + "' already exists");
     return {};
@@ -209,6 +317,8 @@ OpResult PresetStore::create(const std::string& name_in, const std::string& desc
     control::DirLock lock;
     if (OpResult r = lock_exclusive(lock); !r.ok)
         return r;
+    if (OpResult r = recover_u(); !r.ok)
+        return r;
     control::remove_stale_temps(dir_.get(), std::chrono::minutes(10));
     if (OpResult r = check_name_free(name, {}); !r.ok)
         return r;
@@ -223,7 +333,7 @@ OpResult PresetStore::create(const std::string& name_in, const std::string& desc
     p.config = config;
     if (OpResult r = write_preset(p, true); !r.ok)
         return r;
-    return read(p.id, out);
+    return read_u(p.id, out);
 }
 
 OpResult PresetStore::update(const std::string& id, std::uint64_t expected_revision,
@@ -236,8 +346,10 @@ OpResult PresetStore::update(const std::string& id, std::uint64_t expected_revis
     control::DirLock lock;
     if (OpResult r = lock_exclusive(lock); !r.ok)
         return r;
+    if (OpResult r = recover_u(); !r.ok)
+        return r;
     Preset cur;
-    if (OpResult r = read(id, cur); !r.ok)
+    if (OpResult r = read_u(id, cur); !r.ok)
         return r;
     if (cur.revision != expected_revision)
         return fail("conflict", "'" + cur.name + "' was changed elsewhere (revision "
@@ -248,7 +360,7 @@ OpResult PresetStore::update(const std::string& id, std::uint64_t expected_revis
     ++cur.revision;
     if (OpResult r = write_preset(cur, false); !r.ok)
         return r;
-    return read(id, out);
+    return read_u(id, out);
 }
 
 OpResult PresetStore::rename(const std::string& id, std::uint64_t expected_revision, const std::string& name_in,
@@ -266,8 +378,10 @@ OpResult PresetStore::rename(const std::string& id, std::uint64_t expected_revis
     control::DirLock lock;
     if (OpResult r = lock_exclusive(lock); !r.ok)
         return r;
+    if (OpResult r = recover_u(); !r.ok)
+        return r;
     Preset cur;
-    if (OpResult r = read(id, cur); !r.ok)
+    if (OpResult r = read_u(id, cur); !r.ok)
         return r;
     if (cur.revision != expected_revision)
         return fail("conflict", "'" + cur.name + "' was changed elsewhere (revision "
@@ -282,7 +396,7 @@ OpResult PresetStore::rename(const std::string& id, std::uint64_t expected_revis
     ++cur.revision;
     if (OpResult r = write_preset(cur, false); !r.ok)
         return r;
-    return read(id, out);
+    return read_u(id, out);
 }
 
 OpResult PresetStore::duplicate(const std::string& from, const std::string& name, Preset& out)
@@ -317,10 +431,22 @@ OpResult PresetStore::startup(Selection& out, bool* is_explicit) const
     out = Selection{"factory", "neutral"};
     if (is_explicit != nullptr)
         *is_explicit = false;
+    control::DirLock lock;
+    if (OpResult r = lock_shared(lock, reader_wait_); !r.ok)
+        return r;
+    return startup_u(out, is_explicit);
+}
+
+OpResult PresetStore::startup_u(Selection& out, bool* is_explicit) const
+{
+    out = Selection{"factory", "neutral"};
+    if (is_explicit != nullptr)
+        *is_explicit = false;
     if (!dir_.valid())
         return fail("io_error", "the preset store is not open");
     std::string text;
     std::string error;
+    ++file_reads_;
     const control::ReadResult r =
         control::read_regular(dir_.get(), startup_name, 4096, identity_, text, error);
     if (r == control::ReadResult::missing)
@@ -344,9 +470,11 @@ OpResult PresetStore::set_startup(const std::string& selection)
     control::DirLock lock;
     if (OpResult r = lock_exclusive(lock); !r.ok)
         return r;
+    if (OpResult r = recover_u(); !r.ok)
+        return r;
     if (sel->kind == "custom") {
         Preset p;
-        if (OpResult r = read(sel->name, p); !r.ok)
+        if (OpResult r = read_u(sel->name, p); !r.ok)
             return r;
     }
     std::string error;
@@ -374,10 +502,12 @@ RemoveResult PresetStore::remove(const std::string& id, std::uint64_t expected_r
     control::DirLock lock;
     if (OpResult r = lock_exclusive(lock); !r.ok)
         return bad(r.code, r.message);
+    if (OpResult r = recover_u(); !r.ok)
+        return bad(r.code, r.message);
 
     // 1. The preset (invalid / incompatible files can be deleted too).
     Preset cur;
-    const OpResult rd = read(id, cur);
+    const OpResult rd = read_u(id, cur);
     if (!rd.ok && rd.code == "not_found")
         return bad(rd.code, rd.message);
     if (rd.ok && expected_revision != 0 && cur.revision != expected_revision)
@@ -386,7 +516,7 @@ RemoveResult PresetStore::remove(const std::string& id, std::uint64_t expected_r
                                    + std::to_string(expected_revision) + ")");
     Selection before;
     bool before_explicit = false;
-    const OpResult st = startup(before, &before_explicit);
+    const OpResult st = startup_u(before, &before_explicit);
     res.startup = before.text();
 
     // 2. Move startup.json off this preset first.
@@ -401,7 +531,7 @@ RemoveResult PresetStore::remove(const std::string& id, std::uint64_t expected_r
             if (repl->name == id)
                 return bad("invalid_value", "the replacement cannot be the preset being deleted");
             Preset rp;
-            if (OpResult r = read(repl->name, rp); !r.ok)
+            if (OpResult r = read_u(repl->name, rp); !r.ok)
                 return bad("invalid_value", "replacement startup preset: " + r.message);
         }
         std::string error;
@@ -411,7 +541,7 @@ RemoveResult PresetStore::remove(const std::string& id, std::uint64_t expected_r
             // The startup file is either unchanged or (dir fsync failed
             // after the rename) already the replacement: report it.
             Selection now;
-            static_cast<void>(startup(now));
+            static_cast<void>(startup_u(now, nullptr));
             res.startup = now.text();
             res.startup_changed = res.startup != before.text();
             return bad("io_error", "updating the startup selection failed: " + error);
@@ -457,7 +587,7 @@ RemoveResult PresetStore::remove(const std::string& id, std::uint64_t expected_r
     return res;
 }
 
-Resolved PresetStore::resolve(const std::string& requested) const
+Resolved PresetStore::resolve(const std::string& requested, std::chrono::milliseconds wait) const
 {
     Resolved out;
     out.requested = requested;
@@ -472,18 +602,28 @@ Resolved PresetStore::resolve(const std::string& requested) const
         return out;
     };
 
+    // Never read without the shared lock (M18): a writer holding the
+    // library (a restore) must not be observed half-way.
     control::DirLock lock;
     if (dir_.valid()) {
-        std::string ignored;
-        static_cast<void>(lock.lock(dir_.get(), lock_name, control::DirLock::Kind::shared, shared_wait, ignored));
+        if (OpResult r = lock_shared(lock, wait); !r.ok) {
+            fallback(r.code == "busy" ? "preset library busy (a restore is in progress)"
+                                      : "preset library lock: " + r.message);
+            out.busy = r.code == "busy";
+            return out;
+        }
     }
 
+    const bool pending = dir_.valid() && restore_pending();
     std::string text = requested;
     if (requested == "startup") {
         if (!dir_.valid())
             return fallback("no preset directory");
         Selection sel;
-        if (OpResult r = startup(sel); !r.ok)
+        // An interrupted restore (its writer died; none is running, since
+        // the shared lock was obtained): resolve the pre-restore state
+        // without writing anything.
+        if (OpResult r = pending ? startup_logical_u(sel) : startup_u(sel, nullptr); !r.ok)
             return fallback(r.message);
         text = sel.text();
     }
@@ -498,7 +638,7 @@ Resolved PresetStore::resolve(const std::string& requested) const
     if (!dir_.valid())
         return fallback("no preset directory");
     Preset p;
-    if (OpResult r = read(sel->name, p); !r.ok)
+    if (OpResult r = pending ? read_logical_u(sel->name, p) : read_u(sel->name, p); !r.ok)
         return fallback("custom preset " + sel->name + ": " + r.message);
     out.custom = true;
     out.loaded = sel->text();

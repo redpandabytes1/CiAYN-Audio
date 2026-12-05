@@ -10,10 +10,18 @@ with --preset startup / custom:<id> (status identity and startup report),
 the fallback to neutral for a corrupt file and for a preset invalid at the
 graph rate, and the engine's self-check when the active preset file is
 deleted behind its back.
+
+M18: export / import / backup / verify-backup / restore / recover with
+--json and exit codes 0-3; the engine (simulator) detecting a preset
+replaced by ciayn-presets without any GUI; and start-up while a writer holds
+the library (waits, never reads a half-changed library; gives up after 10 s
+with neutral and a "busy" error).
 """
 
+import fcntl
 import json
 import os
+import threading
 import shutil
 import socket
 import subprocess
@@ -241,6 +249,160 @@ def sim_tests(cli, sim_bin, work, night_id, demo_params):
     sim.stop()
 
 
+def transfer_tests(cli, work, demo_params):
+    out = os.path.join(work, "out")
+    os.mkdir(out, 0o700)
+    rc, a, _ = cli.run("save", "--name", "Export me", "--values", json.dumps(dict(demo_params, **{"limiter.ceiling_db": -7})))
+    exp = os.path.join(out, "a.ciayn-preset.json")
+    rc, o, _ = cli.run("export", "Export me", "--output", exp)
+    check(rc == 0 and o["ok"] and o["origin"] == "custom" and os.stat(exp).st_mode & 0o777 == 0o600,
+          "export: ok, file 0600")
+    rc, o, _ = cli.run("export", "Export me", "--output", exp)
+    check(rc == 1 and o["error"]["code"] == "exists", "export to an existing file: exists (exit 1)")
+    check(cli.run("export", "Export me", "--output", exp, "--force")[0] == 0, "export --force overwrites")
+    rc, o, _ = cli.run("export", "demo", "--output", os.path.join(out, "demo.json"))
+    check(rc == 0 and o["name"] == "Demo (factory)" and o["origin"] == "factory", "export of a factory preset")
+    rc, o, _ = cli.run("import", exp)
+    check(rc == 0 and o["status"] == "already_present" and not o["imported"], "import of a present preset: exit 0, nothing")
+    before = sorted(os.listdir(cli.dir))
+    rc, o, _ = cli.run("import", "--dry-run", os.path.join(out, "demo.json"))
+    check(rc == 0 and o["dry_run"] and o["status"] == "ready" and sorted(os.listdir(cli.dir)) == before,
+          "import --dry-run writes nothing")
+    rc, o, _ = cli.run("import", os.path.join(out, "demo.json"))
+    check(rc == 0 and o["imported"] and o["final_name"] == "Demo (factory)", "import of the factory export")
+    rc, o, _ = cli.run("import", "--on-conflict", "skip", os.path.join(out, "demo.json"))
+    check(rc == 0 and o["status"] in ("already_present", "conflict"), "import again with skip: exit 0")
+    with open(os.path.join(out, "bad.json"), "w") as h:
+        h.write("{\"format\": \"ciayn-preset\"")
+    rc, o, _ = cli.run("import", os.path.join(out, "bad.json"))
+    check(rc == 2 and o["error"]["code"] == "corrupted", "import of a corrupt file: exit 2")
+    doc = json.load(open(exp))
+    doc["schema_version"] = 2
+    json.dump(doc, open(os.path.join(out, "future.json"), "w"))
+    rc, o, _ = cli.run("import", os.path.join(out, "future.json"))
+    check(rc == 2 and o["error"]["code"] == "incompatible", "import of a newer-schema file: exit 2, incompatible")
+    os.symlink(exp, os.path.join(out, "link.json"))
+    rc, o, _ = cli.run("import", os.path.join(out, "link.json"))
+    check(rc == 2, "import through a symlink: refused")
+
+    # Backup, verification, tampering.
+    bk = os.path.join(out, "lib.ciayn-backup")
+    rc, o, _ = cli.run("backup", "--output", bk)
+    check(rc == 0 and o["entries"] >= 3, "backup: ok")
+    rc, o, _ = cli.run("verify-backup", bk)
+    check(rc == 0 and o["verified"] and o["preview"]["items"], "verify-backup: ok, with a restore preview")
+    doc = json.load(open(bk))
+    doc["entries"][0]["bytes"] += 1
+    json.dump(doc, open(os.path.join(out, "tampered.ciayn-backup"), "w"))
+    rc, o, _ = cli.run("verify-backup", os.path.join(out, "tampered.ciayn-backup"))
+    check(rc == 3 and o["error"]["code"] == "integrity", "tampered backup: exit 3")
+    with open(bk) as h:
+        data = h.read()
+    with open(os.path.join(out, "cut.ciayn-backup"), "w") as h:
+        h.write(data[: len(data) // 2])
+    check(cli.run("restore", os.path.join(out, "cut.ciayn-backup"), "--mode", "replace", "--yes")[0] == 3,
+          "restore of a truncated backup: exit 3, nothing changed")
+
+    # The startup preset is the corrupt file: a restore cannot claim exact.
+    rc, o, _ = cli.run("restore", bk, "--mode", "replace", "--yes")
+    check(rc == 0 and not o["exact"] and o["startup"] == "neutral" and o["warnings"],
+          "backup whose startup names a corrupt preset: restored with Neutral, warned, not 'exact'")
+    cli.run("startup", "set", "neutral")
+    rc, o, _ = cli.run("backup", "--output", bk, "--force")
+
+    # Restore: dry run, confirmation, replace, recover.
+    state = {n: open(os.path.join(cli.dir, n), "rb").read() for n in os.listdir(cli.dir) if n.endswith(".json")}
+    rc, o, _ = cli.run("save", "--name", "Later", "--values", json.dumps(demo_params))
+    rc, o, _ = cli.run("restore", bk, "--mode", "replace", "--dry-run")
+    check(rc == 0 and o["dry_run"] and any(i["action"] == "remove" for i in o["items"]), "restore --dry-run: preview")
+    rc, o, _ = cli.run("restore", bk, "--mode", "replace")
+    check(rc == 1 and o["error"]["code"] == "confirmation_required", "replace without --yes: exit 1")
+    rc, o, _ = cli.run("restore", bk, "--mode", "replace", "--yes")
+    after = {n: open(os.path.join(cli.dir, n), "rb").read() for n in os.listdir(cli.dir) if n.endswith(".json")}
+    check(rc == 0 and o["exact"] and o["snapshot"] and os.path.exists(o["snapshot"])
+          and {k: v for k, v in after.items() if k != "startup.json"} == {k: v for k, v in state.items() if k != "startup.json"},
+          "restore --mode replace --yes: exact, safety snapshot, library as backed up")
+    rc, o, _ = cli.run("recover")
+    check(rc == 0 and o["recovered"] is None, "recover: nothing pending")
+    with open(os.path.join(cli.dir, ".restore-journal"), "w") as h:
+        h.write("not a journal")
+    rc, o, _ = cli.run("recover")
+    check(rc == 1, "recover with an unreadable journal: refused, library untouched")
+    os.unlink(os.path.join(cli.dir, ".restore-journal"))
+    return a["id"]
+
+
+class LibraryLock:
+    """Holds the library's exclusive lock, like a restore in progress."""
+
+    def __init__(self, preset_dir):
+        self.fd = os.open(os.path.join(preset_dir, ".lock"), os.O_RDWR | os.O_CREAT, 0o600)
+        fcntl.flock(self.fd, fcntl.LOCK_EX)
+
+    def release(self):
+        fcntl.flock(self.fd, fcntl.LOCK_UN)
+        os.close(self.fd)
+
+
+def m18_sim_tests(cli, sim_bin, work, demo_params):
+    sock = os.path.join(work, "run", "m18.sock")
+    rc, p, _ = cli.run("save", "--name", "Live one", "--values", json.dumps(dict(demo_params, **{"limiter.ceiling_db": -5})))
+    cli.run("startup", "set", "custom:" + p["id"])
+    # The engine detects a replacement by ciayn-presets, without any GUI.
+    sim = Sim(sim_bin, sock, "--preset", "startup", "--preset-dir", cli.dir)
+    st = sim.ready()
+    before = {x["id"]: x["value"] for x in sim.req("get_parameters")["result"]["parameters"]}
+    check(st["preset_source"] == "custom" and st["preset_id"] == p["id"], "sim runs custom preset 'Live one'")
+    rc, u, _ = cli.run("update", p["id"], "--revision", str(p["revision"]),
+                       "--values", json.dumps(dict(demo_params, **{"limiter.ceiling_db": -11})))
+    deadline = time.time() + 2.5
+    st = sim.status()
+    while st["preset_source"] != "unsaved" and time.time() < deadline:
+        time.sleep(0.1)
+        st = sim.status()
+    now = {x["id"]: x["value"] for x in sim.req("get_parameters")["result"]["parameters"]}
+    check(rc == 0 and st["preset_source"] == "unsaved" and st["preset_modified"]
+          and st["detached_from"] == {"id": p["id"], "name": "Live one", "reason": "replaced"} and now == before,
+          "ciayn-presets update of the active preset: engine reports unsaved / replaced within 2 s, values unchanged")
+    sim.stop()
+
+    # Start-up while a writer holds the library for 1.5 s, in a mid-change
+    # state (startup.json says neutral); the writer finishes with the preset.
+    lock = LibraryLock(cli.dir)
+    good = open(os.path.join(cli.dir, "startup.json")).read()
+    with open(os.path.join(cli.dir, "startup.json"), "w") as h:
+        h.write(json.dumps({"format": "ciayn-startup", "schema_version": 1, "preset": "neutral",
+                            "modified": "2026-01-01T00:00:00Z"}))
+
+    def finish():
+        with open(os.path.join(cli.dir, "startup.json"), "w") as h:
+            h.write(good)
+        lock.release()
+
+    t = threading.Timer(1.5, finish)
+    t0 = time.time()
+    t.start()
+    sim = Sim(sim_bin, sock, "--preset", "startup", "--preset-dir", cli.dir)
+    st = sim.ready()
+    t.join()
+    check(time.time() - t0 >= 1.4 and st["preset_id"] == p["id"] and st["startup"]["error"] is None,
+          "start-up with the library busy for 1.5 s: waits, then loads the startup preset (never the mid state)")
+    sim.stop()
+
+    # Held for 12 s: neutral with a "busy" error after 10 s.
+    lock = LibraryLock(cli.dir)
+    t = threading.Timer(12, lock.release)
+    t.start()
+    t0 = time.time()
+    sim = Sim(sim_bin, sock, "--preset", "startup", "--preset-dir", cli.dir)
+    st = sim.status()
+    waited = time.time() - t0
+    t.join()
+    check(9.5 <= waited < 12 and st["preset"] == "neutral" and "busy" in (st["startup"]["error"] or ""),
+          "start-up with the library busy for 12 s: neutral after 10 s with a 'busy' error")
+    sim.stop()
+
+
 def main():
     if len(sys.argv) != 3:
         print(__doc__)
@@ -255,6 +417,8 @@ def main():
         demo_params = json.loads(p.stdout)["parameters"]
         night = cli_tests(cli, demo_params)
         sim_tests(cli, sim_bin, work, night, demo_params)
+        transfer_tests(cli, work, demo_params)
+        m18_sim_tests(cli, sim_bin, work, demo_params)
     finally:
         shutil.rmtree(work, ignore_errors=True)
     print(("%d ciayn-presets test(s) failed." % len(FAILURES)) if FAILURES else "All ciayn-presets tests passed.")

@@ -56,10 +56,16 @@ void remove_stale_temps(int dirfd, std::chrono::seconds max_age);
 class DirLock {
 public:
     enum class Kind { shared, exclusive };
+    // Why lock() failed: `timeout` = held by someone else (busy);
+    // `no_lock_file` = the lock file does not exist and cannot be created
+    // (read-only directory), so no other process can hold it either.
+    enum class Failure { none, timeout, no_lock_file, error };
     DirLock() = default;
-    // Blocks at most `timeout` (polling every 5 ms). False on timeout or error.
+    // Blocks at most `timeout` (polling every 5 ms). False on timeout or
+    // error. A shared lock falls back to a read-only open of an existing
+    // lock file (read-only directory or file system).
     [[nodiscard]] bool lock(int dirfd, const char* name, Kind kind, std::chrono::milliseconds timeout,
-                            std::string& error);
+                            std::string& error, Failure* failure = nullptr);
     void unlock() noexcept { fd_.reset(); }
     [[nodiscard]] bool held() const noexcept { return fd_.valid(); }
 

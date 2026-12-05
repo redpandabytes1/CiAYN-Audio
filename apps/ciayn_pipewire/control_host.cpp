@@ -1,5 +1,10 @@
 #include "control_host.hpp"
 
+#include <ciayn/presets/probe.hpp>
+
+#include <fcntl.h>
+#include <memory>
+
 #include <cstdio>
 #include <ctime>
 
@@ -137,8 +142,8 @@ control::ProtocolOptions protocol_options(const std::string& path)
 } // namespace
 
 ControlHost::ControlHost(pw_loop* loop, backend::StereoBridge& bridge, control::PresetIdentity identity,
-                         control::StartupReport startup, control::Fd preset_dir, const char* mode,
-                         control::ControlEndpoint endpoint, std::string path)
+                         control::StartupReport startup, control::Fd preset_dir, const std::string& preset_path,
+                         const char* mode, control::ControlEndpoint endpoint, std::string path)
     : loop_(loop)
     , controller_(bridge, std::move(identity), controller_options(mode))
     , protocol_(controller_, protocol_options(path))
@@ -146,6 +151,10 @@ ControlHost::ControlHost(pw_loop* loop, backend::StereoBridge& bridge, control::
     , path_(std::move(path))
 {
     controller_.set_startup_report(std::move(startup));
+    // M18: detect a replaced / changed active preset file, not only a
+    // deleted one (also when the directory is created after the start).
+    if (auto probe = ciayn::presets::make_store_probe(preset_dir, preset_path))
+        controller_.set_preset_probe(std::move(probe));
     controller_.set_preset_dir(std::move(preset_dir));
     protocol_.set_completer([this](control::ClientId c, const std::string& line) { server_.complete(c, line); });
     server_.start(std::move(endpoint), control::Identity::current().euid);

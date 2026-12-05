@@ -154,9 +154,14 @@ ciayn_enable_warnings(ciayn_control)
 # User presets (M17): file format, storage, startup resolution. Qt-free;
 # used by the engine (startup), the tools and the GUI.
 add_library(ciayn_presets STATIC
+    src/presets/backup.cpp
+    src/presets/digest.cpp
     src/presets/preset_file.cpp
     src/presets/preset_store.cpp
+    src/presets/probe.cpp
+    src/presets/restore.cpp
     src/presets/startup.cpp
+    src/presets/transfer.cpp
 )
 
 target_link_libraries(ciayn_presets
@@ -396,6 +401,7 @@ if(BUILD_TESTING)
     ciayn_add_control_test(ciayn_protocol_test tests/unit/protocol_test.cpp)
     ciayn_add_control_test(ciayn_control_stress_test tests/unit/control_stress_test.cpp)
     ciayn_add_control_test(ciayn_load_config_test tests/unit/load_config_test.cpp)
+    target_link_libraries(ciayn_load_config_test PRIVATE ciayn_presets)   # M18 probe tests
 
     # ---- user presets (M17) ----
     function(ciayn_add_presets_test name source)
@@ -403,7 +409,11 @@ if(BUILD_TESTING)
         target_link_libraries(${name} PRIVATE ciayn_presets)
     endfunction()
 
+    ciayn_add_presets_test(ciayn_backup_test tests/unit/backup_test.cpp)
+    ciayn_add_presets_test(ciayn_digest_test tests/unit/digest_test.cpp)
     ciayn_add_presets_test(ciayn_preset_file_test tests/unit/preset_file_test.cpp)
+    ciayn_add_presets_test(ciayn_restore_test tests/unit/restore_test.cpp)
+    ciayn_add_presets_test(ciayn_transfer_test tests/unit/transfer_test.cpp)
     ciayn_add_presets_test(ciayn_preset_store_test tests/unit/preset_store_test.cpp)
 
     # Routing control tool (install/uninstall in a fake HOME, graph checks).

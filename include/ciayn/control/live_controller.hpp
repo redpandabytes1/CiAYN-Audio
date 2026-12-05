@@ -29,6 +29,7 @@
 #include <chrono>
 #include <cstdint>
 #include <optional>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -64,7 +65,7 @@ struct PresetIdentity {
     // unsaved: the custom preset it was detached from
     std::string detached_id;
     std::string detached_name;
-    std::string detached_reason;   // "deleted" | "missing"
+    std::string detached_reason;   // "deleted" | "missing" | "replaced"
 
     static PresetIdentity factory(std::string name)
     {
@@ -84,6 +85,29 @@ struct PresetIdentity {
 };
 
 [[nodiscard]] const char* to_string(PresetIdentity::Source s) noexcept;
+
+// Looks at the active custom preset's stored file (M18 §4.7). Implemented
+// by the preset library (presets::StoreProbe) and injected by the engine;
+// called on the control thread only, at most once per second.
+class ActivePresetProbe {
+public:
+    enum class Verdict {
+        unchanged,   // the file is as last verified (not read again)
+        changed,     // read and valid: name, revision and config filled in
+        invalid,     // present but unreadable, corrupt or incompatible
+        missing,     // deleted
+        busy,        // the library is being changed: check again later
+        unknown      // cannot tell now (an interrupted restore): check again later
+    };
+    struct Result {
+        Verdict verdict{Verdict::unknown};
+        std::string name;
+        std::uint64_t revision{0};
+        ChainConfig config;
+    };
+    virtual ~ActivePresetProbe() = default;
+    virtual Result check(const std::string& id) = 0;
+};
 
 // How the startup configuration was chosen (reported by get_status).
 struct StartupReport {
@@ -122,6 +146,12 @@ public:
     // whose file disappeared is detached ("missing"). At most once per
     // second; call it when serving status.
     void set_preset_dir(Fd dir) noexcept { preset_dir_ = std::move(dir); }
+    // With a probe (M18), the self-check also detects a replaced or changed
+    // file: content different from what was loaded -> detached
+    // ("replaced"); the running values saved elsewhere, or only the name /
+    // revision changed -> the identity is refreshed. The audio is never
+    // touched. Without one, only deletion is detected (M17).
+    void set_preset_probe(std::unique_ptr<ActivePresetProbe> probe) noexcept { probe_ = std::move(probe); }
     void check_active_preset(Clock::time_point now = Clock::now());
     void set_startup_report(StartupReport r) { startup_ = std::move(r); }
     [[nodiscard]] const StartupReport& startup_report() const noexcept { return startup_; }
@@ -239,6 +269,7 @@ private:
     StartupReport startup_;
     bool first_prepare_checked_{false};
     Fd preset_dir_;
+    std::unique_ptr<ActivePresetProbe> probe_;
     Clock::time_point last_preset_check_{};
 
     // A preset whose EQ differs, staged until its design is ready (M17):

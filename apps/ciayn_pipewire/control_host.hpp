@@ -66,10 +66,11 @@ private:
 class ControlHost {
 public:
     // `identity`: what the chain already holds (M17); `startup`: how it was
-    // chosen; `preset_dir`: for the deleted-preset self-check (optional).
+    // chosen; `preset_dir` / `preset_path`: for the active-preset self-check
+    // (optional; the path is used when the directory did not exist yet).
     ControlHost(pw_loop* loop, backend::StereoBridge& bridge, control::PresetIdentity identity,
-                control::StartupReport startup, control::Fd preset_dir, const char* mode,
-                control::ControlEndpoint endpoint, std::string path);
+                control::StartupReport startup, control::Fd preset_dir, const std::string& preset_path,
+                const char* mode, control::ControlEndpoint endpoint, std::string path);
     ~ControlHost();
     ControlHost(const ControlHost&) = delete;
     ControlHost& operator=(const ControlHost&) = delete;

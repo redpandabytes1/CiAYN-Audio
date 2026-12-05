@@ -6,12 +6,23 @@
 // preset deleted while the GUI was disconnected: detach_preset is sent once
 // the GUI reconnects. (The dialogs are covered by --self-test-presets; an
 // uncertain load_config by engine_control_test's uncertainOutcome "e".)
+//
+// M18: the background jobs (export, import, backup, restore preview,
+// restore, recovery): the GUI thread keeps ticking (max gap < 100 ms) while
+// a 60 MB library is backed up, verified and restored with slowed fsyncs;
+// progress, a single completion, busy state, cancellation, a library held by
+// a writer, and recovery of an interrupted restore on reload.
 
 #include "engine_control.h"
 #include "preset_manager.h"
 #include "runtime_client.h"
 
+#include <ciayn/control/safe_file.hpp>
+#include <ciayn/presets/backup.hpp>
+
 #include <QDir>
+#include <QElapsedTimer>
+#include <QTimer>
 #include <QFile>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -19,6 +30,9 @@
 #include <QSignalSpy>
 #include <QTemporaryDir>
 #include <QTest>
+#include <QUrl>
+
+#include <functional>
 
 #ifndef CIAYN_CONTROL_SIM
 #define CIAYN_CONTROL_SIM ""
@@ -103,6 +117,50 @@ class PresetManagerTest : public QObject {
     }
 
 private slots:
+    // Runs `start` and measures the GUI thread's longest pause until the
+    // job finishes. Returns the result map.
+    QVariantMap runMeasured(PresetManager& m, const std::function<bool()>& start, qint64& maxGapMs,
+                            int& progressSignals, bool& monotonic)
+    {
+        QSignalSpy finished(&m, &PresetManager::jobFinished);
+        QTimer ticker;
+        ticker.setInterval(10);
+        QElapsedTimer clock;
+        qint64 last = 0;
+        maxGapMs = 0;
+        progressSignals = 0;
+        monotonic = true;
+        double lastProgress = -1;
+        QString lastStage;
+        QObject::connect(&ticker, &QTimer::timeout, [&] {
+            const qint64 now = clock.elapsed();
+            maxGapMs = std::max(maxGapMs, now - last);
+            last = now;
+        });
+        const auto conn = QObject::connect(&m, &PresetManager::jobChanged, [&] {
+            if (!m.busy() || m.progress() < 0)
+                return;
+            ++progressSignals;
+            const QString stage = m.progressText().section(QLatin1Char(' '), 0, 1);
+            if (stage == lastStage && m.progress() < lastProgress)
+                monotonic = false;
+            lastStage = stage;
+            lastProgress = m.progress();
+        });
+        clock.start();
+        ticker.start();
+        if (!start()) {
+            QObject::disconnect(conn);
+            return {};
+        }
+        [&] { QTRY_VERIFY_WITH_TIMEOUT(finished.count() >= 1, 120000); }();
+        ticker.stop();
+        QObject::disconnect(conn);
+        QTest::qWait(50);
+        [&] { QCOMPARE(finished.count(), 1); }();
+        return finished.first().at(1).toMap();
+    }
+
     void initTestCase()
     {
         QVERIFY(tmp_.isValid());
@@ -283,6 +341,183 @@ private slots:
         QVERIFY(e.presetText().contains(QStringLiteral("Away")));
         QTest::qWait(500);   // not repeated
         QCOMPARE(countSent(e.controlClient(), QStringLiteral("detach_preset")), 1);
+    }
+
+    // ---------------------------------------------------------------- M18
+
+    void jobsKeepTheGuiResponsive()
+    {
+        const QString dir = freshDir();
+        QDir().mkpath(dir);
+        QFile::setPermissions(dir, QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+        // 1000 x 60 KiB unreadable presets: a 60 MB library (backed up and
+        // restored byte-exact, read-only).
+        const QByteArray junk(60 * 1024, 'x');
+        for (int i = 0; i < 1000; ++i) {
+            QFile f(dir + QStringLiteral("/%1.json").arg(i, 32, 16, QLatin1Char('0')));
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write(junk);
+            f.close();
+            f.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner);
+        }
+        PresetManager m(dir);
+        QCOMPARE(m.presets().size(), 1002);
+        m.faults().fsync_delay_ms = 2;
+        const QString backup = tmp_.filePath(QStringLiteral("big.ciayn-backup"));
+        qint64 gap = 0;
+        int signals_ = 0;
+        bool mono = true;
+
+        bool busyOk = false, exclusiveOk = false;
+        QVariantMap r = runMeasured(m, [&]() -> bool {
+            const bool ok = m.createBackup(backup, false);
+            busyOk = m.busy();
+            exclusiveOk = !m.createBackup(backup, true)   // one job at a time
+                          && !m.exportPreset(QStringLiteral("demo"), backup + QStringLiteral(".x"), false);
+            return ok;
+        }, gap, signals_, mono);
+        QVERIFY(busyOk);
+        QVERIFY(exclusiveOk);
+        QVERIFY2(r.value(QStringLiteral("ok")).toBool(), qPrintable(r.value(QStringLiteral("message")).toString()));
+        QCOMPARE(r.value(QStringLiteral("entries")).toInt(), 1000);
+        QCOMPARE(r.value(QStringLiteral("unloadable")).toInt(), 1000);
+        QVERIFY2(gap < 100, qPrintable(QStringLiteral("backup: GUI thread paused %1 ms").arg(gap)));
+        QVERIFY2(signals_ >= 10 && mono, qPrintable(QStringLiteral("backup progress: %1 updates").arg(signals_)));
+        QVERIFY(QFileInfo(backup).size() > 60 * 1024 * 1000);
+        qInfo("backup of a 60 MB library: max GUI pause %lld ms, %d progress updates", gap, signals_);
+
+        // Restore preview (reads, hashes and verifies 80 MB) into an empty library.
+        PresetManager e(freshDir());
+        e.faults().fsync_delay_ms = 2;
+        r = runMeasured(e, [&] { return e.previewRestore(backup, QStringLiteral("replace"), {}, {}); }, gap, signals_, mono);
+        QVERIFY(r.value(QStringLiteral("verified")).toBool());
+        QCOMPARE(r.value(QStringLiteral("counts")).toMap().value(QStringLiteral("add_readonly")).toInt(), 1000);
+        QVERIFY2(gap < 100, qPrintable(QStringLiteral("verify: GUI thread paused %1 ms").arg(gap)));
+        qInfo("verification of an 80 MB backup: max GUI pause %lld ms", gap);
+        const QString fp = r.value(QStringLiteral("fingerprint")).toString();
+
+        // Restore: 1000 files staged with slowed fsyncs.
+        r = runMeasured(e, [&] {
+            return e.restoreBackup(backup, QStringLiteral("replace"), {}, {}, fp);
+        }, gap, signals_, mono);
+        QVERIFY2(r.value(QStringLiteral("ok")).toBool(), qPrintable(r.value(QStringLiteral("message")).toString()));
+        QVERIFY(r.value(QStringLiteral("exact")).toBool());
+        QVERIFY(r.value(QStringLiteral("message")).toString().contains(QStringLiteral("exactly")));
+        QVERIFY2(gap < 100, qPrintable(QStringLiteral("restore: GUI thread paused %1 ms").arg(gap)));
+        QVERIFY2(signals_ >= 10 && mono, qPrintable(QStringLiteral("restore progress: %1 updates").arg(signals_)));
+        qInfo("restore of 1000 files: max GUI pause %lld ms, %d progress updates", gap, signals_);
+        QCOMPARE(e.presets().size(), 1002);
+        QVERIFY(!e.busy());
+    }
+
+    void cancelAndErrors()
+    {
+        // A backup to restore: three presets.
+        PresetManager src(freshDir());
+        for (const char* n : {"One", "Two", "Three"})
+            QVERIFY(src.duplicatePreset(QStringLiteral("demo"), QString::fromLatin1(n)).value(QStringLiteral("ok")).toBool());
+        const QString backup = tmp_.filePath(QStringLiteral("three.ciayn-backup"));
+        QSignalSpy done(&src, &PresetManager::jobFinished);
+        QVERIFY(src.createBackup(backup, true));
+        QTRY_COMPARE_WITH_TIMEOUT(done.count(), 1, 10000);
+
+        // Cancel during staging: nothing changes.
+        const QString dir = freshDir();
+        PresetManager m(dir);
+        m.faults().fsync_delay_ms = 400;
+        QSignalSpy fin(&m, &PresetManager::jobFinished);
+        QVERIFY(m.restoreBackup(backup, QStringLiteral("merge"), {}, {}, {}));
+        QTRY_VERIFY_WITH_TIMEOUT(m.progressText().contains(QStringLiteral("Preparing")), 10000);
+        QVERIFY(m.canCancel());
+        m.cancelJob();
+        QTRY_COMPARE_WITH_TIMEOUT(fin.count(), 1, 10000);
+        const QVariantMap r = fin.first().at(1).toMap();
+        QVERIFY(!r.value(QStringLiteral("ok")).toBool());
+        QVERIFY(r.value(QStringLiteral("cancelled")).toBool());
+        QCOMPARE(m.presets().size(), 2);
+        QCOMPARE(QDir(dir).entryList({QStringLiteral(".restore-*")}, QDir::Files | QDir::Hidden).size(), 0);
+
+        // A corrupted backup: verification fails, reported verbatim.
+        QFile f(backup);
+        QVERIFY(f.open(QIODevice::ReadWrite));
+        f.seek(f.size() / 2);
+        f.write("#");
+        f.close();
+        fin.clear();
+        QVERIFY(m.previewRestore(backup, QStringLiteral("merge"), {}, {}));
+        QTRY_COMPARE_WITH_TIMEOUT(fin.count(), 1, 10000);
+        const QVariantMap bad = fin.first().at(1).toMap();
+        QVERIFY(!bad.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(bad.value(QStringLiteral("code")).toString(), QStringLiteral("integrity"));
+        QVERIFY(bad.value(QStringLiteral("message")).toString().contains(QStringLiteral("cannot be used")));
+
+        // Export / import result maps.
+        fin.clear();
+        const QString exp = tmp_.filePath(QStringLiteral("demo.ciayn-preset.json"));
+        QVERIFY(m.exportPreset(QStringLiteral("demo"), QUrl::fromLocalFile(exp).toString(), false));
+        QTRY_COMPARE_WITH_TIMEOUT(fin.count(), 1, 10000);
+        QVERIFY(fin.first().at(1).toMap().value(QStringLiteral("ok")).toBool());
+        QVERIFY(QFileInfo::exists(exp));
+        fin.clear();
+        QVERIFY(m.previewImport(exp, {}, QStringLiteral("rename")));
+        QTRY_COMPARE_WITH_TIMEOUT(fin.count(), 1, 10000);
+        const QVariantMap plan = fin.first().at(1).toMap();
+        QCOMPARE(plan.value(QStringLiteral("status")).toString(), QStringLiteral("ready"));
+        QCOMPARE(plan.value(QStringLiteral("origin")).toString(), QStringLiteral("factory"));
+        fin.clear();
+        QVERIFY(m.importPreset(exp, {}, QStringLiteral("rename"), plan.value(QStringLiteral("fingerprint")).toString()));
+        QTRY_COMPARE_WITH_TIMEOUT(fin.count(), 1, 10000);
+        QVERIFY(fin.first().at(1).toMap().value(QStringLiteral("imported")).toBool());
+        QCOMPARE(m.presets().size(), 3);
+    }
+
+    void busyLibraryAndRecovery()
+    {
+        const QString dir = freshDir();
+        PresetManager m(dir);
+        QVERIFY(m.duplicatePreset(QStringLiteral("demo"), QStringLiteral("Kept")).value(QStringLiteral("ok")).toBool());
+        QCOMPARE(m.presets().size(), 3);
+        {
+            // A writer holds the library: the list is kept, the error says busy.
+            ciayn::presets::PresetStore st;
+            QVERIFY(st.open(dir.toStdString(), false).ok);
+            ciayn::control::DirLock held;
+            std::string error;
+            QVERIFY(held.lock(st.dir_fd(), ".lock", ciayn::control::DirLock::Kind::exclusive,
+                              std::chrono::milliseconds(1000), error));
+            QElapsedTimer t;
+            t.start();
+            m.reload();
+            QVERIFY(t.elapsed() < 1000);
+            QCOMPARE(m.presets().size(), 3);
+            QVERIFY2(m.error().contains(QStringLiteral("being changed")), qPrintable(m.error()));
+        }
+        QTRY_VERIFY_WITH_TIMEOUT(m.error().isEmpty(), 3000);   // retried by itself
+        QCOMPARE(m.presets().size(), 3);
+
+        // An interrupted restore (a crash mid-apply) is rolled back on reload.
+        const QString other = freshDir();
+        {
+            ciayn::presets::PresetStore st;
+            QVERIFY(st.open(other.toStdString(), true).ok);
+            ciayn::presets::Preset p;
+            QVERIFY(st.create("Other", "", *ciayn::presets::factory_config("neutral"), {}, 0, p).ok);
+            std::string text;
+            QVERIFY(ciayn::presets::make_backup(st, text).ok);
+            const ciayn::presets::VerifyResult v = ciayn::presets::verify_backup(text);
+            ciayn::presets::PresetStore target;
+            QVERIFY(target.open(dir.toStdString(), false).ok);
+            target.faults.restore_at = {'G', 0, true};
+            ciayn::presets::RestoreOptions o;
+            o.mode = ciayn::presets::RestoreMode::replace;
+            QVERIFY(!target.restore(v.backup, o, {}, {}).ok);
+            QVERIFY(target.restore_pending());
+        }
+        m.reload();
+        QCOMPARE(m.presets().size(), 3);
+        QCOMPARE(m.preset(m.presets().at(2).toMap().value(QStringLiteral("id")).toString()).value(QStringLiteral("name")).toString(),
+                 QStringLiteral("Kept"));
+        QVERIFY(!QFileInfo::exists(dir + QStringLiteral("/.restore-journal")));
     }
 };
 

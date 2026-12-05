@@ -1002,6 +1002,8 @@ QString EngineControl::presetText() const
         return {};
     if (presetSource() == QStringLiteral("unsaved")) {
         const QString was = detachedFrom().value(QStringLiteral("name")).toString();
+        if (!was.isEmpty() && detachedFrom().value(QStringLiteral("reason")).toString() == QStringLiteral("replaced"))
+            return tr("Unsaved (was “%1”, replaced elsewhere)").arg(was);
         return was.isEmpty() ? tr("Unsaved configuration") : tr("Unsaved (was “%1”)").arg(was);
     }
     // Factory presets keep their M16 text (the factory name).

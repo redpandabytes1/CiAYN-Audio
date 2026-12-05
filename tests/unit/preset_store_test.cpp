@@ -6,6 +6,7 @@
 #include <ciayn/control/param_json.hpp>
 #include <ciayn/control/safe_file.hpp>
 #include <ciayn/presets/preset_store.hpp>
+#include <ciayn/presets/startup.hpp>
 
 #include "test_check.hpp"
 
@@ -470,6 +471,103 @@ void concurrent_delete_and_resolve()
           name.c_str());
 }
 
+// M18 §4.3: a reader never reads while a writer holds the library. A
+// writer holds the exclusive lock for 2 s with the library in a
+// mid-change state (startup = neutral, the old preset gone, the new one not
+// yet written); readers waiting 500 ms report busy without opening a
+// single file, and a reader waiting longer gets the finished state.
+void readers_wait_for_writers()
+{
+    const std::string dir = fresh_dir();
+    std::filesystem::create_directories(std::filesystem::path(dir).parent_path());
+    PresetStore s;
+    static_cast<void>(s.open(dir, true));
+    Preset old_p;
+    static_cast<void>(s.create("Old", "", demo(), {}, 0, old_p));
+    static_cast<void>(s.set_startup("custom:" + old_p.id));
+    const std::string new_id = ciayn::presets::new_id();
+
+    std::atomic<int> phase{0};   // 1 = mid-change state reached, 2 = committed
+    std::thread writer([&] {
+        ciayn::control::DirLock lock;
+        std::string error;
+        if (!lock.lock(s.dir_fd(), ".lock", ciayn::control::DirLock::Kind::exclusive,
+                       std::chrono::milliseconds(2000), error))
+            return;
+        // Mid-change: startup moved to neutral, old preset removed.
+        static_cast<void>(ciayn::control::write_atomic(s.dir_fd(), "startup.json",
+                                                       ciayn::presets::serialize_startup({"factory", "neutral"}),
+                                                       ciayn::control::WriteMode::replace, error));
+        static_cast<void>(::unlinkat(s.dir_fd(), (old_p.id + ".json").c_str(), 0));
+        phase.store(1);
+        std::this_thread::sleep_for(std::chrono::milliseconds(2000));
+        // Commit: the new preset, then startup names it.
+        Preset np = old_p;
+        np.id = new_id;
+        np.name = "New";
+        np.config.limiter.ceiling_db = -7.0;
+        static_cast<void>(ciayn::control::write_atomic(s.dir_fd(), new_id + ".json", ciayn::presets::serialize(np),
+                                                       ciayn::control::WriteMode::create_new, error));
+        static_cast<void>(ciayn::control::write_atomic(s.dir_fd(), "startup.json",
+                                                       ciayn::presets::serialize_startup({"custom", new_id}),
+                                                       ciayn::control::WriteMode::replace, error));
+        phase.store(2);
+    });
+    while (phase.load() == 0)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+
+    PresetStore reader;
+    static_cast<void>(reader.open(dir, false));
+    reader.set_reader_wait(std::chrono::milliseconds(300));
+    const auto t0 = std::chrono::steady_clock::now();
+    const ciayn::presets::Resolved busy = reader.resolve("startup", std::chrono::milliseconds(500));
+    const auto waited = std::chrono::steady_clock::now() - t0;
+    check(busy.busy && !busy.custom && busy.loaded == "neutral" && reader.file_reads() == 0
+              && waited >= std::chrono::milliseconds(450) && phase.load() == 1,
+          "(a) lock held > 500 ms: resolve reports busy and reads no file");
+    std::vector<Entry> entries;
+    Selection sel;
+    Preset x;
+    const auto lr = reader.list(entries);
+    const auto sr = reader.startup(sel);
+    const auto rr = reader.read(old_p.id, x);
+    check(lr.code == "busy" && sr.code == "busy" && rr.code == "busy" && entries.empty() && reader.file_reads() == 0,
+          "(a) list, startup and read report busy and read nothing");
+
+    // (b) A reader that waits longer than the hold sees only the finished state.
+    const ciayn::presets::Resolved done = reader.resolve("startup", std::chrono::milliseconds(3000));
+    check(phase.load() == 2 && !done.busy && done.custom && done.preset.id == new_id
+              && done.config.limiter.ceiling_db == -7.0,
+          "(b) a reader waiting out the writer gets the complete new startup preset, never the mid state");
+    writer.join();
+
+    // Engine start-up: busy rounds, then neutral with a busy error.
+    {
+        ciayn::control::DirLock held;
+        std::string error;
+        static_cast<void>(held.lock(s.dir_fd(), ".lock", ciayn::control::DirLock::Kind::exclusive,
+                                    std::chrono::milliseconds(2000), error));
+        const auto st = ciayn::presets::load_startup("startup", dir, std::chrono::milliseconds(700),
+                                                     std::chrono::milliseconds(200));
+        check(st.report.loaded == "neutral" && st.report.error.find("busy") != std::string::npos,
+              "start-up while the library stays busy: neutral with a 'busy' error");
+    }
+    {
+        auto* held = new ciayn::control::DirLock;
+        std::string error;
+        static_cast<void>(held->lock(s.dir_fd(), ".lock", ciayn::control::DirLock::Kind::exclusive,
+                                     std::chrono::milliseconds(2000), error));
+        std::thread release([held] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+            delete held;
+        });
+        const auto st = ciayn::presets::load_startup("startup", dir);
+        release.join();
+        check(st.report.error.empty() && st.report.loaded == "custom:" + new_id,
+              "start-up while the library is busy for 1.5 s: waits, then loads the startup preset");
+    }
+}
+
 } // namespace
 
 int main()
@@ -486,6 +584,7 @@ int main()
     startup_selection();
     deletion();
     concurrent_delete_and_resolve();
+    readers_wait_for_writers();
     std::error_code ec;
     std::filesystem::permissions(base, std::filesystem::perms::owner_all, ec);
     std::filesystem::remove_all(base, ec);
