@@ -23,7 +23,7 @@ An independent, cross-platform audio enhancement application.
 
 ## Current status
 
-**Milestone 14: Qt6/QML desktop GUI v1.**
+**Milestone 15: Runtime Control API v1.**
 
 | Milestone | Result |
 |---|---|
@@ -32,9 +32,10 @@ An independent, cross-platform audio enhancement application.
 | M12 | `ciayn-audio`: the effect chain in a native PipeWire stereo filter |
 | M13 | Opt-in system-wide routing as a WirePlumber smart filter, driven by `tools/ciayn-routing`. It never changes the default output. See [docs/architecture/system-routing.md](docs/architecture/system-routing.md). |
 | M14 | `ciayn-audio-gui`: routing control (enable, stop, global bypass, preset) and read-only views of the five effects with their real values. See [docs/architecture/gui.md](docs/architecture/gui.md). |
+| M15 | Runtime control: a local, user-only socket on the running `ciayn-audio` to query it and change DSP parameters and presets live, without restarting. It uses lock-free hand-over to the audio thread and honest `applied` / `superseded` acknowledgements. CLI: `tools/ciayn-ctl`. See [docs/architecture/runtime-control.md](docs/architecture/runtime-control.md). |
 
-Live parameter control is not available yet. It needs a runtime-control API
-in `ciayn-audio`.
+The GUI's effect pages are still read-only. M16 will connect them to the
+runtime-control API.
 
 ## Build instructions
 
@@ -74,7 +75,19 @@ tools/ciayn-routing bypass on
 tools/ciayn-routing bypass off
 tools/ciayn-routing disable
 tools/ciayn-routing preset-info --preset demo
+
+# Runtime control of the running engine (M15)
+tools/ciayn-ctl status
+tools/ciayn-ctl params
+tools/ciayn-ctl --wait set limiter.ceiling_db=-3 surround.width=1.2
+tools/ciayn-ctl --wait set equalizer.bands=1000:4:1,8000:-2:1.5
+tools/ciayn-ctl --wait --allow-reconfigure set limiter.lookahead_ms=8
+tools/ciayn-ctl --wait --allow-reconfigure preset demo
 ```
+
+Changes made with `ciayn-ctl` last until the engine stops; they are not
+saved. Parameters that change latency need `--allow-reconfigure`, which
+gives a short silent gap.
 
 `enable` starts a temporary routing service that lasts until `disable` or
 logout. Persistent routing is a separate, explicit step:
@@ -85,8 +98,8 @@ plain `enable` does this.
 
 These use temporary PipeWire test sinks only:
 
-- `tools/pipewire_validation.py` (M12) and `tools/routing_validation.py`
-  (M13). Both need numpy.
+- `tools/pipewire_validation.py` (M12), `tools/routing_validation.py`
+  (M13) and `tools/control_validation.py` (M15). All three need numpy.
 - `tests/gui/live_gui_routing.py` (M14):
 
 ```bash

@@ -36,6 +36,22 @@ option(CIAYN_BUILD_GUI
 
 message(STATUS "CiAYN: Qt GUI: ${CIAYN_BUILD_GUI}")
 
+set(CIAYN_SANITIZE "" CACHE STRING
+    "Sanitizer build: empty, 'address' (ASan+UBSan) or 'thread' (TSan)")
+
+if(CIAYN_SANITIZE STREQUAL "address")
+    add_compile_options(-fsanitize=address,undefined -fno-omit-frame-pointer
+                        -fno-sanitize-recover=all)
+    add_link_options(-fsanitize=address,undefined)
+elseif(CIAYN_SANITIZE STREQUAL "thread")
+    add_compile_options(-fsanitize=thread -fno-omit-frame-pointer)
+    add_link_options(-fsanitize=thread)
+elseif(NOT CIAYN_SANITIZE STREQUAL "")
+    message(FATAL_ERROR "CIAYN_SANITIZE must be empty, 'address' or 'thread'")
+endif()
+
+message(STATUS "CiAYN: sanitizer: '${CIAYN_SANITIZE}'")
+
 # ------------------------------------------
 # Common compiler warnings
 # ------------------------------------------
@@ -105,6 +121,42 @@ target_link_libraries(ciayn_backend
 
 ciayn_enable_warnings(ciayn_backend)
 
+# ------------------------------------------
+# Runtime control API (M15): POSIX + C++ standard library only, no Qt,
+# no PipeWire. Built in every configuration so it is unit-tested everywhere.
+# ------------------------------------------
+
+add_library(ciayn_control STATIC
+    src/control/json.cpp
+    src/control/secure_dir.cpp
+    src/control/event_loop.cpp
+    src/control/control_server.cpp
+    src/control/parameters.cpp
+    src/control/eq_designer.cpp
+    src/control/live_controller.cpp
+    src/control/protocol.cpp
+)
+
+find_package(Threads REQUIRED)
+
+target_link_libraries(ciayn_control
+    PUBLIC
+        ciayn_backend
+        Threads::Threads
+)
+
+target_compile_definitions(ciayn_control PRIVATE CIAYN_ENGINE_VERSION="${PROJECT_VERSION}")
+
+ciayn_enable_warnings(ciayn_control)
+
+# The engine libraries must never depend on Qt.
+foreach(_ciayn_engine_lib ciayn_dsp_core ciayn_backend ciayn_control)
+    get_target_property(_ciayn_libs ${_ciayn_engine_lib} LINK_LIBRARIES)
+    if(_ciayn_libs AND _ciayn_libs MATCHES "Qt[0-9]*::")
+        message(FATAL_ERROR "${_ciayn_engine_lib} must not link Qt (${_ciayn_libs})")
+    endif()
+endforeach()
+
 # Preset description tool (offline EffectChain -> JSON); no dependencies,
 # used by tools/ciayn-routing `preset-info` and the GUI's effect pages.
 add_executable(ciayn-preset-info
@@ -119,6 +171,23 @@ target_link_libraries(ciayn-preset-info
 ciayn_enable_warnings(ciayn-preset-info)
 
 set_target_properties(ciayn-preset-info PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
+)
+
+# Control simulator (M15): the full control stack with a simulated audio
+# thread instead of PipeWire; used by the ciayn-ctl tests.
+add_executable(ciayn-control-sim
+    apps/control_sim/main.cpp
+)
+
+target_link_libraries(ciayn-control-sim
+    PRIVATE
+        ciayn_control
+)
+
+ciayn_enable_warnings(ciayn-control-sim)
+
+set_target_properties(ciayn-control-sim PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
 )
 
@@ -176,11 +245,12 @@ if(CIAYN_BUILD_PIPEWIRE)
         apps/ciayn_pipewire/main.cpp
         apps/ciayn_pipewire/smart_filter.cpp
         apps/ciayn_pipewire/instance_lock.cpp
+        apps/ciayn_pipewire/control_host.cpp
     )
 
     target_link_libraries(ciayn-audio
         PRIVATE
-            ciayn_backend
+            ciayn_control
             PkgConfig::PIPEWIRE
     )
 
@@ -271,6 +341,23 @@ if(BUILD_TESTING)
             ciayn_backend
     )
 
+    # ---- runtime control (M15) ----
+    function(ciayn_add_control_test name source)
+        ciayn_add_unit_test(${name} ${source})
+        target_link_libraries(${name} PRIVATE ciayn_control)
+    endfunction()
+
+    ciayn_add_control_test(ciayn_spsc_queue_test tests/unit/spsc_queue_test.cpp)
+    ciayn_add_control_test(ciayn_json_test tests/unit/json_test.cpp)
+    ciayn_add_control_test(ciayn_secure_dir_test tests/unit/secure_dir_test.cpp)
+    ciayn_add_control_test(ciayn_control_server_test tests/unit/control_server_test.cpp)
+    ciayn_add_unit_test(ciayn_live_update_test tests/unit/live_update_test.cpp)
+    ciayn_add_control_test(ciayn_ticket_lifecycle_test tests/unit/ticket_lifecycle_test.cpp)
+    ciayn_add_control_test(ciayn_fir_slot_test tests/unit/fir_slot_test.cpp)
+    ciayn_add_control_test(ciayn_parameter_registry_test tests/unit/parameter_registry_test.cpp)
+    ciayn_add_control_test(ciayn_protocol_test tests/unit/protocol_test.cpp)
+    ciayn_add_control_test(ciayn_control_stress_test tests/unit/control_stress_test.cpp)
+
     # Routing control tool (install/uninstall in a fake HOME, graph checks).
     find_package(Python3 COMPONENTS Interpreter)
 
@@ -287,6 +374,15 @@ if(BUILD_TESTING)
             COMMAND Python3::Interpreter -I
                 ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/preset_info_test.py
                 $<TARGET_FILE:ciayn-preset-info>
+        )
+
+        # Protocol v1 + ciayn-ctl against the control simulator (no PipeWire).
+        add_test(
+            NAME ciayn_ctl_test
+            COMMAND Python3::Interpreter -I
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/ciayn_ctl_test.py
+                $<TARGET_FILE:ciayn-control-sim>
+                ${CMAKE_CURRENT_SOURCE_DIR}/tools/ciayn-ctl
         )
     endif()
 endif()

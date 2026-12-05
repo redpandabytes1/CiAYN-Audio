@@ -2,6 +2,9 @@
 
 #include <ciayn/dsp/audio_block.hpp>
 #include <ciayn/dsp/audio_processor.hpp>
+#include <ciayn/dsp/live_update.hpp>
+#include <ciayn/dsp/param_ramp.hpp>
+#include <ciayn/dsp/thread_role.hpp>
 
 #include <array>
 #include <cstddef>
@@ -73,6 +76,7 @@ public:
     // subnormal arithmetic. Deterministic per sample.
     static constexpr double flush_threshold = 1.0e-30;
 
+
     explicit DifferentialSurround(DifferentialSurroundConfig config = {}) noexcept;
 
     // Validates and stores a configuration, applied at the next prepare().
@@ -81,7 +85,33 @@ public:
     SurroundError set_config(const DifferentialSurroundConfig& config) noexcept;
 
     [[nodiscard]]
-    const DifferentialSurroundConfig& config() const noexcept { return config_; }
+    const DifferentialSurroundConfig& config() const noexcept { return config_.get(); }
+
+    // ---- derivation helper (shared by prepare() and live updates) ----
+    // All-pass coefficients and break frequencies for `depth` at `sample_rate`.
+    static void coefficients_for(double depth, std::uint32_t sample_rate,
+                                 std::array<double, section_count>& coefficients,
+                                 std::array<double, section_count>& break_hz) noexcept;
+
+    // Real-time (audio thread, between blocks):
+    //   surround_width: ramps the side gain over 20 ms;
+    //   surround_depth: interpolates the eight all-pass coefficients
+    //   linearly, per sample, to the target set (v[1..8], computed with
+    //   coefficients_for() on the control thread) over the depth ramp time.
+    //   Leaving depth 0 starts the all-pass chain from the depth-0
+    //   coefficients (|c| = 0.9999, practically transparent); reaching
+    //   depth 0 switches it off after the ramp. The bypass flag is
+    //   re-evaluated only after every ramp has finished.
+    //   break_frequencies() keeps reporting the prepared values.
+    void apply_live(const LiveUpdate& update) noexcept;
+
+    // Audio-thread view (or while stopped).
+    [[nodiscard]] double width_target() const noexcept { return width_ramp_.target(); }
+    [[nodiscard]] double depth_target() const noexcept { return depth_target_; }
+    [[nodiscard]] bool ramping() const noexcept
+    {
+        return width_ramp_.active() || depth_remaining_ != 0;
+    }
 
     // Result of the most recent set_config() or prepare().
     [[nodiscard]]
@@ -122,7 +152,11 @@ private:
 
     void do_process(const AudioBlock& block) noexcept override;
 
-    DifferentialSurroundConfig config_;
+    template <bool Ramped>
+    void run(const AudioBlock& block) noexcept;
+    void finish_ramps() noexcept;
+
+    ControlOwned<DifferentialSurroundConfig> config_;
     SurroundError last_error_{SurroundError::none};
 
     // Prepared parameters.
@@ -134,6 +168,15 @@ private:
 
     // Audio-thread state: one all-pass state per section (side path only).
     std::array<double, section_count> state_{};
+
+    // Live-update state (audio thread).
+    ParamRamp width_ramp_;
+    std::uint32_t width_ramp_frames_{1};
+    std::uint32_t depth_ramp_frames_{1};
+    double depth_target_{0.0};
+    std::uint32_t depth_remaining_{0};
+    std::array<double, section_count> coef_step_{};
+    std::array<double, section_count> coef_target_{};
 };
 
 } // namespace ciayn::dsp

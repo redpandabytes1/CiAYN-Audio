@@ -50,7 +50,7 @@ LimiterError validate_config(const MasterLimiterConfig& config) noexcept
 
 MasterLimiter::MasterLimiter(MasterLimiterConfig config) noexcept
     : config_(config)
-    , last_error_(validate_config(config_))
+    , last_error_(validate_config(config))
 {
 }
 
@@ -59,9 +59,36 @@ LimiterError MasterLimiter::set_config(const MasterLimiterConfig& config) noexce
     last_error_ = validate_config(config);
 
     if (last_error_ == LimiterError::none)
-        config_ = config;
+        config_.set(config);
 
     return last_error_;
+}
+
+double MasterLimiter::ceiling_linear_for(double ceiling_db) noexcept
+{
+    return std::pow(10.0, ceiling_db / 20.0);
+}
+
+double MasterLimiter::release_alpha_for(double release_ms, std::uint32_t sample_rate) noexcept
+{
+    const double fs = static_cast<double>(sample_rate);
+    return std::exp(-1.0 / (release_ms / 1000.0 * fs));
+}
+
+void MasterLimiter::apply_live(const LiveUpdate& update) noexcept
+{
+    switch (update.target) {
+    case LiveTarget::limiter_ceiling:
+        ceiling_ramp_.start(update.v[0], ceiling_ramp_frames_);
+        if (!ceiling_ramp_.active())
+            ceiling_ = ceiling_ramp_.value();
+        break;
+    case LiveTarget::limiter_release:
+        alpha_ = update.v[0];
+        break;
+    default:
+        break;
+    }
 }
 
 std::uint32_t MasterLimiter::latency_samples() const noexcept
@@ -71,6 +98,7 @@ std::uint32_t MasterLimiter::latency_samples() const noexcept
 
 void MasterLimiter::reset() noexcept
 {
+    CIAYN_ASSERT_CONTROL_THREAD();
     std::fill(delay_left_.begin(), delay_left_.end(), 0.0F);
     std::fill(delay_right_.begin(), delay_right_.end(), 0.0F);
     delay_pos_ = 0;
@@ -87,7 +115,8 @@ void MasterLimiter::reset() noexcept
 bool MasterLimiter::on_prepare(std::uint32_t sample_rate,
                                std::uint32_t /*max_frames*/)
 {
-    last_error_ = validate_config(config_);
+    const MasterLimiterConfig& config = config_.get();
+    last_error_ = validate_config(config);
     if (last_error_ != LimiterError::none)
         return false;
 
@@ -100,10 +129,10 @@ bool MasterLimiter::on_prepare(std::uint32_t sample_rate,
 
     // Bounded: <= 0.02 s * 768 kHz = 15360 frames.
     const auto lookahead = static_cast<std::uint32_t>(
-        std::llround(config_.lookahead_ms * fs / 1000.0));
+        std::llround(config.lookahead_ms * fs / 1000.0));
 
-    const double ceiling = std::pow(10.0, config_.ceiling_db / 20.0);
-    const double alpha = std::exp(-1.0 / (config_.release_ms / 1000.0 * fs));
+    const double ceiling = ceiling_linear_for(config.ceiling_db);
+    const double alpha = release_alpha_for(config.release_ms, sample_rate);
 
     // Build all new storage first; commit only on success.
     std::vector<float> delay_left(lookahead, 0.0F);
@@ -119,6 +148,8 @@ bool MasterLimiter::on_prepare(std::uint32_t sample_rate,
     lookahead_ = lookahead;
     ceiling_ = ceiling;
     alpha_ = alpha;
+    ceiling_ramp_.set(ceiling);
+    ceiling_ramp_frames_ = ramp_frames(limiter_ceiling_ramp_ms, sample_rate);
 
     reset();
     return true;
@@ -161,11 +192,16 @@ void MasterLimiter::window_push(float peak) noexcept
 void MasterLimiter::do_process(const AudioBlock& block) noexcept
 {
     // Preconditions are guaranteed by the caller (see AudioProcessor).
-    const double ceiling = ceiling_;
+    // With no ceiling ramp in progress this is exactly the v1 algorithm.
+    const bool ramping = ceiling_ramp_.active();
+    double ceiling = ceiling_;
     const double alpha = alpha_;
     const std::uint32_t lookahead = lookahead_;
 
     for (std::uint32_t i = 0; i < block.frame_count; ++i) {
+        if (ramping)
+            ceiling = ceiling_ramp_.next();   // instantaneous ceiling c[n]
+
         // 1. Sanitised linked peak.
         const float left = sanitise(block.left_channel[i]);
         const float right = sanitise(block.right_channel[i]);
@@ -207,6 +243,9 @@ void MasterLimiter::do_process(const AudioBlock& block) noexcept
 
         ++frame_;
     }
+
+    if (ramping)
+        ceiling_ = ceiling_ramp_.value();
 
     metered_gain_.store(static_cast<float>(gain_), std::memory_order_relaxed);
 }

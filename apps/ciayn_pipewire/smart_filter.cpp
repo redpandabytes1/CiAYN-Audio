@@ -22,6 +22,8 @@
 
 #include "smart_filter.hpp"
 
+#include "control_host.hpp"
+
 #include <pipewire/pipewire.h>
 #include <pipewire/stream.h>
 
@@ -37,6 +39,9 @@
 #include <cstdint>
 #include <cstdio>
 #include <ctime>
+#include <optional>
+#include <string>
+#include <utility>
 
 namespace ciayn::app {
 
@@ -71,6 +76,8 @@ struct Smart {
     bool had_error{false};
     bool server_lost{false};
     ServiceResult last_service{ServiceResult::idle};
+    ControlHost* control{nullptr};   // runtime control (M15), optional
+    bool timer_fast{false};
 };
 
 // ---------------------------------------------------------------------------
@@ -252,7 +259,24 @@ void publish_latency(Smart& s)
 void on_timer(void* userdata, std::uint64_t)
 {
     auto* s = static_cast<Smart*>(userdata);
-    const ServiceResult result = s->bridge->service();
+    ServiceResult result = ServiceResult::idle;
+    bool reconfigured = false;
+    if (s->control != nullptr) {
+        const auto report = s->control->tick();   // runs service() itself
+        result = report.service;
+        reconfigured = report.prepared && result != ServiceResult::prepared;
+        set_timer_rate(pw_main_loop_get_loop(s->loop), s->timer, s->control->fast(), s->timer_fast);
+    } else {
+        result = s->bridge->service();
+    }
+    if (reconfigured && s->bridge->prepared_rate() != 0) {
+        std::printf("[CiAYN] Effect chain reconfigured at %u Hz (control request).\n",
+                    s->bridge->prepared_rate());
+        publish_latency(*s);
+    } else if (reconfigured) {
+        std::fprintf(stderr, "[CiAYN] Reconfiguration and rollback failed; output stays silent "
+                             "until the next successful prepare.\n");
+    }
     switch (result) {
     case ServiceResult::idle:
         break;
@@ -381,7 +405,8 @@ void print_counters(const Smart& s)
 
 } // namespace
 
-int run_smart_filter(Preset preset, const char* smart_target)
+int run_smart_filter(Preset preset, const char* smart_target, control::ControlEndpoint endpoint,
+                     std::string control_path)
 {
     StereoBridge bridge;   // all DSP memory allocated here
     if (!backend::apply_preset(bridge.chain(), preset)) {
@@ -505,6 +530,12 @@ int run_smart_filter(Preset preset, const char* smart_target)
         return 1;
     }
 
+    std::optional<ControlHost> control;
+    if (endpoint.is_open()) {
+        control.emplace(loop, bridge, preset, "smart", std::move(endpoint), std::move(control_path));
+        s.control = &*control;
+    }
+
     std::printf("CiAYN Audio Enhancer (WirePlumber smart filter)\n"
                 "  sink (main node):  ciayn-audio-sink    [Audio/Sink, FL FR]\n"
                 "  output stream:     ciayn-audio-output  [Stream/Output/Audio]\n"
@@ -518,6 +549,12 @@ int run_smart_filter(Preset preset, const char* smart_target)
 
     pw_main_loop_run(s.loop);
 
+    // Control first (tickets cancelled, design worker joined, socket
+    // removed), then processing, then the streams.
+    if (control) {
+        control->shutdown();
+        s.control = nullptr;
+    }
     const bool quiet_now = bridge.stop();
     destroy_streams(s);
     print_counters(s);
@@ -526,6 +563,7 @@ int run_smart_filter(Preset preset, const char* smart_target)
                 quiet_now ? "none" : "one", bridge.in_flight());
     if (s.server_lost)
         std::printf("[CiAYN] Exiting with status 1 (PipeWire server lost).\n");
+    control.reset();   // its loop sources go before the loop
     destroy_connection(s);
     return s.had_error ? 1 : 0;
 }

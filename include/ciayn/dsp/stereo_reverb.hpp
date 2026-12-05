@@ -2,6 +2,9 @@
 
 #include <ciayn/dsp/audio_block.hpp>
 #include <ciayn/dsp/audio_processor.hpp>
+#include <ciayn/dsp/live_update.hpp>
+#include <ciayn/dsp/param_ramp.hpp>
+#include <ciayn/dsp/thread_role.hpp>
 
 #include <array>
 #include <cstddef>
@@ -123,7 +126,44 @@ public:
     ReverbError set_config(const ReverbConfig& config) noexcept;
 
     [[nodiscard]]
-    const ReverbConfig& config() const noexcept { return config_; }
+    const ReverbConfig& config() const noexcept { return config_.get(); }
+
+    // Floats cleared per block while re-arming the reverb (bounded work).
+    static constexpr std::size_t clear_chunk_floats = 16384;
+    // Sub-block length of the decay/damping interpolation.
+    static constexpr std::uint32_t decay_step_frames = 32;
+
+    // ---- derivation helper (shared by prepare() and live updates) ----
+    // Feedback gains g_i and damping coefficients a_i for the given FDN
+    // delay lengths, decay time and damping frequency.
+    static void feedback_for(const std::array<std::uint32_t, line_count>& lengths,
+                             double decay_seconds, double damping_hz, std::uint32_t sample_rate,
+                             std::array<double, line_count>& gains,
+                             std::array<double, line_count>& damping) noexcept;
+
+    // Real-time (audio thread, between blocks):
+    //   reverb_mix: ramps wet, dry and width over 20 ms. If the wet level
+    //     leaves 0 after the tail was frozen (dry-only mode), the FDN and
+    //     the early-reflection ring are first cleared in chunks of at most
+    //     clear_chunk_floats per block (wet held at 0, dry still ramps),
+    //     then wet ramps up from 0. Reaching wet 0 enters dry-only mode
+    //     after the ramp; dry-only plus dry 1 is the exact bypass.
+    //   reverb_decay: feedback gains and damping coefficients are
+    //     interpolated every decay_step_frames over 100 ms (all gains < 1
+    //     throughout, so the FDN stays stable).
+    void apply_live(const LiveUpdate& update) noexcept;
+
+    // Audio-thread view (or while stopped).
+    [[nodiscard]] double wet_target() const noexcept { return clearing_ ? pending_wet_ : wet_ramp_.target(); }
+    [[nodiscard]] double dry_target() const noexcept { return dry_ramp_.target(); }
+    [[nodiscard]] double width_target() const noexcept { return width_ramp_.target(); }
+    [[nodiscard]] bool is_clearing() const noexcept { return clearing_; }
+    [[nodiscard]] bool is_dry_only() const noexcept { return dry_only_; }
+    [[nodiscard]] bool ramping() const noexcept
+    {
+        return wet_ramp_.active() || dry_ramp_.active() || width_ramp_.active()
+            || decay_remaining_ != 0 || clearing_;
+    }
 
     // Result of the most recent set_config() or prepare().
     [[nodiscard]]
@@ -193,7 +233,16 @@ private:
 
     void do_process(const AudioBlock& block) noexcept override;
 
-    ReverbConfig config_;
+    template <bool Ramped>
+    void process_frames(float* left, float* right, std::uint32_t n) noexcept;
+    template <bool Ramped>
+    void process_dry(const AudioBlock& block) noexcept;
+    void process_live(const AudioBlock& block) noexcept;
+    void clear_step() noexcept;
+    void update_modes() noexcept;
+    void set_decay_coefficients(double t) noexcept;
+
+    ControlOwned<ReverbConfig> config_;
     ReverbError last_error_{ReverbError::none};
 
     // Prepared parameters.
@@ -219,6 +268,21 @@ private:
     std::array<std::uint32_t, line_count> line_pos_{};
     std::array<double, line_count> lowpass_{};
     std::uint32_t input_pos_{0};
+
+    // Live-update state (audio thread).
+    ParamRamp wet_ramp_;
+    ParamRamp dry_ramp_;
+    ParamRamp width_ramp_;
+    std::uint32_t mix_ramp_frames_{1};
+    bool clearing_{false};
+    double pending_wet_{0.0};
+    std::size_t clear_pos_{0};
+    std::uint32_t decay_ramp_frames_{1};
+    std::uint32_t decay_remaining_{0};
+    std::array<double, line_count> gains_from_{};
+    std::array<double, line_count> damping_from_{};
+    std::array<double, line_count> gains_to_{};
+    std::array<double, line_count> damping_to_{};
 };
 
 } // namespace ciayn::dsp

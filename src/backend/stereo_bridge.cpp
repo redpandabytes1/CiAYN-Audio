@@ -107,6 +107,19 @@ const char* to_string(CallbackStatus status) noexcept
     return "unknown";
 }
 
+const char* to_string(ReconfigureResult result) noexcept
+{
+    switch (result) {
+    case ReconfigureResult::waiting:  return "waiting for callbacks to finish";
+    case ReconfigureResult::deferred: return "deferred until the first prepare";
+    case ReconfigureResult::prepared: return "prepared";
+    case ReconfigureResult::restored: return "failed; previous configuration restored";
+    case ReconfigureResult::failed:   return "failed; restore failed too";
+    case ReconfigureResult::stopped:  return "stopped";
+    }
+    return "unknown";
+}
+
 const char* to_string(ServiceResult result) noexcept
 {
     switch (result) {
@@ -174,9 +187,132 @@ CallbackStatus StereoBridge::process(PortBuffer in_left, PortBuffer in_right,
         return status;
     }
 
+    const dsp::RtScope rt;   // marks the audio path for the ownership assertions
+
+    // Acknowledge a quiescent prepare (published before ready_ = true and
+    // acquired with it), then apply queued live updates, whole batches only.
+    std::uint64_t applied = applied_seq_.load(std::memory_order_relaxed);
+    const std::uint64_t prepared_through = prepared_through_seq_;
+    const std::uint64_t last = drain_commands();
+    const std::uint64_t confirmed = std::max({applied, prepared_through, last});
+
     process_frames(in_left, in_right, out_left, out_right, n, rate);
+
+    if (confirmed != applied)
+        applied_seq_.store(confirmed, std::memory_order_release);
     relaxed_increment(counters_.processed);
     return CallbackStatus::processed;
+}
+
+std::uint64_t StereoBridge::drain_commands() noexcept
+{
+    std::uint64_t last = 0;
+    std::size_t count = 0;
+    ControlCommand cmd;
+    for (;;) {
+        const ControlCommand* front = queue_.front();
+        if (front == nullptr)
+            break;
+        const std::size_t batch = front->batch_size;
+        if (count + batch > max_commands_per_cycle || queue_.size() < batch)
+            break;   // the rest next cycle; never a partial batch
+        for (std::size_t k = 0; k < batch; ++k) {
+            if (!queue_.try_pop(cmd))
+                break;   // unreachable: size() >= batch
+            chain_.apply_live(cmd.update);
+            last = cmd.seq;
+        }
+        count += batch;
+    }
+    return last;
+}
+
+bool StereoBridge::push_batch(const ControlCommand* commands, std::size_t n) noexcept
+{
+    if (n == 0 || n > max_batch || queue_.free_slots() < n)
+        return false;
+    for (std::size_t k = 0; k < n; ++k) {
+        ControlCommand c = commands[k];
+        c.batch_size = static_cast<std::uint16_t>(n);
+        c.batch_index = static_cast<std::uint16_t>(k);
+        static_cast<void>(queue_.try_push(c));   // cannot fail: free >= n, single producer
+        note_accepted(c.seq);
+    }
+    return true;
+}
+
+std::uint64_t StereoBridge::discard_commands() noexcept
+{
+    std::uint64_t last = 0;
+    ControlCommand cmd;
+    while (queue_.try_pop(cmd))
+        last = cmd.seq;
+    return last;
+}
+
+bool StereoBridge::prepare_chain(std::uint32_t rate)
+{
+    if (injected_failures_ > 0) {
+        --injected_failures_;
+        return false;
+    }
+    return chain_.prepare(rate, max_frames);
+}
+
+ReconfigureResult StereoBridge::reconfigure(const std::function<void()>& restore)
+{
+    if (stopped_)
+        return ReconfigureResult::stopped;
+    if (prepared_rate_ == 0)
+        return ReconfigureResult::deferred;
+
+    ready_.store(false, std::memory_order_seq_cst);
+    if (in_flight_.load(std::memory_order_seq_cst) != 0) {
+        reconfigure_pending_ = true;   // service() defers to this reconfiguration
+        return ReconfigureResult::waiting;
+    }
+    reconfigure_pending_ = false;
+
+    // Quiescent: the control thread is the only user of the chain and of
+    // the queue's consumer side.
+    const std::uint32_t rate = prepared_rate_;
+    static_cast<void>(discard_commands());
+    if (prepare_chain(rate)) {
+        prepared_through_seq_ = accepted_seq_;
+        ready_.store(true, std::memory_order_release);
+        return ReconfigureResult::prepared;
+    }
+    if (restore)
+        restore();
+    if (prepare_chain(rate)) {
+        prepared_through_seq_ = accepted_seq_;
+        ready_.store(true, std::memory_order_release);
+        return ReconfigureResult::restored;
+    }
+    failed_rate_ = rate;
+    prepared_rate_ = 0;
+    return ReconfigureResult::failed;
+}
+
+bool StereoBridge::compact() noexcept
+{
+    if (stopped_ || !ready_.load(std::memory_order_relaxed))
+        return false;
+    ready_.store(false, std::memory_order_seq_cst);
+    if (in_flight_.load(std::memory_order_seq_cst) != 0) {
+        ready_.store(true, std::memory_order_release);   // nothing changed
+        return false;
+    }
+    std::uint64_t last = 0;
+    ControlCommand cmd;
+    while (queue_.try_pop(cmd)) {
+        chain_.apply_live(cmd.update);   // sole owner under quiescence
+        last = cmd.seq;
+    }
+    if (last > prepared_through_seq_)
+        prepared_through_seq_ = last;
+    ready_.store(true, std::memory_order_release);
+    return true;
 }
 
 void StereoBridge::process_frames(PortBuffer in_left, PortBuffer in_right,
@@ -220,6 +356,11 @@ ServiceResult StereoBridge::service()
     if (rate == 0 || stopped_)
         return ServiceResult::idle;
 
+    // A reconfiguration owns the stop request it made: it prepares (and
+    // reports success or failure) itself. A rate change is handled after it.
+    if (reconfigure_pending_)
+        return ServiceResult::waiting_for_quiescence;
+
     if (ready_.load(std::memory_order_relaxed) && rate == prepared_rate_)
         return ServiceResult::idle;
 
@@ -232,7 +373,11 @@ ServiceResult StereoBridge::service()
         return ServiceResult::waiting_for_quiescence;
 
     // No callback uses the chain now, and none can until ready_ is set.
-    if (!chain_.prepare(rate, max_frames)) {
+    // Queued live updates are discarded: their values are already part of
+    // the configuration being prepared (acknowledged via
+    // prepared_through_seq_ by the first processed callback).
+    static_cast<void>(discard_commands());
+    if (!prepare_chain(rate)) {
         failed_rate_ = rate;
         prepared_rate_ = 0;
         return ServiceResult::prepare_failed;
@@ -240,6 +385,7 @@ ServiceResult StereoBridge::service()
 
     prepared_rate_ = rate;
     failed_rate_ = 0;
+    prepared_through_seq_ = accepted_seq_;
     ready_.store(true, std::memory_order_release);
     return ServiceResult::prepared;
 }

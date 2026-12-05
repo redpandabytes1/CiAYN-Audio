@@ -7,13 +7,16 @@
 // allocates, locks, logs, or calls prepare().
 // Main loop: state changes, signals, and a 50 ms timer that runs
 // StereoBridge::service() (re-preparation at the observed graph rate) and
-// publishes SPA_PARAM_ProcessLatency.
+// publishes SPA_PARAM_ProcessLatency. With runtime control (M15) the main
+// loop also serves the control socket; the timer then runs the
+// LiveController (which calls service()) at 5 ms while requests are open.
 //
 // Routing is manual (pw-link). The filter has no media.class and does not
 // autoconnect, so it never becomes a default sink.
 
 #include <ciayn/backend/stereo_bridge.hpp>
 
+#include "control_host.hpp"
 #include "instance_lock.hpp"
 #include "smart_filter.hpp"
 
@@ -31,6 +34,8 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <optional>
+#include <string>
 
 namespace {
 
@@ -58,6 +63,8 @@ struct App {
     // Main-loop only.
     bool had_error{false};
     ServiceResult last_service{ServiceResult::idle};
+    ciayn::app::ControlHost* control{nullptr};   // runtime control (M15), optional
+    bool timer_fast{false};
 };
 
 // ---------------------------------------------------------------------------
@@ -191,7 +198,25 @@ void publish_latency(App& app)
 void on_timer(void* userdata, std::uint64_t /*expirations*/)
 {
     auto* app = static_cast<App*>(userdata);
-    const ServiceResult result = app->bridge->service();
+    ServiceResult result = ServiceResult::idle;
+    bool reconfigured = false;
+    if (app->control != nullptr) {
+        const auto report = app->control->tick();   // runs service() itself
+        result = report.service;
+        reconfigured = report.prepared && result != ServiceResult::prepared;
+        ciayn::app::set_timer_rate(pw_main_loop_get_loop(app->loop), app->timer, app->control->fast(),
+                                   app->timer_fast);
+    } else {
+        result = app->bridge->service();
+    }
+    if (reconfigured && app->bridge->prepared_rate() != 0) {
+        std::printf("[CiAYN] Effect chain reconfigured at %u Hz (control request).\n",
+                    app->bridge->prepared_rate());
+        publish_latency(*app);
+    } else if (reconfigured) {
+        std::fprintf(stderr, "[CiAYN] Reconfiguration and rollback failed; output stays silent "
+                             "until the next successful prepare.\n");
+    }
 
     switch (result) {
     case ServiceResult::idle:
@@ -284,6 +309,7 @@ void print_counters(const StereoBridge& bridge)
 void print_usage(const char* program)
 {
     std::printf("Usage: %s [--preset neutral|demo] [--smart [--smart-target JSON]]\n"
+                "          [--control-socket PATH|none]\n"
                 "\n"
                 "  --preset neutral  Transparent processing: flat FIR (511-sample delay at\n"
                 "                    1023 taps), clarity/surround/reverb off, limiter at\n"
@@ -295,6 +321,12 @@ void print_usage(const char* program)
                 "                    manually routed M12 filter is created.\n"
                 "  --smart-target J  (testing) Restrict the smart filter to the sink matching\n"
                 "                    the JSON object J, e.g. '{ \"node.name\": \"my-sink\" }'.\n"
+                "  --control-socket PATH\n"
+                "                    Runtime control socket (protocol v1, see tools/ciayn-ctl).\n"
+                "                    Default: $XDG_RUNTIME_DIR/ciayn-audio/control.sock. A PATH\n"
+                "                    must be absolute, in an existing directory owned by you\n"
+                "                    with mode 0700 (exit 2 otherwise, 3 if in use).\n"
+                "                    'none' disables runtime control.\n"
                 "  --help            Show this help.\n"
                 "\n"
                 "System-wide routing is normally controlled with tools/ciayn-routing.\n",
@@ -311,6 +343,7 @@ int main(int argc, char* argv[])
     App app;
     bool smart = false;
     const char* smart_target = nullptr;
+    ciayn::app::ControlOption control_option;
 
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--smart") == 0) {
@@ -319,6 +352,20 @@ int main(int argc, char* argv[])
         }
         if (std::strcmp(argv[i], "--smart-target") == 0 && i + 1 < argc && argv[i + 1][0] == '{') {
             smart_target = argv[++i];
+            continue;
+        }
+        if (std::strcmp(argv[i], "--control-socket") == 0 && i + 1 < argc) {
+            const char* v = argv[++i];
+            if (std::strcmp(v, "none") == 0) {
+                control_option.kind = ciayn::app::ControlOption::Kind::none;
+            } else if (v[0] == '/') {
+                control_option.kind = ciayn::app::ControlOption::Kind::manual;
+                control_option.path = v;
+            } else {
+                std::fprintf(stderr, "--control-socket needs an absolute path or 'none'\n\n");
+                print_usage(argv[0]);
+                return 2;
+            }
             continue;
         }
         if (std::strcmp(argv[i], "--help") == 0) {
@@ -358,11 +405,23 @@ int main(int argc, char* argv[])
                          lock.path().c_str());
             return 1;
         }
+        // Control endpoint before any node exists (a manual path that
+        // fails exits here).
+        ciayn::control::ControlEndpoint endpoint;
+        std::string control_path;
+        if (const int rc = ciayn::app::open_control_endpoint(control_option, endpoint, control_path); rc != 0)
+            return rc;
         pw_init(&argc, &argv);
-        const int status = ciayn::app::run_smart_filter(app.preset, smart_target);
+        const int status = ciayn::app::run_smart_filter(app.preset, smart_target, std::move(endpoint),
+                                                        std::move(control_path));
         pw_deinit();
         return status;
     }
+
+    ciayn::control::ControlEndpoint endpoint;
+    std::string control_path;
+    if (const int rc = ciayn::app::open_control_endpoint(control_option, endpoint, control_path); rc != 0)
+        return rc;
 
     // All DSP memory is allocated here, before any audio callback.
     StereoBridge bridge;
@@ -428,6 +487,12 @@ int main(int argc, char* argv[])
         return 1;
     }
 
+    std::optional<ciayn::app::ControlHost> control;
+    if (endpoint.is_open()) {
+        control.emplace(loop, bridge, app.preset, "manual", std::move(endpoint), control_path);
+        app.control = &*control;
+    }
+
     std::printf("CiAYN Audio Enhancer (native PipeWire filter)\n"
                 "  node:    ciayn-audio\n"
                 "  inputs:  input_FL, input_FR   (32-bit float)\n"
@@ -439,8 +504,14 @@ int main(int argc, char* argv[])
 
     pw_main_loop_run(app.loop);
 
-    // Shutdown: disable processing, then destroy the filter (which removes
-    // it from the real-time loop) before the bridge goes out of scope.
+    // Shutdown: control first (open tickets cancelled, design worker joined,
+    // socket removed), then disable processing, then destroy the filter
+    // (which removes it from the real-time loop) before the bridge goes out
+    // of scope.
+    if (control) {
+        control->shutdown();
+        app.control = nullptr;
+    }
     const bool quiet_now = bridge.stop();
     pw_filter_destroy(app.filter);
     app.filter = nullptr;
@@ -449,6 +520,7 @@ int main(int argc, char* argv[])
                 "filter destruction: %u).\n",
                 quiet_now ? "none" : "one", bridge.in_flight());
 
+    control.reset();   // its loop sources go before the loop
     pw_main_loop_destroy(app.loop);
     pw_deinit();
     return app.had_error ? 1 : 0;

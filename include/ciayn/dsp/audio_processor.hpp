@@ -1,6 +1,7 @@
 #pragma once
 
 #include <ciayn/dsp/audio_block.hpp>
+#include <ciayn/dsp/thread_role.hpp>
 
 #include <cassert>
 #include <cstdint>
@@ -23,6 +24,18 @@ namespace ciayn::dsp {
 //    Implementations must not allocate memory, acquire blocking locks,
 //    perform file/network I/O, throw, or execute any other blocking
 //    operation.
+//
+// 3. apply_live(update)  (processors with live parameters, M15)
+//    Real-time: called by the audio thread between blocks with an update
+//    derived on the control thread. Same rules as process().
+//
+// Configuration ownership (M15)
+// -----------------------------
+// set_config(), config(), prepare() and reset() belong to the single
+// control thread. set_config() may run while audio is processing because
+// do_process()/apply_live() never read the stored configuration; it takes
+// effect at the next prepare(), which runs only while the audio side is
+// quiescent. See thread_role.hpp; debug builds assert the contract.
 //
 // Validation contract
 // -------------------
@@ -59,6 +72,7 @@ public:
     [[nodiscard]]
     bool prepare(std::uint32_t sample_rate, std::uint32_t max_frames)
     {
+        CIAYN_ASSERT_CONTROL_THREAD();   // never from the audio thread (M15 contract)
         sample_rate_ = 0;
         max_frames_ = 0;
 

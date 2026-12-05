@@ -409,6 +409,14 @@ def test_status_details(cr):
           and cr.preset_from_argv(["/x/ciayn-audio", "--smart"]) == "neutral"
           and cr.preset_from_argv(None) is None,
           "running preset parsed from the process arguments (default neutral)")
+    env = {"XDG_RUNTIME_DIR": "/run/user/1000"}
+    check(cr.control_socket_from_argv(["/x/ciayn-audio", "--smart"], env) == "/run/user/1000/ciayn-audio/control.sock"
+          and cr.control_socket_from_argv(["/x/ciayn-audio", "--smart", "--control-socket", "/a/b.sock"], env) == "/a/b.sock"
+          and cr.control_socket_from_argv(["/x/ciayn-audio", "--control-socket", "none"], env) is None
+          and cr.control_socket_from_argv(["/x/ciayn-audio"], {}) is None
+          and cr.control_socket_from_argv(None, env) is None
+          and not cr.socket_present("/nonexistent/control.sock"),
+          "status.control_socket: from --control-socket / default path, none when disabled or unknown")
 
 
 def test_status_unavailable(cr):
@@ -427,7 +435,7 @@ def test_status_unavailable(cr):
         cr.pw_dump = saved
     d = json.loads(out.getvalue())
     check(rc == 3 and d["pipewire"] == "unavailable" and not d["running"] and d["outputs"] == []
-          and "PipeWire" in d["error"],
+          and "PipeWire" in d["error"] and d["control_socket"] is None,
           "status --json with PipeWire unavailable: exit 3 and a complete JSON report")
 
 

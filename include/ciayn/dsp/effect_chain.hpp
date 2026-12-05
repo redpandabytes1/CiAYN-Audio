@@ -90,6 +90,11 @@ public:
     // Real-time processing (see AudioProcessorChain::process()).
     void process(const AudioBlock& block) noexcept { chain_.process(block); }
 
+    // Real-time (M15): routes a live update to its effect. Call from the
+    // audio thread between blocks, only while the chain is prepared (or
+    // from the control thread while the audio side is quiescent).
+    void apply_live(const LiveUpdate& update) noexcept;
+
     void reset() noexcept { chain_.reset(); }
     bool reset_stage(EffectStage stage) noexcept { return chain_.reset_stage(index(stage)); }
 

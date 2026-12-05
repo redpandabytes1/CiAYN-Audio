@@ -42,6 +42,7 @@ bool AudioProcessorChain::is_bypassed(std::size_t index) const noexcept
 
 void AudioProcessorChain::reset() noexcept
 {
+    CIAYN_ASSERT_CONTROL_THREAD();
     for (std::size_t i = 0; i < count_; ++i)
         stages_[i].reset(*stages_[i].processor);
 }

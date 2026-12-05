@@ -91,7 +91,7 @@ ClarityError validate_config(const ClarityConfig& config) noexcept
 
 ClarityEnhancer::ClarityEnhancer(ClarityConfig config) noexcept
     : config_(config)
-    , last_error_(validate_config(config_))
+    , last_error_(validate_config(config))
 {
 }
 
@@ -99,12 +99,65 @@ ClarityError ClarityEnhancer::set_config(const ClarityConfig& config) noexcept
 {
     last_error_ = validate_config(config);
     if (last_error_ == ClarityError::none)
-        config_ = config;
+        config_.set(config);
     return last_error_;
+}
+
+double ClarityEnhancer::boost_max_for(double intensity, double boost_db) noexcept
+{
+    return intensity * (std::pow(10.0, boost_db / 20.0) - 1.0);
+}
+
+double ClarityEnhancer::threshold_for(double sensitivity) noexcept
+{
+    return threshold_base_db - threshold_slope_db * sensitivity;
+}
+
+double ClarityEnhancer::time_coef_for(double time_ms, std::uint32_t sample_rate) noexcept
+{
+    return one_pole_coef(time_ms, static_cast<double>(sample_rate));
+}
+
+void ClarityEnhancer::apply_live(const LiveUpdate& update) noexcept
+{
+    switch (update.target) {
+    case LiveTarget::clarity_boosts:
+        if (bypass_) {
+            // The detector and filters were frozen while bypassed: re-arm.
+            clear_state();
+            bypass_ = false;
+        }
+        presence_ramp_.start(update.v[0], boost_ramp_frames_);
+        detail_ramp_.start(update.v[1], boost_ramp_frames_);
+        if (!ramping()) {
+            presence_max_ = presence_ramp_.value();
+            detail_max_ = detail_ramp_.value();
+            bypass_ = presence_max_ == 0.0 && detail_max_ == 0.0;
+        }
+        break;
+    case LiveTarget::clarity_detector:
+        threshold_db_ = update.v[0];
+        attack_coef_ = update.v[1];
+        release_coef_ = update.v[2];
+        break;
+    default:
+        break;
+    }
+}
+
+void ClarityEnhancer::clear_state() noexcept
+{
+    for (auto& channel : state_)
+        for (auto& band : channel)
+            band.fill(0.0);
+    energy_.fill(0.0);
+    control_.fill(0.0);
+    masking_db_.fill(0.0);
 }
 
 void ClarityEnhancer::reset() noexcept
 {
+    CIAYN_ASSERT_CONTROL_THREAD();
     for (auto& channel : state_)
         for (auto& band : channel)
             band.fill(0.0);
@@ -116,7 +169,8 @@ void ClarityEnhancer::reset() noexcept
 bool ClarityEnhancer::on_prepare(std::uint32_t sample_rate,
                                  std::uint32_t /*max_frames*/)
 {
-    last_error_ = validate_config(config_);
+    const ClarityConfig& config = config_.get();
+    last_error_ = validate_config(config);
     if (last_error_ != ClarityError::none)
         return false;
 
@@ -133,15 +187,18 @@ bool ClarityEnhancer::on_prepare(std::uint32_t sample_rate,
     bands_[detail_band] = design_band(detail_lo_hz, detail_upper, fs);
     detail_upper_hz_ = detail_upper;
 
-    threshold_db_ = threshold_base_db - threshold_slope_db * config_.masking_sensitivity;
+    threshold_db_ = threshold_for(config.masking_sensitivity);
     energy_coef_ = one_pole_coef(energy_time_ms, fs);
-    attack_coef_ = one_pole_coef(config_.attack_ms, fs);
-    release_coef_ = one_pole_coef(config_.release_ms, fs);
+    attack_coef_ = time_coef_for(config.attack_ms, sample_rate);
+    release_coef_ = time_coef_for(config.release_ms, sample_rate);
 
-    const double intensity = config_.intensity;
-    presence_max_ = intensity * (std::pow(10.0, config_.presence_boost_db / 20.0) - 1.0);
-    detail_max_ = intensity * (std::pow(10.0, config_.detail_boost_db / 20.0) - 1.0);
+    const double intensity = config.intensity;
+    presence_max_ = boost_max_for(intensity, config.presence_boost_db);
+    detail_max_ = boost_max_for(intensity, config.detail_boost_db);
     bypass_ = presence_max_ == 0.0 && detail_max_ == 0.0;
+    presence_ramp_.set(presence_max_);
+    detail_ramp_.set(detail_max_);
+    boost_ramp_frames_ = ramp_frames(clarity_boost_ramp_ms, sample_rate);
 
     reset();
     return true;
@@ -153,6 +210,20 @@ void ClarityEnhancer::do_process(const AudioBlock& block) noexcept
     if (bypass_)
         return;
 
+    if (ramping()) {
+        run<true>(block);
+        presence_max_ = presence_ramp_.value();
+        detail_max_ = detail_ramp_.value();
+        if (!ramping() && presence_max_ == 0.0 && detail_max_ == 0.0)
+            bypass_ = true;   // entered bypass only after the ramp reached zero
+    } else {
+        run<false>(block);   // the v1 algorithm, unchanged
+    }
+}
+
+template <bool Ramped>
+void ClarityEnhancer::run(const AudioBlock& block) noexcept
+{
     // Local copies: the audio buffers are float* and could alias members.
     const std::array<Band, B> bands = bands_;
     auto state = state_;
@@ -163,8 +234,8 @@ void ClarityEnhancer::do_process(const AudioBlock& block) noexcept
     const double attack = attack_coef_;
     const double release = release_coef_;
     const double theta = threshold_db_;
-    const double presence_max = presence_max_;
-    const double detail_max = detail_max_;
+    double presence_max = presence_max_;
+    double detail_max = detail_max_;
 
     for (std::uint32_t i = 0; i < block.frame_count; ++i) {
         const std::array<double, 2> x{sanitise(block.left_channel[i]),
@@ -197,6 +268,11 @@ void ClarityEnhancer::do_process(const AudioBlock& block) noexcept
             const double target = std::clamp((masking[k] - theta) / span_db, 0.0, 1.0);
             const double coef = target > control[k] ? attack : release;
             control[k] += coef * (target - control[k]);
+        }
+
+        if constexpr (Ramped) {
+            presence_max = presence_ramp_.next();
+            detail_max = detail_ramp_.next();
         }
 
         const double g_presence = presence_max * control[0];

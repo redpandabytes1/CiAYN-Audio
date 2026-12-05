@@ -1,10 +1,13 @@
 #pragma once
 
+#include <ciayn/control/spsc_queue.hpp>
 #include <ciayn/dsp/effect_chain.hpp>
+#include <ciayn/dsp/live_update.hpp>
 
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <vector>
 
 namespace ciayn::backend {
@@ -62,6 +65,35 @@ enum class ServiceResult {
 [[nodiscard]]
 const char* to_string(ServiceResult result) noexcept;
 
+// One queued live update (M15). Commands are pushed in batches of
+// batch_size (1..max_batch) consecutive commands with strictly increasing
+// seq; the audio thread applies whole batches only.
+struct ControlCommand {
+    std::uint64_t seq{0};
+    std::uint16_t batch_size{1};
+    std::uint16_t batch_index{0};
+    dsp::LiveUpdate update;
+};
+
+inline constexpr std::size_t control_queue_capacity = 256;
+inline constexpr std::size_t max_batch = 32;
+inline constexpr std::size_t max_commands_per_cycle = 64;
+
+using ControlQueue = control::SpscQueue<ControlCommand, control_queue_capacity>;
+
+// Result of one quiescent reconfiguration step (control thread).
+enum class ReconfigureResult {
+    waiting,      // callbacks still in flight: call again on the next tick
+    deferred,     // never prepared yet (no audio so far): used at the first prepare
+    prepared,     // the new configuration is prepared and processing resumed
+    restored,     // the new configuration failed; restore() ran and the old one is prepared
+    failed,       // both failed: processing stays disabled (silence)
+    stopped,      // the bridge is stopped
+};
+
+[[nodiscard]]
+const char* to_string(ReconfigureResult result) noexcept;
+
 // Lock-free counters, written by the real-time callback (relaxed).
 struct BridgeCounters {
     std::atomic<std::uint64_t> callbacks{0};
@@ -91,6 +123,19 @@ struct BridgeCounters {
 //   service():  ready.store(false, seq_cst)            (request stop)
 //               if (in_flight.load(seq_cst) != 0) -> defer to the next timer tick
 //               prepare the chain; ready.store(true, release)
+//
+// Live control (M15)
+// ------------------
+// The control thread pushes ControlCommand batches into an SPSC queue
+// (push_batch, all-or-nothing). A processed callback applies at most
+// max_commands_per_cycle commands, whole batches only, before processing,
+// then publishes applied_seq_ (release) after the block: the audio thread
+// is the ONLY writer of applied_seq_. After a quiescent prepare
+// (rate change, reconfigure or compaction) the control thread sets
+// prepared_through_seq_ BEFORE ready_.store(true, release); the first
+// processed callback, which acquires ready_, raises applied_seq_ to it.
+// So applied_seq_ never covers a command before audio was processed with
+// it: if the graph is suspended, applied_seq_ simply does not move.
 //
 // All four operations on ready/in_flight in the stop path are sequentially
 // consistent, so they have a single total order S. A callback that read
@@ -165,6 +210,60 @@ public:
     [[nodiscard]] std::uint32_t observed_rate() const noexcept { return observed_rate_.load(std::memory_order_relaxed); }
     [[nodiscard]] std::uint32_t max_observed_frames() const noexcept { return max_observed_frames_.load(std::memory_order_relaxed); }
 
+    // ---- live control: control side (main loop) -------------------------
+
+    // Pushes a whole batch (n <= max_batch) or nothing. Never blocks.
+    [[nodiscard]] bool push_batch(const ControlCommand* commands, std::size_t n) noexcept;
+
+    // Records that every command/request with seq <= `seq` has been
+    // accepted into the desired configuration (covered by the next prepare).
+    void note_accepted(std::uint64_t seq) noexcept
+    {
+        if (seq > accepted_seq_)
+            accepted_seq_ = seq;
+    }
+    [[nodiscard]] std::uint64_t accepted_seq() const noexcept { return accepted_seq_; }
+
+    // Highest seq confirmed by the audio thread (acquire).
+    [[nodiscard]] std::uint64_t applied_seq() const noexcept
+    {
+        return applied_seq_.load(std::memory_order_acquire);
+    }
+
+    // Marker of the most recent quiescent prepare/compaction (main loop).
+    [[nodiscard]] std::uint64_t prepared_through_seq() const noexcept { return prepared_through_seq_; }
+
+    [[nodiscard]] std::size_t queued() const noexcept { return queue_.size(); }
+    [[nodiscard]] std::size_t queue_free() noexcept { return queue_.free_slots(); }
+
+    // Quiescent re-prepare at the current rate with the chain's (already
+    // updated) configuration. On failure calls restore() (which must put
+    // the previous configuration back) and prepares again. Queued commands
+    // are discarded: their values are already in the configuration.
+    [[nodiscard]] ReconfigureResult reconfigure(const std::function<void()>& restore);
+
+    // Suspended graph only: applies every queued command on the control
+    // thread under quiescence and marks them for acknowledgement by the
+    // next processed callback. Returns false if a callback is in flight or
+    // the bridge is not ready.
+    [[nodiscard]] bool compact() noexcept;
+
+    // Test hook: the next `n` chain prepares fail as if a stage rejected
+    // its configuration.
+    void inject_prepare_failures(int n) noexcept { injected_failures_ = n; }
+
+    // Test hook: simulates a callback in flight (as process() does between
+    // its fetch_add and fetch_sub), so quiescence waits deterministically.
+    void test_hold_callback(bool hold) noexcept
+    {
+        if (hold)
+            in_flight_.fetch_add(1, std::memory_order_seq_cst);
+        else
+            in_flight_.fetch_sub(1, std::memory_order_release);
+    }
+
+    [[nodiscard]] bool reconfigure_pending() const noexcept { return reconfigure_pending_; }
+
     // Valid after a successful service() (main loop only).
     [[nodiscard]] std::uint32_t prepared_rate() const noexcept { return prepared_rate_; }
     [[nodiscard]] std::uint32_t failed_rate() const noexcept { return failed_rate_; }
@@ -199,6 +298,12 @@ private:
                         PortBuffer out_left, PortBuffer out_right,
                         std::uint32_t n, std::uint32_t rate) noexcept;
 
+    // Applies queued commands (audio thread); returns the last seq or 0.
+    std::uint64_t drain_commands() noexcept;
+    // Control thread, quiescent: pops everything; returns the last seq.
+    std::uint64_t discard_commands() noexcept;
+    bool prepare_chain(std::uint32_t rate);
+
     dsp::EffectChain chain_;
     std::vector<float> scratch_left_;
     std::vector<float> scratch_right_;
@@ -208,7 +313,14 @@ private:
     std::atomic<std::uint32_t> observed_rate_{0};
     std::atomic<std::uint32_t> max_observed_frames_{0};
 
+    ControlQueue queue_;
+    std::atomic<std::uint64_t> applied_seq_{0};   // written only by the audio thread
+    std::uint64_t accepted_seq_{0};               // control thread
+    int injected_failures_{0};                    // control thread (tests)
+    bool reconfigure_pending_{false};             // main loop: reconfigure() waits for quiescence
+
     // Main-loop state; read by the callback only after acquiring ready_.
+    std::uint64_t prepared_through_seq_{0};
     std::uint32_t prepared_rate_{0};
     std::uint32_t failed_rate_{0};
     bool stopped_{false};

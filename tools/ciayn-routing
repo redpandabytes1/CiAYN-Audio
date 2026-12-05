@@ -10,7 +10,8 @@ configuration is written by this tool.
 Commands
   status [--json]           Routing state and graph health check. --json adds
                             the PipeWire state, running preset, sample rate,
-                            DSP latency and the physical outputs; exit 3 if
+                            DSP latency, the physical outputs and the runtime
+                            control socket (M15); exit 3 if
                             PipeWire is unavailable.
   enable [--persistent]     Start routing now. --persistent also starts it at
                             every login (requires `install`).
@@ -465,6 +466,29 @@ def preset_from_argv(argv):
     return "neutral"
 
 
+def control_socket_from_argv(argv, environ=None):
+    """The runtime control socket (M15) of a running ciayn-audio, from its
+    arguments: --control-socket PATH, 'none' (disabled) or the default
+    $XDG_RUNTIME_DIR/ciayn-audio/control.sock. None if unknown/disabled."""
+    if not argv:
+        return None
+    for i, a in enumerate(argv):
+        if a == "--control-socket" and i + 1 < len(argv):
+            return None if argv[i + 1] == "none" else argv[i + 1]
+    runtime = (environ if environ is not None else os.environ).get("XDG_RUNTIME_DIR", "")
+    if not runtime.startswith("/"):
+        return None
+    return os.path.join(runtime, "ciayn-audio", "control.sock")
+
+
+def socket_present(path):
+    try:
+        import stat
+        return path is not None and stat.S_ISSOCK(os.stat(path).st_mode)
+    except OSError:
+        return False
+
+
 def running_argv(pid):
     try:
         with open(f"/proc/{int(pid)}/cmdline", "rb") as f:
@@ -478,7 +502,8 @@ def unavailable_report(error):
             "healthy": False, "issues": [], "recovery": [], "outputs": [], "current_output": None,
             "default_sink": None, "streams_into_ciayn": [], "ciayn_output_to": [],
             "sample_rate": None, "sample_rate_source": None, "graph_quantum": None,
-            "latency_samples": None, "running_preset": None, "process_id": None}
+            "latency_samples": None, "running_preset": None, "process_id": None,
+            "control_socket": None}
 
 
 def cmd_status(args, paths):
@@ -493,8 +518,11 @@ def cmd_status(args, paths):
         else:
             print(f"PipeWire is not available: {report['error']}")
         return 3
-    report["running_preset"] = preset_from_argv(running_argv(report["process_id"])) \
-        if report["running"] else None
+    argv = running_argv(report["process_id"]) if report["running"] else None
+    report["running_preset"] = preset_from_argv(argv) if report["running"] else None
+    # Runtime control (M15): the socket of the running instance, if serving.
+    sock = control_socket_from_argv(argv)
+    report["control_socket"] = sock if socket_present(sock) else None
     report["installed"] = load_manifest(paths) is not None
     if not args.no_systemctl:
         report["service"] = unit_state(UNIT_NAME)
@@ -513,6 +541,7 @@ def cmd_status(args, paths):
             print(f"Filter nodes:    sink {report['main_node_id']}, output {report['stream_node_id']}")
             print(f"Into CiAYN:      {', '.join(report['streams_into_ciayn']) or '(no streams)'}")
             print(f"CiAYN output ->  {', '.join(report['ciayn_output_to']) or '(not linked)'}")
+            print(f"Control socket:  {report['control_socket'] or '(runtime control not available)'}")
         print("Graph check:     " + ("OK" if report["healthy"] else "PROBLEMS"))
         for issue in report["issues"]:
             print("  - " + issue)

@@ -2,6 +2,9 @@
 
 #include <ciayn/dsp/audio_block.hpp>
 #include <ciayn/dsp/audio_processor.hpp>
+#include <ciayn/dsp/live_update.hpp>
+#include <ciayn/dsp/param_ramp.hpp>
+#include <ciayn/dsp/thread_role.hpp>
 
 #include <array>
 #include <cstddef>
@@ -124,7 +127,31 @@ public:
     ClarityError set_config(const ClarityConfig& config) noexcept;
 
     [[nodiscard]]
-    const ClarityConfig& config() const noexcept { return config_; }
+    const ClarityConfig& config() const noexcept { return config_.get(); }
+
+    // ---- derivation helpers (shared by prepare() and live updates) ----
+    // intensity * (10^(dB/20) - 1)
+    [[nodiscard]] static double boost_max_for(double intensity, double boost_db) noexcept;
+    // 6 - 18 * sensitivity
+    [[nodiscard]] static double threshold_for(double sensitivity) noexcept;
+    // 1 - exp(-1 / (ms/1000 * fs))
+    [[nodiscard]] static double time_coef_for(double time_ms, std::uint32_t sample_rate) noexcept;
+
+    // Real-time (audio thread, between blocks):
+    //   clarity_boosts: ramps presence/detail maximum gains over 20 ms.
+    //     Leaving bypass first clears the (frozen) filter and detector state
+    //     - a fixed, small amount of work; entering bypass happens only
+    //     after the ramp has reached zero.
+    //   clarity_detector: threshold and attack/release coefficients.
+    void apply_live(const LiveUpdate& update) noexcept;
+
+    // Audio-thread view (or while stopped).
+    [[nodiscard]] double presence_max_target() const noexcept { return presence_ramp_.target(); }
+    [[nodiscard]] double detail_max_target() const noexcept { return detail_ramp_.target(); }
+    [[nodiscard]] bool ramping() const noexcept
+    {
+        return presence_ramp_.active() || detail_ramp_.active();
+    }
 
     [[nodiscard]]
     ClarityError last_error() const noexcept { return last_error_; }
@@ -169,7 +196,11 @@ private:
 
     void do_process(const AudioBlock& block) noexcept override;
 
-    ClarityConfig config_;
+    template <bool Ramped>
+    void run(const AudioBlock& block) noexcept;
+    void clear_state() noexcept;
+
+    ControlOwned<ClarityConfig> config_;
     ClarityError last_error_{ClarityError::none};
 
     // Prepared parameters.
@@ -188,6 +219,11 @@ private:
     std::array<double, band_count> energy_{};
     std::array<double, 2> control_{};      // presence, detail
     std::array<double, 2> masking_db_{};
+
+    // Live-update state (audio thread).
+    ParamRamp presence_ramp_;
+    ParamRamp detail_ramp_;
+    std::uint32_t boost_ramp_frames_{1};
 };
 
 } // namespace ciayn::dsp

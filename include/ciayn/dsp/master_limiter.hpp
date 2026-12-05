@@ -2,6 +2,9 @@
 
 #include <ciayn/dsp/audio_block.hpp>
 #include <ciayn/dsp/audio_processor.hpp>
+#include <ciayn/dsp/live_update.hpp>
+#include <ciayn/dsp/param_ramp.hpp>
+#include <ciayn/dsp/thread_role.hpp>
 
 #include <atomic>
 #include <cstddef>
@@ -67,8 +70,12 @@ LimiterError validate_config(const MasterLimiterConfig& config) noexcept;
 //
 // Threading
 // ---------
-// set_config(), prepare() and reset() run on a control thread while
-// processing is stopped. gain() reads audio-thread state: call it only
+// set_config(), config(), prepare() and reset() belong to the control
+// thread (set_config() may run during processing; it takes effect at the
+// next prepare()). apply_live() runs on the audio thread between blocks:
+// limiter_ceiling ramps the linear ceiling over 50 ms (the sample-peak
+// guarantee holds for the instantaneous ceiling), limiter_release sets the
+// release coefficient. gain() reads audio-thread state: call it only
 // from the audio thread or while processing is stopped. metered_gain()
 // is safe from any thread (lock-free atomic published once per block).
 class MasterLimiter final : public AudioProcessor {
@@ -84,7 +91,20 @@ public:
     LimiterError set_config(const MasterLimiterConfig& config) noexcept;
 
     [[nodiscard]]
-    const MasterLimiterConfig& config() const noexcept { return config_; }
+    const MasterLimiterConfig& config() const noexcept { return config_.get(); }
+
+    // ---- derivation helpers (shared by prepare() and live updates) ----
+    [[nodiscard]] static double ceiling_linear_for(double ceiling_db) noexcept;
+    [[nodiscard]] static double release_alpha_for(double release_ms, std::uint32_t sample_rate) noexcept;
+
+    // Real-time: applies limiter_ceiling / limiter_release. Other targets
+    // are ignored.
+    void apply_live(const LiveUpdate& update) noexcept;
+
+    // Audio-thread view (or while stopped): ramp target and whether a
+    // ceiling ramp is in progress.
+    [[nodiscard]] double ceiling_target() const noexcept { return ceiling_ramp_.target(); }
+    [[nodiscard]] bool ceiling_ramping() const noexcept { return ceiling_ramp_.active(); }
 
     // Result of the most recent set_config() or prepare().
     [[nodiscard]]
@@ -125,13 +145,15 @@ private:
     // Monotonic (strictly decreasing) deque in preallocated ring arrays.
     void window_push(float peak) noexcept;
 
-    MasterLimiterConfig config_;
+    ControlOwned<MasterLimiterConfig> config_;
     LimiterError last_error_{LimiterError::none};
 
     // Prepared parameters.
     double ceiling_{1.0};
     double alpha_{0.0};
     std::uint32_t lookahead_{0};
+    std::uint32_t ceiling_ramp_frames_{1};
+    ParamRamp ceiling_ramp_;
 
     // Audio-thread state (allocated in prepare()).
     std::vector<float> delay_left_;

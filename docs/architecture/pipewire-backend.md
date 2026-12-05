@@ -22,6 +22,20 @@ test.
 Both modes use the same `StereoBridge`, presets, re-preparation timer and
 ProcessLatency reporting.
 
+**Runtime control (M15).** Both modes serve the control socket
+(`--control-socket PATH|none`; default
+`$XDG_RUNTIME_DIR/ciayn-audio/control.sock`). It lives on the main loop via
+`pw_loop_add_io` (`apps/ciayn_pipewire/control_host.cpp`).
+
+- The service timer becomes the control tick: 5 ms while requests are
+  open, 50 ms otherwise. It runs `LiveController::tick()`, which calls
+  `StereoBridge::service()`.
+- After a reconfiguration it re-publishes `SPA_PARAM_ProcessLatency`.
+- At shutdown, control is stopped (tickets cancelled, design worker
+  joined, socket removed) before `StereoBridge::stop()`.
+
+See [runtime-control.md](runtime-control.md).
+
 ## Components
 
 | Component | Location | Depends on PipeWire |
@@ -223,6 +237,24 @@ The `process` callback:
 The main loop does all allocation (`EffectChain::prepare`), printing and
 parameter publishing.
 
+**Since M15 the callback also:**
+- drains whole batches of runtime-control commands from a lock-free SPSC
+  queue: ≤ 64 per cycle, and only when ready at the matching rate;
+- calls each effect's `noexcept` `apply_live()`;
+- stores `applied_seq` (one atomic release store);
+- after a re-prepare, acknowledges `prepared_through_seq` once.
+
+**Quiescent operations.** Reconfiguration and suspended-queue compaction
+reuse the existing quiescence protocol: `ready = false`, wait for
+`in_flight == 0`, then work on the control thread. While a requested
+reconfiguration waits, `service()` returns `waiting_for_quiescence` and
+does not prepare on its own.
+
+**Verified, with the test interposers in `tests/unit/rt_guard.hpp`:**
+- the audio thread makes 0 allocations, frees or mutex/condvar calls;
+- live, the RT thread's syscall set is unchanged under a control-request
+  hammer.
+
 ## Presets
 
 `ciayn-audio --preset neutral|demo` (default `neutral`); `--help` lists them.
@@ -345,8 +377,12 @@ includes PipeWire's own work.
 
 - **Manual routing only.** There is no virtual sink, no WirePlumber
   integration, and no persistent configuration.
-- **No live parameter or preset changes.** The preset is chosen at
-  startup; to change it, restart the filter.
+- **Live parameter and preset changes** are available since M15 through the
+  control socket (`tools/ciayn-ctl`). Parameters that change latency or
+  buffer sizes (`equalizer.tap_count`, `reverb.room_size`,
+  `reverb.pre_delay_ms`, `limiter.lookahead_ms`) need an opt-in
+  reconfiguration: a short silent gap in the same process. See
+  [runtime-control.md](runtime-control.md).
 - **Rate changes** are handled by silence plus re-preparation from fresh
   state, not seamlessly. Up to about 50 ms of silence (one timer tick)
   follows the first link and every rate change. This path is

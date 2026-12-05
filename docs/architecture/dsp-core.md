@@ -412,32 +412,26 @@ multiply-adds (about 1 M at 1023 taps, about 67 M at 8191), plus K/2+1
 response evaluations, K cosines and M+1 Bessel series. It runs only in
 `prepare()`.
 
-### Threading and live updates (v1 limitations)
+### Threading and live updates
 
-- `set_config()`, `prepare()` and `reset()` must only run while
-  processing is stopped. `set_config()` stores a validated configuration
-  that takes effect at the next successful `prepare()`; until then
-  `process()` keeps the active coefficients. There is no live coefficient
-  replacement.
-- `LinearSmoother` is not used: band gains are design-time parameters in
-  v1, and smoothing them requires changing the whole coefficient set, not
-  a single scalar.
+- `set_config()`, `prepare()` and `reset()` belong to the control thread
+  (asserted through `ControlOwned`). `set_config()` stores a validated
+  configuration that takes effect at the next successful `prepare()`.
+- **Since M15, band and β changes are live.**
+  1. The runtime-control FIR design worker designs new coefficients off
+     the audio thread, into private buffers.
+  2. The control thread copies the result into one of 3 pre-allocated
+     coefficient slots and publishes it through the command queue (slot
+     index + generation).
+  3. `apply_live(eq_switch)` starts a 20 ms crossfade between the old and
+     new filters on the audio thread, with no allocation or lock.
 
-Remaining work for real-time band updates:
-
-1. Design new coefficients off the audio thread (a worker thread), since
-   design allocates and can take up to ~40 ms at 8191 taps.
-2. Hand the finished coefficient set to the audio thread without locks
-   or deallocation on that thread (for example a pre-allocated
-   double-buffer with an atomic index and deferred reclamation on the
-   control thread).
-3. Crossfade between the old and new filters over a short ramp (run both
-   for the crossfade length, mixed with a `LinearSmoother`), because
-   switching coefficients abruptly causes clicks.
-4. Handle a tap-count change, which also changes latency, separately
-   (probably only while stopped).
-5. Partitioned (uniform or non-uniform) FFT convolution, to cut the
-   per-sample cost of long filters and make 4095/8191 taps cheaper.
+  The slot state machine and its proof are in
+  [runtime-control.md](runtime-control.md).
+- A tap-count change alters latency and buffer sizes, so it stays a
+  quiescent re-prepare (opt-in `allow_reconfigure`).
+- Remaining work: partitioned FFT convolution, to cut the per-sample cost
+  of long filters and make 4095/8191 taps cheaper.
 
 ## Master Limiter (v1)
 
@@ -1775,11 +1769,29 @@ for the graph rate and reports the 751-sample DSP latency as
 [pipewire-backend.md](pipewire-backend.md). The mono pass-through
 prototype is kept as a historical test.
 
-Milestone 13 adds opt-in system-wide routing. `ciayn-audio --smart` is a
+Milestone 13 added opt-in system-wide routing. `ciayn-audio --smart` is a
 WirePlumber 0.5 smart filter that processes ordinary playback on its way
 to the selected output, never becomes the default device, and falls back
 to direct routing when stopped or crashed. It is controlled by
 `tools/ciayn-routing`. See [system-routing.md](system-routing.md).
+
+Milestone 15 adds live parameter updates. Every effect has an
+`apply_live(const LiveUpdate&) noexcept` entry point, with
+audio-thread-owned `ParamRamp` ramps (double precision) and the derivation
+helpers factored out of `on_prepare()`, so live and prepared values are
+identical. Specifically:
+- a FIR coefficient-slot crossfade;
+- a limiter ceiling ramp;
+- surround width and depth ramps (per-sample all-pass coefficient
+  interpolation for depth);
+- clarity boost ramps and a detector re-arm;
+- reverb mix ramps with a chunked FDN clear, and decay/damping
+  interpolation.
+
+With no ramp active the M14 code path runs unchanged, and the output is
+bit-identical. Configuration is `ControlOwned` (asserted
+control-thread-only in Debug builds). See
+[runtime-control.md](runtime-control.md).
 
 ## Future extensions
 
@@ -1787,20 +1799,21 @@ to direct routing when stopped or crashed. It is controlled by
 - Other smoothing curves where linear is unsuitable (e.g. exponential).
 - Common processor state reset in the `AudioProcessor` interface.
 - Multichannel DSP modules.
-- PipeWire backend: live parameter changes, seamless rate changes,
+- PipeWire backend: seamless rate changes,
   real-device (Bluetooth) validation of system routing (see
   [pipewire-backend.md](pipewire-backend.md)).
-- FIR Equalizer: real-time band updates with crossfading, and
-  partitioned FFT convolution (see "Threading and live updates").
-- Differential Surround: live width (smoothed) and depth (crossfaded
-  coefficients), frequency-dependent width, opt-in mono decorrelation.
-- Stereo Reverb: live parameters (crossfaded re-preparation), higher-order
-  or shelving absorption filters for per-band T60, delay modulation,
-  diffusion all-passes, optional wet-level compensation.
-- Clarity: live parameters, higher-order or critical-band detectors,
-  look-ahead detection, cheaper log approximation.
+- FIR Equalizer: partitioned FFT convolution (see "Threading and live
+  updates"); live tap-count changes.
+- Differential Surround: frequency-dependent width, opt-in mono
+  decorrelation.
+- Stereo Reverb: live room size and pre-delay (crossfaded
+  re-preparation), higher-order or shelving absorption filters for
+  per-band T60, delay modulation, diffusion all-passes, optional
+  wet-level compensation.
+- Clarity: higher-order or critical-band detectors, look-ahead detection,
+  cheaper log approximation.
 - Master Limiter: true-peak (oversampled) detection, a guarantee-preserving
-  attack ramp, live parameter changes, block-minimum metering.
+  attack ramp, live lookahead, block-minimum metering.
 
 ## Portability
 

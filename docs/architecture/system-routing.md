@@ -248,6 +248,12 @@ A stdlib-only Python script.
 | `ciayn-routing install [--preset neutral\|demo]` | Copies the binary and writes the user unit. **Starts nothing.** |
 | `ciayn-routing uninstall` | Stops and disables, removes exactly the installed files, restores any backup |
 
+`status` also reports `control_socket`: the runtime-control socket (M15) of
+the running instance, taken from its `--control-socket` argument or the
+default `$XDG_RUNTIME_DIR/ciayn-audio/control.sock`. It is `null` when
+control is disabled or the socket is absent. Live parameter changes go
+through `tools/ciayn-ctl`. See [runtime-control.md](runtime-control.md).
+
 `enable --preset demo` selects the preset for a transient run.
 `--binary PATH` selects the `ciayn-audio` to use. The default is the
 installed copy, else `build/bin/ciayn-audio`.
@@ -478,8 +484,10 @@ Both then passed.
   device changes; about 50 ms when CiAYN first starts processing (chain
   preparation); fresh DSP state after a sample-rate change (M12
   behaviour).
-- **Settings:** the preset is fixed per run. There are no live parameter
-  changes and no UI.
+- **Settings:** the preset given to `enable` is the startup preset. Since
+  M15, parameters and presets can be changed live through the control
+  socket (`tools/ciayn-ctl`); these changes are not persisted across
+  restarts. The GUI does not use them yet (M16).
 - **Bypass doesn't persist:** it lives in WirePlumber's runtime `filters`
   metadata, keyed by node id, so it is lost on restart. PipeWire drops it
   with the node, so it never goes stale.

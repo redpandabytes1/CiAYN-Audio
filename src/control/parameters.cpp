@@ -1,0 +1,285 @@
+#include <ciayn/control/parameters.hpp>
+
+#include <cmath>
+#include <sstream>
+
+namespace ciayn::control {
+
+using namespace ciayn::dsp;
+
+const char* to_string(ParamClass c) noexcept
+{
+    switch (c) {
+    case ParamClass::live:        return "live";
+    case ParamClass::live_ramped: return "live_ramped";
+    case ParamClass::reconfigure: return "reconfigure";
+    case ParamClass::read_only:   return "read_only";
+    }
+    return "unknown";
+}
+
+const char* to_string(ParamType t) noexcept
+{
+    switch (t) {
+    case ParamType::number:  return "number";
+    case ParamType::integer: return "integer";
+    case ParamType::bands:   return "bands";
+    }
+    return "unknown";
+}
+
+namespace {
+
+using FC = FirEqualizerConfig;
+using CC = ClarityConfig;
+using SC = DifferentialSurroundConfig;
+using RC = ReverbConfig;
+using LC = MasterLimiterConfig;
+
+constexpr std::array<ParamInfo, param_count> table{{
+    {ParamId::eq_bands, "equalizer.bands", ParamType::bands, "", 0, double(FC::max_bands),
+     ParamClass::live_ramped, eq_crossfade_ms, "equalizer.design",
+     "EQ bands [{frequency_hz, gain_db, bandwidth_octaves}]; redesigned off the audio thread, "
+     "20 ms crossfade"},
+    {ParamId::eq_kaiser_beta, "equalizer.kaiser_beta", ParamType::number, "", 0, FC::max_kaiser_beta,
+     ParamClass::live_ramped, eq_crossfade_ms, "equalizer.design", "Kaiser window beta"},
+    {ParamId::eq_tap_count, "equalizer.tap_count", ParamType::integer, "taps",
+     double(FC::min_tap_count), double(FC::max_tap_count), ParamClass::reconfigure, 0, "",
+     "FIR length (odd); latency = (taps - 1) / 2 samples"},
+    {ParamId::clarity_intensity, "clarity.intensity", ParamType::number, "", CC::min_intensity,
+     CC::max_intensity, ParamClass::live_ramped, clarity_boost_ramp_ms, "", "0 = exact bypass"},
+    {ParamId::clarity_presence_boost, "clarity.presence_boost_db", ParamType::number, "dB",
+     CC::min_presence_db, CC::max_presence_db, ParamClass::live_ramped, clarity_boost_ramp_ms, "",
+     "maximum presence boost"},
+    {ParamId::clarity_detail_boost, "clarity.detail_boost_db", ParamType::number, "dB",
+     CC::min_detail_db, CC::max_detail_db, ParamClass::live_ramped, clarity_boost_ramp_ms, "",
+     "maximum detail boost"},
+    {ParamId::clarity_sensitivity, "clarity.masking_sensitivity", ParamType::number, "",
+     CC::min_sensitivity, CC::max_sensitivity, ParamClass::live, 0, "", "detector sensitivity"},
+    {ParamId::clarity_attack, "clarity.attack_ms", ParamType::number, "ms", CC::min_attack_ms,
+     CC::max_attack_ms, ParamClass::live, 0, "", "detector attack"},
+    {ParamId::clarity_release, "clarity.release_ms", ParamType::number, "ms", CC::min_release_ms,
+     CC::max_release_ms, ParamClass::live, 0, "", "detector release"},
+    {ParamId::surround_width, "surround.width", ParamType::number, "", SC::min_width, SC::max_width,
+     ParamClass::live_ramped, surround_width_ramp_ms, "", "side gain; 1 = unchanged"},
+    {ParamId::surround_depth, "surround.depth", ParamType::number, "", SC::min_depth, SC::max_depth,
+     ParamClass::live_ramped, surround_depth_ramp_ms, "", "all-pass decorrelation depth"},
+    {ParamId::reverb_room_size, "reverb.room_size", ParamType::number, "", RC::min_room_size,
+     RC::max_room_size, ParamClass::reconfigure, 0, "", "scales delay lengths (buffer sizes)"},
+    {ParamId::reverb_decay, "reverb.decay_time_seconds", ParamType::number, "s",
+     RC::min_decay_seconds, RC::max_decay_seconds, ParamClass::live_ramped, reverb_decay_ramp_ms, "",
+     "RT60 design target"},
+    {ParamId::reverb_damping, "reverb.damping_frequency_hz", ParamType::number, "Hz",
+     RC::min_damping_hz, RC::max_damping_hz, ParamClass::live_ramped, reverb_decay_ramp_ms, "",
+     "high-frequency damping (< 0.45 x sample rate)"},
+    {ParamId::reverb_pre_delay, "reverb.pre_delay_ms", ParamType::number, "ms", RC::min_pre_delay_ms,
+     RC::max_pre_delay_ms, ParamClass::reconfigure, 0, "", "pre-delay (buffer size)"},
+    {ParamId::reverb_wet, "reverb.wet", ParamType::number, "", RC::min_level, RC::max_level,
+     ParamClass::live_ramped, reverb_mix_ramp_ms, "", "0 = no reverb"},
+    {ParamId::reverb_dry, "reverb.dry", ParamType::number, "", RC::min_level, RC::max_level,
+     ParamClass::live_ramped, reverb_mix_ramp_ms, "", "dry level"},
+    {ParamId::reverb_width, "reverb.stereo_width", ParamType::number, "", RC::min_width,
+     RC::max_width, ParamClass::live_ramped, reverb_mix_ramp_ms, "", "wet stereo width"},
+    {ParamId::limiter_ceiling, "limiter.ceiling_db", ParamType::number, "dBFS", LC::min_ceiling_db,
+     LC::max_ceiling_db, ParamClass::live_ramped, limiter_ceiling_ramp_ms, "",
+     "sample-peak ceiling"},
+    {ParamId::limiter_lookahead, "limiter.lookahead_ms", ParamType::number, "ms",
+     LC::min_lookahead_ms, LC::max_lookahead_ms, ParamClass::reconfigure, 0, "",
+     "lookahead = added latency"},
+    {ParamId::limiter_release, "limiter.release_ms", ParamType::number, "ms", LC::min_release_ms,
+     LC::max_release_ms, ParamClass::live, 0, "", "release time constant"},
+}};
+
+bool finite_in(double v, double lo, double hi) noexcept
+{
+    return std::isfinite(v) && v >= lo && v <= hi;
+}
+
+std::string num(double v)
+{
+    std::ostringstream o;
+    o << v;
+    return o.str();
+}
+
+} // namespace
+
+const std::array<ParamInfo, param_count>& parameter_table() noexcept
+{
+    return table;
+}
+
+const ParamInfo& info(ParamId id) noexcept
+{
+    return table[static_cast<std::size_t>(id)];
+}
+
+std::optional<ParamId> find_parameter(std::string_view name) noexcept
+{
+    for (const auto& p : table)
+        if (name == p.name)
+            return p.id;
+    return std::nullopt;
+}
+
+CreditKey credit_key(ParamId id) noexcept
+{
+    if (id == ParamId::eq_kaiser_beta)
+        id = ParamId::eq_bands;
+    return static_cast<CreditKey>(id);
+}
+
+std::string credit_name(CreditKey key)
+{
+    const auto id = static_cast<ParamId>(key);
+    if (id == ParamId::eq_bands)
+        return "equalizer.design";
+    return info(id).name;
+}
+
+ChainConfig ChainConfig::from(const EffectChain& chain)
+{
+    return ChainConfig{chain.equalizer().config(), chain.clarity().config(),
+                       chain.surround().config(), chain.reverb().config(),
+                       chain.limiter().config()};
+}
+
+const char* ChainConfig::store(EffectChain& chain) const
+{
+    if (chain.equalizer().set_config(equalizer) != FirEqError::none)
+        return "equalizer";
+    if (chain.clarity().set_config(clarity) != ClarityError::none)
+        return "clarity";
+    if (chain.surround().set_config(surround) != SurroundError::none)
+        return "surround";
+    if (chain.reverb().set_config(reverb) != ReverbError::none)
+        return "reverb";
+    if (chain.limiter().set_config(limiter) != LimiterError::none)
+        return "limiter";
+    return nullptr;
+}
+
+ParamValue get_value(const ChainConfig& c, ParamId id)
+{
+    ParamValue v;
+    switch (id) {
+    case ParamId::eq_bands:               v.bands = c.equalizer.bands; break;
+    case ParamId::eq_kaiser_beta:         v.number = c.equalizer.kaiser_beta; break;
+    case ParamId::eq_tap_count:           v.number = c.equalizer.tap_count; break;
+    case ParamId::clarity_intensity:      v.number = c.clarity.intensity; break;
+    case ParamId::clarity_presence_boost: v.number = c.clarity.presence_boost_db; break;
+    case ParamId::clarity_detail_boost:   v.number = c.clarity.detail_boost_db; break;
+    case ParamId::clarity_sensitivity:    v.number = c.clarity.masking_sensitivity; break;
+    case ParamId::clarity_attack:         v.number = c.clarity.attack_ms; break;
+    case ParamId::clarity_release:        v.number = c.clarity.release_ms; break;
+    case ParamId::surround_width:         v.number = c.surround.width; break;
+    case ParamId::surround_depth:         v.number = c.surround.depth; break;
+    case ParamId::reverb_room_size:       v.number = c.reverb.room_size; break;
+    case ParamId::reverb_decay:           v.number = c.reverb.decay_time_seconds; break;
+    case ParamId::reverb_damping:         v.number = c.reverb.damping_frequency_hz; break;
+    case ParamId::reverb_pre_delay:       v.number = c.reverb.pre_delay_ms; break;
+    case ParamId::reverb_wet:             v.number = c.reverb.wet; break;
+    case ParamId::reverb_dry:             v.number = c.reverb.dry; break;
+    case ParamId::reverb_width:           v.number = c.reverb.stereo_width; break;
+    case ParamId::limiter_ceiling:        v.number = c.limiter.ceiling_db; break;
+    case ParamId::limiter_lookahead:      v.number = c.limiter.lookahead_ms; break;
+    case ParamId::limiter_release:        v.number = c.limiter.release_ms; break;
+    case ParamId::count:                  break;
+    }
+    return v;
+}
+
+void set_value(ChainConfig& c, ParamId id, const ParamValue& v)
+{
+    const double x = v.number;
+    switch (id) {
+    case ParamId::eq_bands:               c.equalizer.bands = v.bands; break;
+    case ParamId::eq_kaiser_beta:         c.equalizer.kaiser_beta = x; break;
+    case ParamId::eq_tap_count:           c.equalizer.tap_count = static_cast<std::uint32_t>(x); break;
+    case ParamId::clarity_intensity:      c.clarity.intensity = x; break;
+    case ParamId::clarity_presence_boost: c.clarity.presence_boost_db = x; break;
+    case ParamId::clarity_detail_boost:   c.clarity.detail_boost_db = x; break;
+    case ParamId::clarity_sensitivity:    c.clarity.masking_sensitivity = x; break;
+    case ParamId::clarity_attack:         c.clarity.attack_ms = x; break;
+    case ParamId::clarity_release:        c.clarity.release_ms = x; break;
+    case ParamId::surround_width:         c.surround.width = x; break;
+    case ParamId::surround_depth:         c.surround.depth = x; break;
+    case ParamId::reverb_room_size:       c.reverb.room_size = x; break;
+    case ParamId::reverb_decay:           c.reverb.decay_time_seconds = x; break;
+    case ParamId::reverb_damping:         c.reverb.damping_frequency_hz = x; break;
+    case ParamId::reverb_pre_delay:       c.reverb.pre_delay_ms = x; break;
+    case ParamId::reverb_wet:             c.reverb.wet = x; break;
+    case ParamId::reverb_dry:             c.reverb.dry = x; break;
+    case ParamId::reverb_width:           c.reverb.stereo_width = x; break;
+    case ParamId::limiter_ceiling:        c.limiter.ceiling_db = x; break;
+    case ParamId::limiter_lookahead:      c.limiter.lookahead_ms = x; break;
+    case ParamId::limiter_release:        c.limiter.release_ms = x; break;
+    case ParamId::count:                  break;
+    }
+}
+
+ParamValue default_value(ParamId id)
+{
+    // The defaults of a default-constructed EffectChain (neutral preset).
+    ChainConfig c;
+    c.reverb.wet = 0.0;
+    return get_value(c, id);
+}
+
+std::string check_value(ParamId id, const ParamValue& v)
+{
+    const ParamInfo& p = info(id);
+    if (p.type == ParamType::bands) {
+        if (v.bands.size() > FC::max_bands)
+            return "at most " + std::to_string(FC::max_bands) + " bands";
+        for (std::size_t i = 0; i < v.bands.size(); ++i) {
+            const EqBand& b = v.bands[i];
+            const std::string at = "band " + std::to_string(i) + ": ";
+            if (!(std::isfinite(b.frequency_hz) && b.frequency_hz > 0.0))
+                return at + "frequency_hz must be > 0";
+            if (!finite_in(b.gain_db, FC::min_gain_db, FC::max_gain_db))
+                return at + "gain_db must be in [" + num(FC::min_gain_db) + ", " + num(FC::max_gain_db) + "]";
+            if (!finite_in(b.bandwidth_octaves, FC::min_bandwidth_octaves, FC::max_bandwidth_octaves))
+                return at + "bandwidth_octaves must be in [" + num(FC::min_bandwidth_octaves) + ", "
+                    + num(FC::max_bandwidth_octaves) + "]";
+        }
+        return {};
+    }
+    if (!finite_in(v.number, p.min, p.max))
+        return std::string(p.name) + " must be in [" + num(p.min) + ", " + num(p.max) + "]";
+    if (p.type == ParamType::integer) {
+        if (v.number != std::floor(v.number))
+            return std::string(p.name) + " must be an integer";
+        if (id == ParamId::eq_tap_count && static_cast<std::uint32_t>(v.number) % 2U == 0U)
+            return "equalizer.tap_count must be odd";
+    }
+    return {};
+}
+
+std::string check_config(const ChainConfig& c, std::uint32_t sample_rate)
+{
+    if (const FirEqError e = sample_rate == 0 ? validate_config(c.equalizer)
+                                              : validate_config(c.equalizer, sample_rate);
+        e != FirEqError::none)
+        return std::string("equalizer: ") + to_string(e);
+    if (const ClarityError e = validate_config(c.clarity); e != ClarityError::none)
+        return std::string("clarity: ") + to_string(e);
+    if (const SurroundError e = validate_config(c.surround); e != SurroundError::none)
+        return std::string("surround: ") + to_string(e);
+    if (const ReverbError e = validate_config(c.reverb); e != ReverbError::none)
+        return std::string("reverb: ") + to_string(e);
+    if (const LimiterError e = validate_config(c.limiter); e != LimiterError::none)
+        return std::string("limiter: ") + to_string(e);
+    if (sample_rate != 0) {
+        if (!(c.reverb.damping_frequency_hz < RC::max_damping_fraction * sample_rate))
+            return std::string("reverb: ") + to_string(ReverbError::damping_above_limit);
+        // Memory limit: a scratch reverb prepared with the candidate
+        // configuration (control thread; allocates at most 4 MiB briefly).
+        StereoReverb scratch(c.reverb);
+        if (!scratch.prepare(sample_rate, 1))
+            return std::string("reverb: ") + to_string(scratch.last_error());
+    }
+    return {};
+}
+
+} // namespace ciayn::control

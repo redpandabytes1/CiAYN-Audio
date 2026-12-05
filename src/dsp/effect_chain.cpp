@@ -27,6 +27,33 @@ const char* to_string(EffectStage stage) noexcept
     return "unknown";
 }
 
+void EffectChain::apply_live(const LiveUpdate& update) noexcept
+{
+    switch (update.target) {
+    case LiveTarget::limiter_ceiling:
+    case LiveTarget::limiter_release:
+        limiter_.apply_live(update);
+        break;
+    case LiveTarget::surround_width:
+    case LiveTarget::surround_depth:
+        surround_.apply_live(update);
+        break;
+    case LiveTarget::clarity_boosts:
+    case LiveTarget::clarity_detector:
+        clarity_.apply_live(update);
+        break;
+    case LiveTarget::reverb_mix:
+    case LiveTarget::reverb_decay:
+        reverb_.apply_live(update);
+        break;
+    case LiveTarget::eq_switch:
+        equalizer_.apply_live(update);
+        break;
+    case LiveTarget::none:
+        break;
+    }
+}
+
 EffectChain::EffectChain()
     : reverb_(default_chain_reverb())
 {

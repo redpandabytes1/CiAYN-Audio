@@ -116,7 +116,7 @@ ReverbError validate_config(const ReverbConfig& config) noexcept
 
 StereoReverb::StereoReverb(ReverbConfig config) noexcept
     : config_(config)
-    , last_error_(validate_config(config_))
+    , last_error_(validate_config(config))
 {
 }
 
@@ -124,7 +124,7 @@ ReverbError StereoReverb::set_config(const ReverbConfig& config) noexcept
 {
     last_error_ = validate_config(config);
     if (last_error_ == ReverbError::none)
-        config_ = config;
+        config_.set(config);
     return last_error_;
 }
 
@@ -133,8 +133,31 @@ std::size_t StereoReverb::memory_bytes() const noexcept
     return (lines_.size() + input_left_.size() + input_right_.size()) * sizeof(float);
 }
 
+void StereoReverb::feedback_for(const std::array<std::uint32_t, N>& lengths,
+                                double decay_seconds, double damping_hz,
+                                std::uint32_t sample_rate,
+                                std::array<double, N>& gains,
+                                std::array<double, N>& damping) noexcept
+{
+    // Feedback gains (proportional loss) and damping coefficients:
+    // |L_i(w_d)| = g_i  ->  a_i = A / (B + sqrt(B^2 - A^2)).
+    const double fs = static_cast<double>(sample_rate);
+    const double cos_wd = std::cos(2.0 * std::numbers::pi * damping_hz / fs);
+    for (std::size_t i = 0; i < N; ++i) {
+        const double g = std::pow(10.0, -3.0 * static_cast<double>(lengths[i])
+                                            / (fs * decay_seconds));
+        const double g2 = g * g;
+        const double a_coef = 1.0 - g2;
+        const double b_coef = 1.0 - g2 * cos_wd;
+        const double root = std::sqrt(std::max(0.0, b_coef * b_coef - a_coef * a_coef));
+        gains[i] = g;
+        damping[i] = std::clamp(a_coef / (b_coef + root), 0.0, 0.999999);
+    }
+}
+
 void StereoReverb::reset() noexcept
 {
+    CIAYN_ASSERT_CONTROL_THREAD();
     std::fill(lines_.begin(), lines_.end(), 0.0F);
     std::fill(input_left_.begin(), input_left_.end(), 0.0F);
     std::fill(input_right_.begin(), input_right_.end(), 0.0F);
@@ -146,7 +169,8 @@ void StereoReverb::reset() noexcept
 bool StereoReverb::on_prepare(std::uint32_t sample_rate,
                               std::uint32_t /*max_frames*/)
 {
-    last_error_ = validate_config(config_);
+    const ReverbConfig& config = config_.get();
+    last_error_ = validate_config(config);
     if (last_error_ != ReverbError::none)
         return false;
 
@@ -156,13 +180,12 @@ bool StereoReverb::on_prepare(std::uint32_t sample_rate,
     }
 
     const double fs = static_cast<double>(sample_rate);
-    if (!(config_.damping_frequency_hz < Config::max_damping_fraction * fs)) {
+    if (!(config.damping_frequency_hz < Config::max_damping_fraction * fs)) {
         last_error_ = ReverbError::damping_above_limit;
         return false;
     }
 
-    const double room = config_.room_size;
-    const double t60 = config_.decay_time_seconds;
+    const double room = config.room_size;
 
     // FDN delay lengths: distinct, increasing primes (pairwise coprime).
     std::array<std::uint32_t, N> lengths{};
@@ -187,7 +210,7 @@ bool StereoReverb::on_prepare(std::uint32_t sample_rate,
         right_taps[k] = std::max(1U, to_frames(room * right_tap_ms[k], fs));
         max_tap = std::max({max_tap, left_taps[k], right_taps[k]});
     }
-    const std::uint32_t pre_delay = to_frames(config_.pre_delay_ms, fs);
+    const std::uint32_t pre_delay = to_frames(config.pre_delay_ms, fs);
     const std::size_t ring_size = std::size_t{pre_delay} + max_tap + 1U;
 
     const std::size_t bytes = (line_total + 2U * ring_size) * sizeof(float);
@@ -196,22 +219,13 @@ bool StereoReverb::on_prepare(std::uint32_t sample_rate,
         return false;
     }
 
-    // Feedback gains (proportional loss) and damping coefficients:
-    // |L_i(w_d)| = g_i  ->  a_i = A / (B + sqrt(B^2 - A^2)).
     std::array<double, N> gains{};
     std::array<double, N> scaled{};
     std::array<double, N> damping{};
-    const double cos_wd = std::cos(2.0 * std::numbers::pi * config_.damping_frequency_hz / fs);
-    for (std::size_t i = 0; i < N; ++i) {
-        const double g = std::pow(10.0, -3.0 * static_cast<double>(lengths[i]) / (fs * t60));
-        const double g2 = g * g;
-        const double a_coef = 1.0 - g2;
-        const double b_coef = 1.0 - g2 * cos_wd;
-        const double root = std::sqrt(std::max(0.0, b_coef * b_coef - a_coef * a_coef));
-        gains[i] = g;
-        scaled[i] = g * inv_sqrt8;
-        damping[i] = std::clamp(a_coef / (b_coef + root), 0.0, 0.999999);
-    }
+    feedback_for(lengths, config.decay_time_seconds, config.damping_frequency_hz, sample_rate,
+                 gains, damping);
+    for (std::size_t i = 0; i < N; ++i)
+        scaled[i] = gains[i] * inv_sqrt8;
 
     std::array<double, K> tap_gains{};
     double energy = 0.0;
@@ -242,11 +256,21 @@ bool StereoReverb::on_prepare(std::uint32_t sample_rate,
     tap_gains_ = tap_gains;
     pre_delay_ = pre_delay;
 
-    wet_ = config_.wet;
-    dry_ = config_.dry;
-    width_ = config_.stereo_width;
+    wet_ = config.wet;
+    dry_ = config.dry;
+    width_ = config.stereo_width;
     bypass_ = wet_ == 0.0 && dry_ == 1.0;
     dry_only_ = wet_ == 0.0;
+
+    wet_ramp_.set(wet_);
+    dry_ramp_.set(dry_);
+    width_ramp_.set(width_);
+    mix_ramp_frames_ = ramp_frames(reverb_mix_ramp_ms, sample_rate);
+    decay_ramp_frames_ = ramp_frames(reverb_decay_ramp_ms, sample_rate);
+    decay_remaining_ = 0;
+    clearing_ = false;
+    pending_wet_ = 0.0;
+    clear_pos_ = 0;
 
     reset();
     return true;
@@ -258,6 +282,13 @@ void StereoReverb::do_process(const AudioBlock& block) noexcept
     if (bypass_)
         return;
 
+    if (clearing_ || wet_ramp_.active() || dry_ramp_.active() || width_ramp_.active()
+        || decay_remaining_ != 0) {
+        process_live(block);
+        return;
+    }
+
+    // The v1 algorithm, unchanged.
     if (dry_only_) {
         for (std::uint32_t i = 0; i < block.frame_count; ++i) {
             block.left_channel[i] = static_cast<float>(dry_ * sanitise(block.left_channel[i]));
@@ -266,6 +297,155 @@ void StereoReverb::do_process(const AudioBlock& block) noexcept
         return;
     }
 
+    process_frames<false>(block.left_channel, block.right_channel, block.frame_count);
+}
+
+void StereoReverb::apply_live(const LiveUpdate& update) noexcept
+{
+    switch (update.target) {
+    case LiveTarget::reverb_mix: {
+        const double wet = update.v[0];
+        const double dry = update.v[1];
+        const double width = update.v[2];
+        dry_ramp_.start(dry, mix_ramp_frames_);
+        width_ramp_.start(width, mix_ramp_frames_);
+        if (dry_only_) {
+            // Tail frozen: the wet path is re-armed only after a full clear.
+            if (wet > 0.0 && !clearing_) {
+                clearing_ = true;
+                clear_pos_ = 0;
+            }
+            pending_wet_ = wet;
+        } else {
+            wet_ramp_.start(wet, mix_ramp_frames_);
+        }
+        bypass_ = false;
+        update_modes();
+        break;
+    }
+    case LiveTarget::reverb_decay:
+        for (std::size_t i = 0; i < N; ++i) {
+            gains_to_[i] = update.v[i];
+            damping_to_[i] = update.v[N + i];
+        }
+        if (dry_only_ && !clearing_) {
+            set_decay_coefficients(1.0);   // unused until re-armed: take them at once
+            decay_remaining_ = 0;
+        } else {
+            gains_from_ = gains_;
+            damping_from_ = damping_;
+            decay_remaining_ = decay_ramp_frames_;
+        }
+        break;
+    default:
+        break;
+    }
+}
+
+void StereoReverb::set_decay_coefficients(double t) noexcept
+{
+    for (std::size_t i = 0; i < N; ++i) {
+        const double g = t >= 1.0 ? gains_to_[i] : gains_from_[i] + (gains_to_[i] - gains_from_[i]) * t;
+        const double a = t >= 1.0 ? damping_to_[i]
+                                  : damping_from_[i] + (damping_to_[i] - damping_from_[i]) * t;
+        gains_[i] = g;
+        scaled_gains_[i] = g * inv_sqrt8;
+        damping_[i] = a;
+    }
+}
+
+void StereoReverb::clear_step() noexcept
+{
+    std::size_t budget = clear_chunk_floats;
+    const std::size_t total = lines_.size() + input_left_.size() + input_right_.size();
+    while (budget > 0 && clear_pos_ < total) {
+        std::size_t pos = clear_pos_;
+        std::vector<float>* buffer = &lines_;
+        if (pos >= lines_.size()) {
+            pos -= lines_.size();
+            buffer = &input_left_;
+            if (pos >= input_left_.size()) {
+                pos -= input_left_.size();
+                buffer = &input_right_;
+            }
+        }
+        const std::size_t count = std::min(budget, buffer->size() - pos);
+        std::fill_n(buffer->data() + pos, count, 0.0F);
+        clear_pos_ += count;
+        budget -= count;
+    }
+    if (clear_pos_ >= total) {
+        line_pos_.fill(0U);
+        lowpass_.fill(0.0);
+        input_pos_ = 0;
+        clearing_ = false;
+        if (pending_wet_ > 0.0) {
+            dry_only_ = false;
+            wet_ramp_.set(0.0);
+            wet_ = 0.0;
+            wet_ramp_.start(pending_wet_, mix_ramp_frames_);
+        }
+    }
+}
+
+void StereoReverb::update_modes() noexcept
+{
+    if (clearing_)
+        return;
+    if (!dry_only_ && !wet_ramp_.active() && wet_ramp_.value() == 0.0)
+        dry_only_ = true;   // the tail is frozen from now on
+    if (dry_only_ && !dry_ramp_.active() && !width_ramp_.active() && dry_ramp_.value() == 1.0
+        && decay_remaining_ == 0)
+        bypass_ = true;
+}
+
+template <bool Ramped>
+void StereoReverb::process_dry(const AudioBlock& block) noexcept
+{
+    double dry = dry_;
+    for (std::uint32_t i = 0; i < block.frame_count; ++i) {
+        if constexpr (Ramped) {
+            dry = dry_ramp_.next();
+            width_ = width_ramp_.next();
+        }
+        block.left_channel[i] = static_cast<float>(dry * sanitise(block.left_channel[i]));
+        block.right_channel[i] = static_cast<float>(dry * sanitise(block.right_channel[i]));
+    }
+    dry_ = dry;
+}
+
+void StereoReverb::process_live(const AudioBlock& block) noexcept
+{
+    if (clearing_ || dry_only_) {
+        process_dry<true>(block);
+        if (decay_remaining_ != 0) {
+            set_decay_coefficients(1.0);   // tail unused while dry-only
+            decay_remaining_ = 0;
+        }
+        if (clearing_)
+            clear_step();
+        update_modes();
+        return;
+    }
+
+    // Full path in sub-blocks so the decay/damping interpolation advances
+    // every decay_step_frames; wet/dry/width ramp per sample.
+    for (std::uint32_t offset = 0; offset < block.frame_count; offset += decay_step_frames) {
+        const std::uint32_t n = std::min(decay_step_frames, block.frame_count - offset);
+        if (decay_remaining_ != 0) {
+            decay_remaining_ = decay_remaining_ > n ? decay_remaining_ - n : 0U;
+            const double t = 1.0 - static_cast<double>(decay_remaining_)
+                                 / static_cast<double>(decay_ramp_frames_);
+            set_decay_coefficients(decay_remaining_ == 0 ? 1.0 : t);
+        }
+        process_frames<true>(block.left_channel + offset, block.right_channel + offset, n);
+    }
+    update_modes();
+}
+
+template <bool Ramped>
+void StereoReverb::process_frames(float* left, float* right, std::uint32_t n) noexcept
+{
     // Work on local copies of the state: the audio buffers are float* and
     // could alias member storage, which would force reloads every frame.
     const auto ring_size = static_cast<std::uint32_t>(input_left_.size());
@@ -273,9 +453,9 @@ void StereoReverb::do_process(const AudioBlock& block) noexcept
     float* const ring_right = input_right_.data();
     float* const lines = lines_.data();
     const std::uint32_t pre_delay = pre_delay_;
-    const double wet = wet_;
-    const double dry = dry_;
-    const double width = width_;
+    double wet = wet_;
+    double dry = dry_;
+    double width = width_;
 
     std::array<const float*, K> source_left{};
     std::array<const float*, K> source_right{};
@@ -307,9 +487,15 @@ void StereoReverb::do_process(const AudioBlock& block) noexcept
     std::array<double, N> lowpass = lowpass_;
     std::uint32_t pos = input_pos_;
 
-    for (std::uint32_t frame = 0; frame < block.frame_count; ++frame) {
-        const double x_left = sanitise(block.left_channel[frame]);
-        const double x_right = sanitise(block.right_channel[frame]);
+    for (std::uint32_t frame = 0; frame < n; ++frame) {
+        if constexpr (Ramped) {
+            wet = wet_ramp_.next();
+            dry = dry_ramp_.next();
+            width = width_ramp_.next();
+        }
+
+        const double x_left = sanitise(left[frame]);
+        const double x_right = sanitise(right[frame]);
 
         // Pre-delay / early-reflection ring.
         ring_left[pos] = static_cast<float>(x_left);
@@ -370,15 +556,20 @@ void StereoReverb::do_process(const AudioBlock& block) noexcept
         const double mid = 0.5 * (wet_left + wet_right);
         const double side = 0.5 * (wet_left - wet_right) * width;
 
-        block.left_channel[frame] =
+        left[frame] =
             static_cast<float>(saturate(dry * x_left + wet * (mid + side)));
-        block.right_channel[frame] =
+        right[frame] =
             static_cast<float>(saturate(dry * x_right + wet * (mid - side)));
     }
 
     line_pos_ = line_pos;
     lowpass_ = lowpass;
     input_pos_ = pos;
+    if constexpr (Ramped) {
+        wet_ = wet;
+        dry_ = dry;
+        width_ = width;
+    }
 }
 
 } // namespace ciayn::dsp

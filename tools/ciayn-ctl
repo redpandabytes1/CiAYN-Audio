@@ -1,0 +1,347 @@
+#!/usr/bin/env python3
+"""ciayn-ctl - talk to a running ciayn-audio over its control socket (M15).
+
+Protocol v1: newline-delimited JSON over a user-only AF_UNIX socket
+(default $XDG_RUNTIME_DIR/ciayn-audio/control.sock). Python standard
+library only.
+
+Commands
+  hello                       Protocol/engine version, mode, capabilities.
+  status                      Processing state, rate, latency, counters,
+                              reconfigure / equalizer state, limiter GR.
+  params                      Every parameter: value, class, range, state.
+  get PARAM                   One parameter's value.
+  set PARAM=VALUE [...]       Change parameters (all-or-nothing). Numbers as
+                              usual; equalizer.bands as JSON or as the short
+                              form "FREQ:GAIN:BW[,FREQ:GAIN:BW...]" ("" = flat).
+                              EQ parameters must be set on their own.
+  preset NAME                 Load a preset (neutral, demo).
+  ticket N                    State of an earlier request.
+  raw JSON                    Send one request object as-is (adds "v" and "id").
+
+Options
+  --socket PATH               Control socket (default: see above).
+  --allow-reconfigure         Accept a short reconfiguration (audio gap) for
+                              parameters that need one (set, preset).
+  --wait [SECONDS]            For set / preset: poll the ticket until it is
+                              terminal (default 10 s).
+  --json                      Print the raw JSON response.
+
+Exit status
+  0  ok (with --wait: the ticket was applied)
+  1  the engine refused the request (error code printed)
+  2  usage error
+  3  engine not running / control socket unavailable
+  4  with --wait: the ticket ended superseded, rejected or cancelled, or the
+     wait timed out (still pending)
+"""
+
+import json
+import os
+import socket
+import sys
+import time
+
+EXIT_OK, EXIT_REFUSED, EXIT_USAGE, EXIT_UNAVAILABLE, EXIT_NOT_APPLIED = 0, 1, 2, 3, 4
+
+
+class Unavailable(Exception):
+    pass
+
+
+class Usage(Exception):
+    pass
+
+
+def default_socket():
+    runtime = os.environ.get("XDG_RUNTIME_DIR", "")
+    if not runtime.startswith("/"):
+        return ""
+    return os.path.join(runtime, "ciayn-audio", "control.sock")
+
+
+class Client:
+    def __init__(self, path, timeout=5.0):
+        self.next_id = 1
+        if not path:
+            raise Unavailable("no control socket: XDG_RUNTIME_DIR is not set (use --socket)")
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(timeout)
+        try:
+            self.sock.connect(path)
+        except FileNotFoundError:
+            raise Unavailable(f"engine not running (no control socket at {path})")
+        except ConnectionRefusedError:
+            raise Unavailable(f"engine not running (stale control socket at {path})")
+        except PermissionError:
+            raise Unavailable(f"permission denied: {path}")
+        except OSError as e:
+            raise Unavailable(f"cannot connect to {path}: {e.strerror or e}")
+        self.buf = b""
+
+    def request(self, cmd, **args):
+        req = {"v": 1, "id": self.next_id, "cmd": cmd}
+        req.update(args)
+        return self.send(req)
+
+    def send(self, req):
+        req.setdefault("v", 1)
+        req.setdefault("id", self.next_id)
+        self.next_id += 1
+        try:
+            self.sock.sendall((json.dumps(req, separators=(",", ":")) + "\n").encode())
+            while b"\n" not in self.buf:
+                chunk = self.sock.recv(65536)
+                if not chunk:
+                    raise Unavailable("the engine closed the connection")
+                self.buf += chunk
+        except (socket.timeout, TimeoutError):
+            raise Unavailable("no response from the engine (timeout)")
+        except OSError as e:
+            raise Unavailable(f"connection error: {e.strerror or e}")
+        line, self.buf = self.buf.split(b"\n", 1)
+        return json.loads(line)
+
+
+def parse_bands(text):
+    text = text.strip()
+    if text.startswith("["):
+        return json.loads(text)
+    if text in ("", "flat", "none"):
+        return []
+    bands = []
+    for part in text.split(","):
+        fields = part.split(":")
+        if len(fields) != 3:
+            raise Usage(f"band '{part}': expected FREQ:GAIN:BW")
+        try:
+            f, g, w = (float(x) for x in fields)
+        except ValueError:
+            raise Usage(f"band '{part}': not numbers")
+        bands.append({"frequency_hz": f, "gain_db": g, "bandwidth_octaves": w})
+    return bands
+
+
+def parse_change(arg):
+    if "=" not in arg:
+        raise Usage(f"'{arg}': expected PARAM=VALUE")
+    name, value = arg.split("=", 1)
+    name = name.strip()
+    if name == "equalizer.bands":
+        try:
+            return {"param": name, "value": parse_bands(value)}
+        except json.JSONDecodeError as e:
+            raise Usage(f"equalizer.bands: invalid JSON ({e})")
+    try:
+        number = float(value)
+    except ValueError:
+        raise Usage(f"{name}: '{value}' is not a number")
+    if number.is_integer() and "." not in value and "e" not in value.lower():
+        number = int(number)
+    return {"param": name, "value": number}
+
+
+def fmt_value(v):
+    if isinstance(v, list):
+        if not v:
+            return "flat"
+        return ", ".join(f"{b['frequency_hz']:g} Hz {b['gain_db']:+g} dB / {b['bandwidth_octaves']:g} oct"
+                         for b in v)
+    if isinstance(v, float):
+        return f"{v:g}"
+    return str(v)
+
+
+def describe_ticket(t):
+    state = t.get("state")
+    head = f"ticket {t.get('ticket')}: {state}"
+    if state == "applied":
+        vals = ", ".join(f"{k}={fmt_value(v)}" for k, v in t.get("values", {}).items())
+        return f"{head} ({vals}; latency {t.get('latency_samples')} samples)"
+    if state == "superseded":
+        by = ", ".join(str(x) for x in t.get("superseded_by", []))
+        s = f"{head} by ticket {by}: {', '.join(t.get('params_superseded', []))} never took effect"
+        if t.get("params_applied"):
+            s += f"; applied: {', '.join(t['params_applied'])}"
+        return s
+    if state == "rejected":
+        e = t.get("error", {})
+        return f"{head} [{e.get('code')}] {e.get('message')}"
+    if state == "cancelled":
+        remain = "values remain configured" if t.get("values_remain_configured") else "values not in effect"
+        return f"{head} ({t.get('reason')}; {remain})"
+    if state == "pending":
+        return f"{head} (not yet confirmed by the audio thread; check with: ciayn-ctl ticket {t.get('ticket')})"
+    return head
+
+
+def print_status(r):
+    print(f"state:      {r['state']}  (mode {r['mode']}, preset {r['preset']})")
+    print(f"rate:       {r['sample_rate']} Hz (observed {r['observed_rate']})")
+    print(f"latency:    {r['latency_samples']} samples ({r['latency_ms']:.2f} ms)")
+    c = r["counters"]
+    print(f"callbacks:  {c['callbacks']} (processed {c['processed']}, not ready {c['not_ready']}, "
+          f"rate mismatch {c['rate_mismatch']}, invalid {c['invalid_duration']})")
+    rc = r["reconfigure"]
+    last = f", last {rc['last_ms']:.1f} ms" if "last_ms" in rc else ""
+    print(f"reconfig:   {rc['count']} done, {rc['failures']} failed{last}"
+          f"{' (in progress)' if rc['in_progress'] else ''}")
+    eq = r["equalizer"]
+    last = f", last design {eq['last_design_ms']:.1f} ms" if "last_design_ms" in eq else ""
+    print(f"equalizer:  {eq['state']}{'' if eq['live'] else ' (live control unavailable)'}, "
+          f"{eq['publications']} switches, {eq['design_failures']} failed designs{last}")
+    print(f"tickets:    {r['tickets']['open']} open, {r['tickets']['issued']} issued; "
+          f"applied_seq {r['applied_seq']}, {r['queued_commands']} queued")
+    print(f"limiter GR: {r['limiter_gain_reduction_db']:.2f} dB")
+
+
+def print_params(r):
+    print(f"preset: {r['preset']}")
+    for p in r["parameters"]:
+        rng = f"[{p['min']:g}, {p['max']:g}]" if "min" in p else f"<= {p['max_bands']} bands"
+        unit = f" {p['unit']}" if p.get("unit") else ""
+        ramp = f", ramp {p['ramp_ms']:g} ms" if "ramp_ms" in p else ""
+        pend = " (pending)" if p["state"] == "pending" else ""
+        print(f"  {p['id']:<30} {fmt_value(p['value'])}{unit}{pend}   {p['class']}{ramp}, {rng}")
+
+
+def wait_ticket(client, ticket, timeout):
+    deadline = time.monotonic() + timeout
+    while True:
+        r = client.request("get_ticket", ticket=ticket)
+        t = r.get("result", {})
+        if t.get("state") != "pending" or time.monotonic() >= deadline:
+            return r
+        time.sleep(0.05)
+
+
+def main(argv):
+    path = default_socket()
+    allow = False
+    wait = None
+    as_json = False
+    args = []
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a == "--socket":
+            if i + 1 >= len(argv):
+                raise Usage("--socket needs a path")
+            path = argv[i + 1]
+            i += 2
+            continue
+        if a == "--allow-reconfigure":
+            allow = True
+        elif a == "--wait":
+            wait = 10.0
+            if i + 1 < len(argv):
+                try:
+                    wait = float(argv[i + 1])
+                    i += 1
+                except ValueError:
+                    pass
+        elif a == "--json":
+            as_json = True
+        elif a in ("-h", "--help"):
+            print(__doc__)
+            return EXIT_OK
+        else:
+            args.append(a)
+        i += 1
+    if not args:
+        raise Usage("missing command")
+    cmd, rest = args[0], args[1:]
+
+    def need(n):
+        if len(rest) != n:
+            raise Usage(f"{cmd}: expected {n} argument(s)")
+
+    client = None
+
+    def conn():
+        nonlocal client
+        if client is None:
+            client = Client(path)
+        return client
+
+    if cmd in ("hello", "status", "params"):
+        need(0)
+        r = conn().request({"hello": "hello", "status": "get_status", "params": "get_parameters"}[cmd])
+    elif cmd == "get":
+        need(1)
+        r = conn().request("get_parameters")
+        if r.get("ok"):
+            match = [p for p in r["result"]["parameters"] if p["id"] == rest[0]]
+            if not match:
+                print(f"ciayn-ctl: unknown parameter: {rest[0]}", file=sys.stderr)
+                return EXIT_REFUSED
+            if as_json:
+                print(json.dumps(match[0], indent=2))
+            else:
+                print(fmt_value(match[0]["value"]))
+            return EXIT_OK
+    elif cmd == "set":
+        if not rest:
+            raise Usage("set: expected PARAM=VALUE ...")
+        changes = [parse_change(a) for a in rest]
+        r = conn().request("set_parameters", changes=changes, allow_reconfigure=allow)
+    elif cmd == "preset":
+        need(1)
+        r = conn().request("load_preset", preset=rest[0], allow_reconfigure=allow)
+    elif cmd == "ticket":
+        need(1)
+        try:
+            n = int(rest[0])
+        except ValueError:
+            raise Usage("ticket: expected a number")
+        r = conn().request("get_ticket", ticket=n)
+    elif cmd == "raw":
+        need(1)
+        try:
+            req = json.loads(rest[0])
+        except json.JSONDecodeError as e:
+            raise Usage(f"raw: invalid JSON ({e})")
+        if not isinstance(req, dict):
+            raise Usage("raw: expected a JSON object")
+        r = conn().send(req)
+    else:
+        raise Usage(f"unknown command: {cmd}")
+
+    if (cmd in ("set", "preset")) and wait is not None and r.get("ok") \
+            and r["result"].get("state") == "pending":
+        r = wait_ticket(conn(), r["result"]["ticket"], wait)
+
+    if as_json:
+        print(json.dumps(r, indent=2))
+    if not r.get("ok"):
+        e = r.get("error", {})
+        if not as_json:
+            params = f" ({', '.join(e['params'])})" if e.get("params") else ""
+            print(f"ciayn-ctl: [{e.get('code')}] {e.get('message')}{params}", file=sys.stderr)
+        return EXIT_REFUSED
+    res = r["result"]
+    if not as_json:
+        if cmd == "status":
+            print_status(res)
+        elif cmd == "params":
+            print_params(res)
+        elif cmd in ("set", "preset", "ticket"):
+            print(describe_ticket(res))
+        else:
+            print(json.dumps(res, indent=2))
+    if cmd in ("set", "preset") and wait is not None and res.get("state") != "applied":
+        return EXIT_NOT_APPLIED
+    return EXIT_OK
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except Usage as e:
+        print(f"ciayn-ctl: {e} (see --help)", file=sys.stderr)
+        sys.exit(EXIT_USAGE)
+    except Unavailable as e:
+        print(f"ciayn-ctl: {e}", file=sys.stderr)
+        sys.exit(EXIT_UNAVAILABLE)
+    except BrokenPipeError:
+        sys.exit(EXIT_UNAVAILABLE)
