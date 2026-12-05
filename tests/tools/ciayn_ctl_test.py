@@ -356,12 +356,75 @@ def protocol_tests(sim_bin, tool, d):
         sim.stop()
 
 
+def preset_tests(sim_bin, tool, presets_bin, d):
+    """M17: preset custom:, save-as, delete (with detach) and status output."""
+    os.mkdir(os.path.join(d, "cfg"), 0o700)
+    pdir = os.path.join(d, "cfg", "CiAYN", "presets")
+    run_dir = os.path.join(d, "prun")
+    os.mkdir(run_dir, 0o700)
+    sock = os.path.join(run_dir, "c.sock")
+    common = ["--presets-tool", presets_bin, "--preset-dir", pdir]
+    sim = Sim(sim_bin, sock, "--preset-dir", pdir)
+    try:
+        c = Conn(sock)
+        t = c.req("set_parameters", changes=[{"param": "limiter.ceiling_db", "value": -7},
+                                             {"param": "surround.width", "value": 0.3}])["result"]
+        wait_terminal(c, t["ticket"])
+        rc, out, err = ctl(tool, sock, *common, "save-as", "Quiet", "--description", "test")
+        st = c.req("get_status")["result"]
+        check(rc == 0 and "now the active preset" in out and st["preset_source"] == "custom"
+              and st["preset"] == "Quiet" and not st["preset_modified"],
+              "ctl save-as: saved, engine adopts it (custom, not modified)")
+        qid = st["preset_id"]
+        r = subprocess.run([presets_bin, "--json", "--preset-dir", pdir, "show", qid], capture_output=True,
+                           text=True, timeout=30)
+        saved = json.loads(r.stdout)
+        check(saved["parameters"]["limiter.ceiling_db"] == -7 and saved["parameters"]["surround.width"] == 0.3
+              and saved["description"] == "test",
+              "ctl save-as: the file holds the engine's values")
+
+        rc, out, err = ctl(tool, sock, "--allow-reconfigure", "--wait", "preset", "demo")
+        check(rc == 0 and c.req("get_status")["result"]["preset"] == "demo", "ctl preset demo (factory) still works")
+        rc, out, err = ctl(tool, sock, *common, "--wait", "--allow-reconfigure", "preset", "custom:quiet")
+        st = c.req("get_status")["result"]
+        p = {x["id"]: x["value"] for x in c.req("get_parameters")["result"]["parameters"]}
+        check(rc == 0 and "applied" in out and st["preset_id"] == qid and not st["preset_modified"]
+              and p["limiter.ceiling_db"] == -7 and p["reverb.wet"] == saved["parameters"]["reverb.wet"],
+              "ctl preset custom:NAME: load_config applied, identity and values match the file")
+        rc, out, err = ctl(tool, sock, *common, "preset", "custom:nothing-like-this")
+        check(rc != 0 and "nothing-like-this" in err, "ctl preset custom: unknown name: refused")
+        rc, out, err = ctl(tool, sock, "status")
+        check(rc == 0 and f"'Quiet' (custom {qid}, rev 1)" in out and "startup:" in out,
+              "ctl status: custom identity and startup report")
+
+        subprocess.run([presets_bin, "--preset-dir", pdir, "startup", "set", "custom:" + qid],
+                       capture_output=True, timeout=30)
+        rc, out, err = ctl(tool, sock, *common, "delete", "Quiet")
+        check(rc == 1 and "startup" in err and c.req("get_status")["result"]["preset_id"] == qid,
+              "ctl delete of the startup preset without a replacement: refused, nothing changed")
+        before = {x["id"]: x["value"] for x in c.req("get_parameters")["result"]["parameters"]}
+        rc, out, err = ctl(tool, sock, *common, "delete", "Quiet", "--startup-replacement", "neutral")
+        st = c.req("get_status")["result"]
+        after = {x["id"]: x["value"] for x in c.req("get_parameters")["result"]["parameters"]}
+        check(rc == 0 and "unsaved configuration" in out and "startup preset is now neutral" in out
+              and st["preset_source"] == "unsaved" and st["detached_from"]["id"] == qid
+              and st["detached_from"]["reason"] == "deleted" and st["preset_modified"] and after == before,
+              "ctl delete of the active + startup preset: file gone, engine detached (values kept)")
+        rc, out, err = ctl(tool, sock, "status")
+        check("unsaved configuration, was 'Quiet' (deleted)" in out, "ctl status: unsaved, was 'Quiet'")
+        c.close()
+    finally:
+        sim.stop()
+
+
 def main():
     sim_bin, tool = sys.argv[1], sys.argv[2]
     base = tempfile.mkdtemp(prefix="ciayn-ctl-test-")
     try:
         os.chmod(base, 0o700)
         protocol_tests(sim_bin, tool, base)
+        if len(sys.argv) > 3:
+            preset_tests(sim_bin, tool, sys.argv[3], base)
     finally:
         shutil.rmtree(base, ignore_errors=True)
     if FAILURES:

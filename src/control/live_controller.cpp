@@ -1,8 +1,12 @@
 #include <ciayn/control/live_controller.hpp>
+#include <ciayn/control/param_json.hpp>
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
+#include <fcntl.h>
 #include <map>
+#include <sys/stat.h>
 
 namespace ciayn::control {
 
@@ -10,6 +14,16 @@ using namespace ciayn::dsp;
 using backend::ControlCommand;
 using backend::ReconfigureResult;
 using backend::ServiceResult;
+
+const char* to_string(PresetIdentity::Source s) noexcept
+{
+    switch (s) {
+    case PresetIdentity::Source::factory: return "factory";
+    case PresetIdentity::Source::custom:  return "custom";
+    case PresetIdentity::Source::unsaved: return "unsaved";
+    }
+    return "unknown";
+}
 
 const char* to_string(TicketState s) noexcept
 {
@@ -34,10 +48,17 @@ bool is_eq_design(ParamId id) noexcept
 
 LiveController::LiveController(backend::StereoBridge& bridge, backend::Preset preset,
                                ControllerOptions options)
+    : LiveController(bridge, PresetIdentity::factory(backend::to_string(preset)), std::move(options))
+{
+}
+
+LiveController::LiveController(backend::StereoBridge& bridge, PresetIdentity identity,
+                               ControllerOptions options)
     : bridge_(bridge)
     , options_(std::move(options))
     , desired_(ChainConfig::from(bridge.chain()))
-    , preset_(preset)
+    , identity_(std::move(identity))
+    , loaded_(desired_)
 {
     eq_live_ = designer_.start(options_.inject_worker_start_failure);
     eq_effective_ = desired_.equalizer;
@@ -49,9 +70,24 @@ LiveController::~LiveController()
     designer_.stop();
 }
 
-std::string LiveController::preset_name() const
+bool LiveController::preset_modified() const
 {
-    return backend::to_string(preset_);
+    if (identity_.source == PresetIdentity::Source::unsaved)
+        return true;
+    return !same_config(desired_, loaded_);
+}
+
+void LiveController::set_identity(const PresetIdentity& identity, const ChainConfig& loaded)
+{
+    identity_ = identity;
+    loaded_ = loaded;
+}
+
+void LiveController::label_ticket(Ticket& t, const PresetIdentity& identity) const
+{
+    t.preset = identity.name;
+    t.preset_source = to_string(identity.source);
+    t.preset_id = identity.id;
 }
 
 ParamClass LiveController::effective_class(ParamId id) const noexcept
@@ -79,7 +115,7 @@ const Ticket* LiveController::ticket(std::uint64_t id, bool* expired)
 bool LiveController::busy() const
 {
     return tickets_.open_count() != 0 || reconfigure_.has_value() || eq_latest_.has_value()
-        || eq_designing_job_.has_value();
+        || eq_designing_job_.has_value() || composite_.has_value();
 }
 
 LiveController::Diagnostics LiveController::diagnostics() const
@@ -89,6 +125,10 @@ LiveController::Diagnostics LiveController::diagnostics() const
     d.suspended = suspended_;
     if (!eq_live_)
         d.eq_state = "unavailable";
+    else if (composite_)
+        d.eq_state = composite_->stage == PendingComposite::Stage::ready ? "ready"
+            : composite_->stage == PendingComposite::Stage::designing   ? "designing"
+                                                                         : "waiting";
     else if (eq_latest_ && eq_latest_->stage == EqRequest::Stage::ready)
         d.eq_state = "ready";
     else if (eq_designing_job_)
@@ -125,6 +165,8 @@ RequestOutcome LiveController::set_parameters(const std::vector<Change>& changes
     if (reconfigure_)
         return reject("reconfigure_in_progress",
                       "a reconfiguration is in progress; retry when it has finished");
+    if (composite_)
+        return reject("reconfigure_in_progress", "a preset is being applied; retry shortly");
     if (changes.empty())
         return reject("bad_request", "no changes");
 
@@ -168,24 +210,54 @@ RequestOutcome LiveController::set_parameters(const std::vector<Change>& changes
 
     std::vector<Change> writes = changes;
     if (!needs.empty())
-        return accept_reconfigure(candidate, std::move(writes), TicketKind::reconfigure, "");
+        return accept_reconfigure(candidate, std::move(writes), TicketKind::reconfigure, nullptr);
     if (has_eq && eq_live_)
         return accept_eq(candidate, std::move(writes));
-    return accept_live(candidate, std::move(writes), TicketKind::live, "");
+    return accept_live(candidate, std::move(writes), TicketKind::live, nullptr);
 }
 
 RequestOutcome LiveController::load_preset(backend::Preset preset, bool allow_reconfigure)
 {
     if (shutting_down_)
         return reject("shutting_down", "the engine is shutting down");
-    if (reconfigure_)
-        return reject("reconfigure_in_progress",
-                      "a reconfiguration is in progress; retry when it has finished");
-
     dsp::EffectChain scratch;
     if (!backend::apply_preset(scratch, preset))
         return reject("internal", "preset configuration rejected");
-    const ChainConfig candidate = ChainConfig::from(scratch);
+    return load_candidate(ChainConfig::from(scratch), PresetIdentity::factory(backend::to_string(preset)),
+                          allow_reconfigure);
+}
+
+RequestOutcome LiveController::load_config(const ChainConfig& config, PresetIdentity identity,
+                                           bool allow_reconfigure)
+{
+    if (identity.source == PresetIdentity::Source::factory)
+        identity.source = PresetIdentity::Source::unsaved;   // only load_preset names factory presets
+    if (identity.source == PresetIdentity::Source::unsaved) {
+        identity.name = "unsaved";
+        identity.id.clear();
+        identity.revision = 0;
+    }
+    return load_candidate(config, identity, allow_reconfigure);
+}
+
+// One complete configuration, all or nothing (M17):
+//   * nothing differs                       -> applied at once
+//   * a reconfigure-class parameter differs -> one quiescent re-prepare of the
+//     whole candidate (opt-in), full rollback on failure
+//   * only live parameters differ           -> one batch, applied in one cycle
+//   * the EQ (and live parameters) differ   -> staged: the EQ is designed
+//     first, then the EQ switch and every live update go out as one batch;
+//     a design failure changes nothing
+RequestOutcome LiveController::load_candidate(const ChainConfig& candidate, const PresetIdentity& identity,
+                                              bool allow_reconfigure)
+{
+    if (shutting_down_)
+        return reject("shutting_down", "the engine is shutting down");
+    if (reconfigure_)
+        return reject("reconfigure_in_progress",
+                      "a reconfiguration is in progress; retry when it has finished");
+    if (composite_)
+        return reject("reconfigure_in_progress", "a preset is being applied; retry shortly");
     if (std::string why = check_config(candidate, bridge_.prepared_rate()); !why.empty())
         return reject("out_of_range", why);
 
@@ -204,17 +276,17 @@ RequestOutcome LiveController::load_preset(backend::Preset preset, bool allow_re
             eq_differs = true;
         writes.emplace_back(p.id, std::move(v));
     }
-    // load_preset changes the EQ only through the reconfigure path (§2.1).
-    if (eq_differs && std::find(needs.begin(), needs.end(), "equalizer.bands") == needs.end())
+    // With a reconfiguration anyway, the EQ is designed by its prepare (and
+    // listed, as in M15).
+    if (eq_differs && !needs.empty()
+        && std::find(needs.begin(), needs.end(), "equalizer.bands") == needs.end())
         needs.emplace_back("equalizer.bands");
 
-    const std::string name = backend::to_string(preset);
     if (writes.empty()) {
         // Nothing differs: the running configuration already is the preset.
         Ticket& t = tickets_.create(TicketKind::preset);
-        t.preset = name;
-        preset_ = preset;
-        preset_modified_ = false;
+        label_ticket(t, identity);
+        set_identity(identity, desired_);
         t.latency_samples = bridge_.latency_samples();
         finish(t, TicketState::applied, Clock::now());
         RequestOutcome o;
@@ -227,23 +299,26 @@ RequestOutcome LiveController::load_preset(backend::Preset preset, bool allow_re
                       "this preset changes parameters that need a short reconfiguration "
                       "(audio gap); send allow_reconfigure: true to accept it",
                       needs);
-    preset_ = preset;   // restored on rollback (see accept_reconfigure)
     if (!needs.empty())
-        return accept_reconfigure(candidate, std::move(writes), TicketKind::preset, name);
-    return accept_live(candidate, std::move(writes), TicketKind::preset, name);
+        return accept_reconfigure(candidate, std::move(writes), TicketKind::preset, &identity);
+    if (eq_differs && bridge_.prepared_rate() != 0)
+        return accept_composite(candidate, std::move(writes), identity);
+    return accept_live(candidate, std::move(writes), TicketKind::preset, &identity);
 }
 
 RequestOutcome LiveController::accept_reconfigure(const ChainConfig& candidate, std::vector<Change> writes,
-                                                  TicketKind kind, const std::string& preset)
+                                                  TicketKind kind, const PresetIdentity* identity)
 {
     PendingReconfigure pending;
     pending.previous = desired_;
-    pending.previous_preset = backend::to_string(preset_);
+    pending.previous_identity = identity_;
+    pending.previous_loaded = loaded_;
     pending.started = Clock::now();
 
     Ticket& t = tickets_.create(kind);
     t.writes = std::move(writes);
-    t.preset = preset;
+    if (identity != nullptr)
+        label_ticket(t, *identity);
     t.accept_seq = next_seq();
     bridge_.note_accepted(t.accept_seq);
     pending.ticket = t.id;
@@ -251,10 +326,8 @@ RequestOutcome LiveController::accept_reconfigure(const ChainConfig& candidate, 
 
     desired_ = candidate;
     static_cast<void>(desired_.store(bridge_.chain()));
-    if (kind == TicketKind::preset)
-        preset_modified_ = false;
-    else
-        preset_modified_ = true;
+    if (identity != nullptr)
+        set_identity(*identity, candidate);
 
     // Pending EQ designs are covered by the prepare (their bands are in the
     // configuration); drop them so they are not published afterwards.
@@ -280,7 +353,6 @@ RequestOutcome LiveController::accept_eq(const ChainConfig& candidate, std::vect
 
     desired_ = candidate;
     static_cast<void>(bridge_.chain().equalizer().set_config(desired_.equalizer));
-    preset_modified_ = true;
 
     supersede_unpublished_eq(id);
     if (bridge_.prepared_rate() != 0) {
@@ -297,7 +369,7 @@ RequestOutcome LiveController::accept_eq(const ChainConfig& candidate, std::vect
 }
 
 RequestOutcome LiveController::accept_live(const ChainConfig& candidate, std::vector<Change> writes,
-                                           TicketKind kind, const std::string& preset)
+                                           TicketKind kind, const PresetIdentity* identity)
 {
     const bool prepared = bridge_.prepared_rate() != 0;
     std::vector<LiveUpdate> updates = prepared ? live_updates(candidate, writes)
@@ -330,15 +402,235 @@ RequestOutcome LiveController::accept_live(const ChainConfig& candidate, std::ve
 
     Ticket& t = tickets_.create(kind);
     t.writes = std::move(writes);
-    t.preset = preset;
+    if (identity != nullptr) {
+        label_ticket(t, *identity);
+        set_identity(*identity, candidate);
+    }
     t.accept_seq = last;
     t.confirm_seq = prepared ? last : 0;
-    preset_modified_ = kind != TicketKind::preset;
 
     RequestOutcome o;
     o.ok = true;
     o.ticket = t.id;
     return o;
+}
+
+RequestOutcome LiveController::accept_composite(const ChainConfig& candidate, std::vector<Change> writes,
+                                                const PresetIdentity& identity)
+{
+    Ticket& t = tickets_.create(TicketKind::preset);
+    t.writes = std::move(writes);
+    label_ticket(t, identity);
+    // accept_seq stays 0 until the batch is pushed: a prepare before that
+    // (a graph rate change) uses the old configuration and must not count
+    // as applying this preset.
+    const std::uint64_t id = t.id;
+    supersede_unpublished_eq(id);   // this preset sets the EQ
+    PendingComposite c;
+    c.ticket = id;
+    c.candidate = candidate;
+    c.identity = identity;
+    composite_ = std::move(c);
+    step_composite();
+    RequestOutcome o;
+    o.ok = true;
+    o.ticket = id;
+    return o;
+}
+
+void LiveController::step_composite()
+{
+    if (!composite_ || !eq_live_ || reconfigure_ || bridge_.prepared_rate() == 0)
+        return;
+    FirEqualizer& fir = bridge_.chain().equalizer();
+    if (!fir.is_prepared())
+        return;
+    PendingComposite& c = *composite_;
+    Ticket* t = tickets_.find(c.ticket);
+    if (t == nullptr || t->terminal()) {
+        drop_composite();
+        return;
+    }
+
+    // 1. Design on the worker (no audio change).
+    if (c.stage == PendingComposite::Stage::waiting && !eq_designing_job_ && designer_.idle()) {
+        EqDesigner::Job job;
+        job.job_id = next_job_id_++;
+        job.epoch = eq_epoch_;
+        job.config = c.candidate.equalizer;
+        job.config.tap_count = fir.prepared_taps();
+        job.sample_rate = bridge_.prepared_rate();
+        job.expected_taps = fir.prepared_taps();
+        if (designer_.submit(std::move(job))) {
+            c.job_id = next_job_id_ - 1;
+            c.stage = PendingComposite::Stage::designing;
+            eq_designing_job_ = c.job_id;
+        }
+        return;
+    }
+    if (c.stage != PendingComposite::Stage::ready)
+        return;
+
+    // 2. Slot, then one batch: the EQ switch and every live update.
+    if (c.slot < 0) {
+        const int s = fir.find_free_slot();
+        if (s >= 0 && fir.fill_slot(s, c.coefficients, c.candidate.equalizer)) {
+            c.slot = s;
+            c.coefficients.clear();
+            c.coefficients.shrink_to_fit();
+        }
+    }
+    if (c.slot < 0 || !fir.can_publish())
+        return;
+
+    const std::vector<LiveUpdate> updates = live_updates(c.candidate, t->writes);
+    std::vector<ControlCommand> cmds(1 + updates.size());
+    const ChainConfig previous = desired_;
+    desired_ = c.candidate;
+    static_cast<void>(desired_.store(bridge_.chain()));   // before pushing (§6)
+    const std::uint32_t generation = fir.publish_slot(c.slot);   // READY -> PUBLISHED
+    cmds[0].seq = next_seq();
+    cmds[0].update.target = LiveTarget::eq_switch;
+    cmds[0].update.v[0] = c.slot;
+    cmds[0].update.v[1] = generation;
+    for (std::size_t i = 0; i < updates.size(); ++i) {
+        cmds[1 + i].seq = next_seq();
+        cmds[1 + i].update = updates[i];
+    }
+    if (!push_with_compaction(cmds.data(), cmds.size())) {
+        fir.unpublish_slot(c.slot);   // PUBLISHED -> READY; retried next tick
+        desired_ = previous;
+        static_cast<void>(desired_.store(bridge_.chain()));
+        return;
+    }
+    t->accept_seq = cmds.back().seq;
+    t->confirm_seq = cmds.back().seq;
+    t->eq_slot = c.slot;
+    t->eq_generation = generation;
+    eq_effective_ = c.candidate.equalizer;
+    eq_published_ticket_ = c.ticket;
+    ++diag_.eq_publishes;
+    set_identity(c.identity, c.candidate);
+    composite_.reset();
+}
+
+void LiveController::drop_composite()
+{
+    if (!composite_)
+        return;
+    if (composite_->stage == PendingComposite::Stage::ready && composite_->slot >= 0)
+        bridge_.chain().equalizer().release_slot(composite_->slot);   // READY -> FREE
+    composite_.reset();   // a running design becomes stale
+}
+
+void LiveController::first_prepare_check()
+{
+    if (first_prepare_checked_)
+        return;
+    if (bridge_.prepared_rate() != 0) {
+        first_prepare_checked_ = true;
+        return;
+    }
+    const std::uint32_t rate = bridge_.observed_rate();
+    if (rate == 0)
+        return;
+    first_prepare_checked_ = true;
+    // Only the start-up configuration (no request has changed it yet).
+    if (tickets_.issued() != 0)
+        return;
+    const std::string why = check_config(desired_, rate);
+    if (why.empty())
+        return;
+    // Not valid at this graph rate (e.g. reverb damping >= 0.45 fs): start
+    // with neutral instead of preparing into silence.
+    dsp::EffectChain scratch;
+    if (!backend::apply_preset(scratch, backend::Preset::neutral))
+        return;
+    const ChainConfig neutral = ChainConfig::from(scratch);
+    const std::string what = identity_.source == PresetIdentity::Source::custom
+        ? "custom preset '" + identity_.name + "'"
+        : "preset " + identity_.name;
+    desired_ = neutral;
+    static_cast<void>(desired_.store(bridge_.chain()));
+    eq_effective_ = desired_.equalizer;
+    set_identity(PresetIdentity::factory("neutral"), neutral);
+    startup_.present = true;
+    startup_.loaded = "neutral";
+    startup_.error = what + " is not valid at " + std::to_string(rate) + " Hz (" + why
+        + "); started with neutral";
+}
+
+RequestOutcome LiveController::adopt_preset(PresetIdentity identity, const ChainConfig* parameters)
+{
+    if (shutting_down_)
+        return reject("shutting_down", "the engine is shutting down");
+    if (reconfigure_)
+        return reject("reconfigure_in_progress",
+                      "a reconfiguration is in progress; retry when it has finished");
+    if (composite_)
+        return reject("reconfigure_in_progress", "a preset is being applied; retry shortly");
+    if (identity.source != PresetIdentity::Source::custom || identity.id.empty())
+        return reject("bad_request", "only a custom preset can be adopted");
+    if (parameters != nullptr) {
+        const std::vector<ParamId> diff = differing_parameters(*parameters, desired_);
+        if (!diff.empty()) {
+            std::vector<std::string> names;
+            for (ParamId id : diff)
+                names.emplace_back(info(id).name);
+            return reject("conflict", "the configured values changed; they no longer match the saved preset",
+                          names);
+        }
+        set_identity(identity, desired_);
+    } else {
+        if (identity_.source != PresetIdentity::Source::custom || identity_.id != identity.id)
+            return reject("conflict", "preset " + identity.id + " is not the active preset");
+        identity_.name = identity.name;
+        identity_.revision = identity.revision;
+    }
+    RequestOutcome o;
+    o.ok = true;
+    return o;
+}
+
+RequestOutcome LiveController::detach_preset(const std::string& id, const std::string& reason)
+{
+    if (shutting_down_)
+        return reject("shutting_down", "the engine is shutting down");
+    if (reconfigure_)
+        return reject("reconfigure_in_progress",
+                      "a reconfiguration is in progress; retry when it has finished");
+    if (composite_)
+        return reject("reconfigure_in_progress", "a preset is being applied; retry shortly");
+    if (identity_.source == PresetIdentity::Source::unsaved && identity_.detached_id == id && !id.empty()) {
+        RequestOutcome o;   // already detached from it: idempotent
+        o.ok = true;
+        return o;
+    }
+    if (identity_.source != PresetIdentity::Source::custom || identity_.id != id)
+        return reject("conflict", "preset " + id + " is not the active preset");
+    PresetIdentity u;
+    u.source = PresetIdentity::Source::unsaved;
+    u.name = "unsaved";
+    u.detached_id = identity_.id;
+    u.detached_name = identity_.name;
+    u.detached_reason = reason;
+    identity_ = std::move(u);
+    RequestOutcome o;
+    o.ok = true;
+    return o;
+}
+
+void LiveController::check_active_preset(Clock::time_point now)
+{
+    if (!preset_dir_.valid() || identity_.source != PresetIdentity::Source::custom || composite_ || reconfigure_)
+        return;
+    if (now - last_preset_check_ < std::chrono::seconds(1))
+        return;
+    last_preset_check_ = now;
+    struct stat st {};
+    const std::string name = identity_.id + ".json";
+    if (::fstatat(preset_dir_.get(), name.c_str(), &st, AT_SYMLINK_NOFOLLOW) != 0 && errno == ENOENT)
+        static_cast<void>(detach_preset(identity_.id, "missing"));
 }
 
 bool LiveController::push_with_compaction(const ControlCommand* cmds, std::size_t n)
@@ -456,6 +748,7 @@ LiveController::TickReport LiveController::tick(Clock::time_point now)
         // fresh seq above anything the audio thread has confirmed, so its
         // acknowledgement is always observable as a step.
         bridge_.note_accepted(next_seq());
+        first_prepare_check();
         report.service = bridge_.service();
         if (report.service == ServiceResult::prepared) {
             after_prepare(bridge_.prepared_through_seq());
@@ -465,6 +758,7 @@ LiveController::TickReport LiveController::tick(Clock::time_point now)
         }
         step_reconfigure(now);
         step_eq();
+        step_composite();
     }
     if (reprepared_) {
         report.prepared = true;
@@ -498,9 +792,8 @@ void LiveController::step_reconfigure(Clock::time_point now)
         // earlier live change).
         desired_ = pr.previous;
         static_cast<void>(desired_.store(bridge_.chain()));
-        backend::Preset p{};
-        if (backend::parse_preset(pr.previous_preset.c_str(), p))
-            preset_ = p;
+        identity_ = pr.previous_identity;
+        loaded_ = pr.previous_loaded;
     });
 
     const auto elapsed_ms = [&] {
@@ -570,6 +863,13 @@ void LiveController::after_prepare(std::uint64_t prepared_through)
     eq_latest_.reset();
     eq_published_ticket_.reset();
     eq_effective_ = desired_.equalizer;
+    // A staged preset is designed again for the new preparation (its slot
+    // was reset; its old design is stale).
+    if (composite_) {
+        composite_->stage = PendingComposite::Stage::waiting;
+        composite_->slot = -1;
+        composite_->coefficients.clear();
+    }
 }
 
 void LiveController::supersede_unpublished_eq(std::uint64_t by_ticket)
@@ -598,9 +898,26 @@ void LiveController::step_eq()
         eq_designing_job_.reset();
         diag_.last_design_ms = r->design_ms;
         ++diag_.designs;
+        const bool for_composite = composite_ && composite_->stage == PendingComposite::Stage::designing
+            && composite_->job_id == r->job_id && r->epoch == eq_epoch_;
         const bool current = eq_latest_ && eq_latest_->stage == EqRequest::Stage::designing
             && eq_latest_->job_id == r->job_id && r->epoch == eq_epoch_;
-        if (!current) {
+        if (for_composite) {
+            if (!r->ok) {
+                ++diag_.design_failures;
+                // Nothing was published or stored: the whole preset is
+                // rejected and every value stays as it was.
+                if (Ticket* t = tickets_.find(composite_->ticket); t != nullptr && !t->terminal()) {
+                    t->error_code = "design_failed";
+                    t->error_message = r->error + "; the preset was not applied (nothing changed)";
+                    finish(*t, TicketState::rejected, Clock::now());
+                }
+                composite_.reset();
+            } else {
+                composite_->coefficients = std::move(r->coefficients);
+                composite_->stage = PendingComposite::Stage::ready;
+            }
+        } else if (!current) {
             ++diag_.stale_designs;   // superseded or older epoch: discard (ticket already terminal)
         } else if (!r->ok) {
             ++diag_.design_failures;
@@ -753,8 +1070,15 @@ void LiveController::cancel_all(const char* reason, bool values_remain, std::uin
             return;
         t.reason = reason;
         t.values_remain_configured = values_remain;
+        if (composite_ && composite_->ticket == t.id)
+            t.values_remain_configured = false;   // a staged preset was never configured
         finish(t, TicketState::cancelled, now);
     });
+    if (composite_) {
+        const Ticket* t = tickets_.find(composite_->ticket);
+        if (t == nullptr || t->terminal())
+            drop_composite();
+    }
     if (std::string(reason) != "engine_not_ready")
         return;
     // The open requests stay in the configuration and are used at the next
@@ -773,6 +1097,7 @@ void LiveController::shutdown()
     eq_designing_job_.reset();
     reconfigure_.reset();
     cancel_all("shutting_down", false);
+    composite_.reset();
 }
 
 } // namespace ciayn::control

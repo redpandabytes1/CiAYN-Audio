@@ -65,7 +65,10 @@ private:
 
 class ControlHost {
 public:
-    ControlHost(pw_loop* loop, backend::StereoBridge& bridge, backend::Preset preset, const char* mode,
+    // `identity`: what the chain already holds (M17); `startup`: how it was
+    // chosen; `preset_dir`: for the deleted-preset self-check (optional).
+    ControlHost(pw_loop* loop, backend::StereoBridge& bridge, control::PresetIdentity identity,
+                control::StartupReport startup, control::Fd preset_dir, const char* mode,
                 control::ControlEndpoint endpoint, std::string path);
     ~ControlHost();
     ControlHost(const ControlHost&) = delete;

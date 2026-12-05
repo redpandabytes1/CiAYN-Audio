@@ -85,7 +85,7 @@ def test_install_uninstall(cr):
         unit = open(paths.unit).read()
         check(os.access(paths.binary, os.X_OK) and open(paths.binary, "rb").read() == open(binary, "rb").read(),
               "install copies the binary (executable)")
-        check(f"ExecStart={paths.binary} --smart --preset demo" in unit
+        check(f"ExecStart={paths.binary} --smart --preset demo --preset-dir {paths.presets}" in unit
               and "Restart=on-failure" in unit and "PartOf=pipewire.service" in unit
               and "WantedBy=pipewire.service" in unit,
               "unit file runs --smart with the preset, restarts on failure, follows PipeWire")
@@ -465,7 +465,7 @@ def test_restart_and_preset_info(cr):
             starts = [c for c in calls if c and c[0] == "systemd-run"]
             check(rc == 0 and len(stops) == 1 and len(starts) == 1
                   and calls.index(stops[0]) < calls.index(starts[0])
-                  and starts[0][-2:] == ["--preset", "demo"],
+                  and starts[0][-4:] == ["--preset", "demo", "--preset-dir", paths.presets],
                   "restart --preset demo: stops the transient unit, waits for CiAYN to go, "
                   "starts it with the new preset")
             calls.clear()
@@ -511,6 +511,58 @@ def test_restart_and_preset_info(cr):
               "preset-info --values: passed through as one argument; absent when not given")
 
 
+def test_presets_m17(cr):
+    import argparse
+    with tempfile.TemporaryDirectory() as tmp:
+        home = os.path.join(tmp, "home")
+        paths = cr.Paths(home)
+        check(paths.presets == os.path.join(home, ".config", "CiAYN", "presets"),
+              "preset directory: <config>/CiAYN/presets")
+        binary = make_binary(tmp)
+        quiet(cr.install, paths, binary)
+        unit = open(paths.unit).read()
+        check(f"--smart --preset startup --preset-dir {paths.presets}\n" in unit,
+              "install default: ExecStart reads the startup selection of the absolute preset directory")
+        cid = "custom:" + "ab" * 16
+        quiet(cr.install, paths, binary, cid, preset_dir="/srv/my presets/100%")
+        unit = open(paths.unit).read()
+        check(f'--preset {cid} --preset-dir "/srv/my presets/100%%"' in unit,
+              "install custom:<id> with an unusual directory: quoted, % escaped")
+        quiet(cr.uninstall, paths)
+
+        good = all(cr.preset_choice(v) == v for v in ("neutral", "demo", "startup", cid))
+        bad = 0
+        for v in ("custom:", "custom:../x", "custom:" + "AB" * 16, "loud", "Demo"):
+            try:
+                cr.preset_choice(v)
+            except argparse.ArgumentTypeError:
+                bad += 1
+        check(good and bad == 5, "preset values: neutral, demo, startup, custom:<32 hex> only")
+
+        calls = []
+        saved = (cr.active, cr.pw_dump, cr.run)
+        try:
+            cr.run = lambda cmd, check=False: calls.append(cmd) or \
+                type("R", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+            cr.active = lambda unit: False
+            cr.pw_dump = lambda: [n for n in base_graph() if n["id"] not in (20, 21)]
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                rc = cr.main(["--binary", binary, "enable"])
+                rc2 = cr.main(["--binary", binary, "enable", "--preset", cid, "--preset-dir", "/tmp/p"])
+                rc3 = cr.main(["--binary", binary, "enable", "--preset-dir", "relative"])
+        except SystemExit as e:
+            rc3 = e.code
+        finally:
+            cr.active, cr.pw_dump, cr.run = saved
+        starts = [c for c in calls if c and c[0] == "systemd-run"]
+        check(rc == 0 and len(starts) >= 1
+              and starts[0][-4:] == ["--preset", "startup", "--preset-dir", cr.Paths().presets],
+              "enable default: --preset startup --preset-dir <absolute default directory>")
+        check(rc2 == 0 and len(starts) == 2 and starts[1][-4:] == ["--preset", cid, "--preset-dir", "/tmp/p"],
+              "enable --preset custom:<id> --preset-dir DIR passed through")
+        check(rc3 == 2 and len(starts) == 2, "enable with a relative --preset-dir: usage error, nothing started")
+
+
 def test_cli(cr):
     with tempfile.TemporaryDirectory() as tmp:
         home = os.path.join(tmp, "home")
@@ -545,6 +597,7 @@ def main():
     test_status_details(cr)
     test_status_unavailable(cr)
     test_restart_and_preset_info(cr)
+    test_presets_m17(cr)
     test_cli(cr)
     if FAILURES:
         print(f"\n{len(FAILURES)} ciayn-routing test(s) failed.")

@@ -3,7 +3,8 @@
 // driven by a simulated audio thread instead of PipeWire. Used by
 // tests/tools/ciayn_ctl_test.py and for development without a sound server.
 //
-//   ciayn-control-sim --socket /abs/dir/name.sock [--preset neutral|demo]
+//   ciayn-control-sim --socket /abs/dir/name.sock [--preset neutral|demo|startup|custom:ID]
+//                     [--preset-dir DIR]
 //                     [--rate 48000] [--quantum 256] [--suspended]
 //                     [--no-eq-worker]
 //
@@ -23,6 +24,7 @@
 #include <ciayn/control/live_controller.hpp>
 #include <ciayn/control/protocol.hpp>
 #include <ciayn/control/secure_dir.hpp>
+#include <ciayn/presets/startup.hpp>
 
 #include <atomic>
 #include <chrono>
@@ -40,7 +42,6 @@ namespace {
 
 using namespace ciayn::control;
 using ciayn::backend::PortBuffer;
-using ciayn::backend::Preset;
 using ciayn::backend::StereoBridge;
 
 volatile std::sig_atomic_t g_stop = 0;
@@ -96,7 +97,8 @@ struct SimAudio {
 
 int usage()
 {
-    std::cerr << "usage: ciayn-control-sim --socket /abs/dir/name.sock [--preset neutral|demo] "
+    std::cerr << "usage: ciayn-control-sim --socket /abs/dir/name.sock "
+                 "[--preset neutral|demo|startup|custom:ID] [--preset-dir /abs/dir] "
                  "[--rate N] [--quantum N] [--suspended] [--no-eq-worker]\n";
     return 2;
 }
@@ -106,7 +108,8 @@ int usage()
 int main(int argc, char** argv)
 {
     std::string socket_path;
-    Preset preset = Preset::neutral;
+    std::string preset_request = "neutral";
+    std::string preset_dir;
     std::uint32_t rate = 48000;
     std::uint32_t quantum = 256;
     bool start_suspended = false;
@@ -121,8 +124,14 @@ int main(int argc, char** argv)
             socket_path = v;
         } else if (a == "--preset") {
             const char* v = next();
-            if (v == nullptr || !ciayn::backend::parse_preset(v, preset))
+            if (v == nullptr || !ciayn::presets::valid_preset_request(v))
                 return usage();
+            preset_request = v;
+        } else if (a == "--preset-dir") {
+            const char* v = next();
+            if (v == nullptr || v[0] != '/')
+                return usage();
+            preset_dir = v;
         } else if (a == "--rate") {
             const char* v = next();
             if (v == nullptr || (rate = static_cast<std::uint32_t>(std::strtoul(v, nullptr, 10))) == 0)
@@ -159,15 +168,23 @@ int main(int argc, char** argv)
     sigaction(SIGTERM, &sa, nullptr);
     std::signal(SIGPIPE, SIG_IGN);
 
+    // Start-up configuration (M17): like the engine with --smart, a preset
+    // that cannot be loaded falls back to neutral (reported in get_status).
+    ciayn::presets::StartupLoad start = ciayn::presets::load_startup(preset_request, preset_dir);
+    if (start.failed())
+        std::cerr << "ciayn-control-sim: startup preset '" << preset_request
+                  << "' could not be loaded: " << start.report.error << "; starting with neutral\n";
     StereoBridge bridge;
-    if (!ciayn::backend::apply_preset(bridge.chain(), preset)) {
-        std::cerr << "ciayn-control-sim: preset rejected\n";
+    if (const char* stage = start.config.store(bridge.chain()); stage != nullptr) {
+        std::cerr << "ciayn-control-sim: preset rejected (" << stage << ")\n";
         return 1;
     }
     ControllerOptions copt;
     copt.mode = "simulator";
     copt.inject_worker_start_failure = no_worker;
-    LiveController controller(bridge, preset, copt);
+    LiveController controller(bridge, start.identity, copt);
+    controller.set_startup_report(start.report);
+    controller.set_preset_dir(std::move(start.preset_dir));
 
     SimAudio audio(bridge);
     audio.rate = rate;

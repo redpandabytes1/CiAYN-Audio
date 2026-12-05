@@ -15,7 +15,15 @@ Commands
                               usual; equalizer.bands as JSON or as the short
                               form "FREQ:GAIN:BW[,FREQ:GAIN:BW...]" ("" = flat).
                               EQ parameters must be set on their own.
-  preset NAME                 Load a preset (neutral, demo).
+  preset NAME                 Load a preset: neutral, demo, or custom:ID|NAME
+                              (a saved user preset, read with ciayn-presets
+                              and sent as one complete configuration).
+  save-as NAME                Save the engine's current values as a new user
+                              preset (ciayn-presets save) and make it the
+                              engine's active preset (adopt_preset).
+  delete ID|NAME              Delete a user preset (ciayn-presets delete); if
+                              the engine is running it, the running sound is
+                              kept as an unsaved configuration (detach_preset).
   ticket N                    State of an earlier request.
   raw JSON                    Send one request object as-is (adds "v" and "id").
 
@@ -26,10 +34,16 @@ Options
   --wait [SECONDS]            For set / preset: poll the ticket until it is
                               terminal (default 10 s).
   --json                      Print the raw JSON response.
+  --description TEXT          save-as: preset description.
+  --startup-replacement SEL   delete: the new startup preset when deleting the
+                              startup preset (neutral, demo, custom:ID).
+  --preset-dir DIR            Preset directory for ciayn-presets.
+  --presets-tool PATH         ciayn-presets to use (default: next to the
+                              installed engine, else the build).
 
 Exit status
   0  ok (with --wait: the ticket was applied)
-  1  the engine refused the request (error code printed)
+  1  the engine or ciayn-presets refused the request (error printed)
   2  usage error
   3  engine not running / control socket unavailable
   4  with --wait: the ticket ended superseded, rejected or cancelled, or the
@@ -39,8 +53,11 @@ Exit status
 import json
 import os
 import socket
+import subprocess
 import sys
 import time
+
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 
 EXIT_OK, EXIT_REFUSED, EXIT_USAGE, EXIT_UNAVAILABLE, EXIT_NOT_APPLIED = 0, 1, 2, 3, 4
 
@@ -175,9 +192,25 @@ def describe_ticket(t):
     return head
 
 
-def print_status(r):
+def preset_label(r):
+    """'Name (custom ID, rev N)', 'unsaved (was 'X', deleted)' or the factory name."""
     modified = " (modified)" if r.get("preset_modified") else ""
-    print(f"state:      {r['state']}  (mode {r['mode']}, preset {r['preset']}{modified})")
+    src = r.get("preset_source", "factory")
+    if src == "custom":
+        return f"'{r['preset']}' (custom {r['preset_id']}, rev {r['preset_revision']}){modified}"
+    if src == "unsaved":
+        d = r.get("detached_from")
+        was = f", was '{d['name']}' ({d['reason']})" if d else ""
+        return f"unsaved configuration{was}"
+    return f"{r['preset']}{modified}"
+
+
+def print_status(r):
+    print(f"state:      {r['state']}  (mode {r['mode']}, preset {preset_label(r)})")
+    st = r.get("startup")
+    if st:
+        err = f"; error: {st['error']}" if st.get("error") else ""
+        print(f"startup:    requested {st['requested']}, loaded {st['loaded']}{err}")
     if r.get("instance_id"):
         print(f"instance:   {r['instance_id']}")
     print(f"rate:       {r['sample_rate']} Hz (observed {r['observed_rate']})")
@@ -199,7 +232,7 @@ def print_status(r):
 
 
 def print_params(r):
-    print(f"preset: {r['preset']}{' (modified)' if r.get('preset_modified') else ''}")
+    print(f"preset: {preset_label(r)}")
     for p in r["parameters"]:
         rng = f"[{p['min']:g}, {p['max']:g}]" if "min" in p else f"<= {p['max_bands']} bands"
         if "step" in p:
@@ -226,9 +259,43 @@ def wait_ticket(client, ticket, timeout):
         time.sleep(0.05)
 
 
+def presets_tool(explicit):
+    if explicit:
+        return explicit
+    installed = os.path.expanduser("~/.local/lib/ciayn-audio/ciayn-presets")
+    if os.access(installed, os.X_OK):
+        return installed
+    return os.path.join(os.path.dirname(SCRIPT_DIR), "build", "bin", "ciayn-presets")
+
+
+def run_presets(tool, preset_dir, *args):
+    """Runs ciayn-presets --json; returns (exit code, parsed output or None, stderr)."""
+    cmd = [tool, "--json"] + (["--preset-dir", preset_dir] if preset_dir else []) + list(args)
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+    except OSError as e:
+        raise Unavailable(f"cannot run {tool}: {e}")
+    try:
+        out = json.loads(p.stdout) if p.stdout.strip() else None
+    except json.JSONDecodeError:
+        out = None
+    return p.returncode, out, p.stderr.strip()
+
+
+def presets_error(out, err):
+    if out and not out.get("ok"):
+        e = out.get("error", {})
+        return f"[{e.get('code')}] {e.get('message')}"
+    return err or "ciayn-presets failed"
+
+
 def main(argv):
     path = default_socket()
     allow = False
+    description = None
+    replacement = None
+    preset_dir = None
+    tool_path = None
     wait = None
     as_json = False
     args = []
@@ -253,6 +320,20 @@ def main(argv):
                     pass
         elif a == "--json":
             as_json = True
+        elif a in ("--description", "--startup-replacement", "--preset-dir", "--presets-tool"):
+            if i + 1 >= len(argv):
+                raise Usage(f"{a} needs a value")
+            v = argv[i + 1]
+            if a == "--description":
+                description = v
+            elif a == "--startup-replacement":
+                replacement = v
+            elif a == "--preset-dir":
+                preset_dir = v
+            else:
+                tool_path = v
+            i += 2
+            continue
         elif a in ("-h", "--help"):
             print(__doc__)
             return EXIT_OK
@@ -296,9 +377,75 @@ def main(argv):
             raise Usage("set: expected PARAM=VALUE ...")
         changes = [parse_change(a) for a in rest]
         r = conn().request("set_parameters", changes=changes, allow_reconfigure=allow)
+    elif cmd == "preset" and len(rest) == 1 and rest[0].startswith("custom:"):
+        key = rest[0][len("custom:"):]
+        if not key:
+            raise Usage("preset custom:ID|NAME")
+        rc, out, err = run_presets(presets_tool(tool_path), preset_dir, "show", key)
+        if rc != 0 or not out or out.get("kind") != "custom":
+            print(f"ciayn-ctl: {presets_error(out, err)}", file=sys.stderr)
+            return EXIT_REFUSED
+        label = {"source": "custom", "id": out["id"], "name": out["name"], "revision": out["revision"]}
+        r = conn().request("load_config", parameters=out["parameters"], label=label, allow_reconfigure=allow)
     elif cmd == "preset":
         need(1)
         r = conn().request("load_preset", preset=rest[0], allow_reconfigure=allow)
+    elif cmd == "save-as":
+        need(1)
+        g = conn().request("get_parameters")
+        if not g.get("ok"):
+            r = g
+        else:
+            values = {p["id"]: p["value"] for p in g["result"]["parameters"] if p.get("class") != "read_only"}
+            if any(p["state"] == "pending" for p in g["result"]["parameters"]):
+                print("ciayn-ctl: a change is still pending; retry when it has been applied", file=sys.stderr)
+                return EXIT_REFUSED
+            rate = conn().request("get_status").get("result", {}).get("sample_rate") or 0
+            extra = ["--description", description] if description is not None else []
+            if rate:
+                extra += ["--rate", str(rate)]
+            rc, out, err = run_presets(presets_tool(tool_path), preset_dir, "save", "--name", rest[0],
+                                       "--values", json.dumps(values), *extra)
+            if rc != 0 or not out:
+                print(f"ciayn-ctl: {presets_error(out, err)}", file=sys.stderr)
+                return EXIT_REFUSED
+            label = {"source": "custom", "id": out["id"], "name": out["name"], "revision": out["revision"]}
+            r = conn().request("adopt_preset", label=label, parameters=values)
+            if not r.get("ok") and r.get("error", {}).get("code") == "conflict":
+                print(f"Saved '{out['name']}' ({out['id']}); the engine's values changed meanwhile, so it "
+                      f"is shown as modified.")
+                return EXIT_OK
+            if r.get("ok") and not as_json:
+                print(f"Saved '{out['name']}' ({out['id']}); now the active preset.")
+                return EXIT_OK
+    elif cmd == "delete":
+        need(1)
+        tool = presets_tool(tool_path)
+        rc, out, err = run_presets(tool, preset_dir, "show", rest[0])
+        if rc != 0 or not out or out.get("kind") != "custom":
+            print(f"ciayn-ctl: {presets_error(out, err)}", file=sys.stderr)
+            return EXIT_REFUSED
+        pid, name = out["id"], out["name"]
+        extra = ["--startup-replacement", replacement] if replacement else []
+        rc, out, err = run_presets(tool, preset_dir, "delete", pid, *extra)
+        if rc != 0 or not out:
+            print(f"ciayn-ctl: {presets_error(out, err)}", file=sys.stderr)
+            return EXIT_REFUSED
+        msg = f"Deleted '{name}' ({pid})" + (f"; startup preset is now {out['startup']}"
+                                             if out.get("startup_changed") else "")
+        try:
+            st = conn().request("get_status").get("result", {})
+        except Unavailable:
+            print(msg + "; the engine is not running.")
+            return EXIT_OK
+        if st.get("preset_id") != pid:
+            print(msg + ".")
+            return EXIT_OK
+        # The engine runs it: keep the sound, drop the deleted identity.
+        r = conn().request("detach_preset", preset_id=pid)
+        if r.get("ok") and not as_json:
+            print(msg + "; the running sound is kept as an unsaved configuration.")
+            return EXIT_OK
     elif cmd == "ticket":
         need(1)
         try:

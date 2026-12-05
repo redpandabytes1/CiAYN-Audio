@@ -93,7 +93,7 @@ ScrollView {
                     text: CiaynController.busy ? CiaynController.operation
                         : !root.connected ? qsTr("Routing control needs PipeWire.")
                         : CiaynController.bypassed ? qsTr("CiAYN is running but bypassed: applications play directly to the output.")
-                        : root.running ? qsTr("Applications without a fixed output are processed by CiAYN (%1 preset).").arg(CiaynController.runningPreset)
+                        : root.running ? qsTr("Applications without a fixed output are processed by CiAYN (preset: %1).").arg(EngineControl.connected ? EngineControl.presetText : PresetManager.displayName(CiaynController.runningPreset))
                         : qsTr("Routing is off. Enabling starts a temporary routing service until you stop it or log out.")
                 }
                 Label {
@@ -231,7 +231,8 @@ ScrollView {
                 ValueRow {
                     label: qsTr("Preset")
                     value: EngineControl.connected ? EngineControl.presetText
-                           : root.running ? CiaynController.runningPreset : qsTr("%1 (next start)").arg(CiaynController.selectedPreset)
+                           : root.running ? PresetManager.displayName(CiaynController.runningPreset)
+                           : qsTr("%1 (next start)").arg(PresetManager.startupName)
                 }
 
                 SectionHeader { text: qsTr("Live control") }
@@ -271,74 +272,9 @@ ScrollView {
             }
         }
 
-        // ------------------------------------------------------------ presets
-        Card {
-            title: qsTr("Preset")
-            subtitle: EngineControl.connected
-                      ? qsTr("Loaded into the running engine without a restart (a confirmation is asked if it needs a short reconfiguration). Live changes are not saved.")
-                      : qsTr("Presets are applied when CiAYN starts. Changing it while routing runs restarts routing after you confirm.")
-            Layout.fillWidth: true
-
-            RowLayout {
-                Layout.fillWidth: true
-                spacing: Theme.s3
-                Repeater {
-                    model: [
-                        { name: "neutral", title: qsTr("Neutral"),
-                          text: qsTr("Transparent: flat FIR, clarity, surround and reverb off; limiter at −1 dBFS.") },
-                        { name: "demo", title: qsTr("Demo"),
-                          text: qsTr("Moderate settings that activate all five effects.") }
-                    ]
-                    delegate: AbstractButton {
-                        id: tile
-                        required property var modelData
-                        readonly property bool isRunning: root.running && CiaynController.runningPreset === modelData.name
-                        readonly property bool isShown: CiaynController.displayedPreset === modelData.name
-                        objectName: "preset_" + modelData.name
-                        Layout.fillWidth: true
-                        implicitHeight: tileCol.implicitHeight + 2 * Theme.s3
-                        enabled: !CiaynController.busy
-                        focusPolicy: Qt.StrongFocus
-                        Accessible.name: qsTr("%1 preset").arg(modelData.title)
-                        onClicked: CiaynController.requestPreset(modelData.name)
-                        background: Rectangle {
-                            radius: Theme.radius
-                            color: tile.isShown ? Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.10) : Theme.surfaceSunken
-                            border.width: tile.visualFocus ? 2 : 1
-                            border.color: tile.visualFocus ? Theme.text : tile.isShown ? Theme.accent : Theme.border
-                        }
-                        contentItem: ColumnLayout {
-                            id: tileCol
-                            spacing: 4
-                            RowLayout {
-                                Label {
-                                    text: tile.modelData.title
-                                    color: Theme.text
-                                    font.pixelSize: Theme.fontValue
-                                    font.weight: Font.DemiBold
-                                    Layout.fillWidth: true
-                                }
-                                StatusPill {
-                                    visible: tile.isRunning || (!root.running && tile.isShown)
-                                             || CiaynController.pendingPreset === tile.modelData.name
-                                    text: tile.isRunning ? (EngineControl.connected && EngineControl.presetModified
-                                                            ? qsTr("running (modified)") : qsTr("running"))
-                                        : CiaynController.pendingPreset === tile.modelData.name ? qsTr("confirm…")
-                                        : qsTr("next start")
-                                    kind: tile.isRunning ? "ok" : "info"
-                                }
-                            }
-                            Label {
-                                text: tile.modelData.text
-                                color: Theme.textMuted
-                                font.pixelSize: Theme.fontLabel
-                                wrapMode: Text.WordWrap
-                                Layout.fillWidth: true
-                            }
-                        }
-                    }
-                }
-            }
+        // ------------------------------------------------------------ presets (M17)
+        PresetList {
+            objectName: "presetList"
         }
 
         // ------------------------------------------------------------ effects
@@ -346,7 +282,8 @@ ScrollView {
             Layout.fillWidth: true
             spacing: Theme.s2
             SectionHeader {
-                text: qsTr("Signal chain · %1 preset%2").arg(CiaynController.displayedPreset)
+                text: qsTr("Signal chain · %1%2").arg(EngineControl.connected && root.running ? EngineControl.presetText
+                                                      : PresetManager.displayName(CiaynController.displayedPreset))
                       .arg(root.running ? "" : qsTr(" (not running)"))
             }
             Label {

@@ -15,6 +15,7 @@
 // autoconnect, so it never becomes a default sink.
 
 #include <ciayn/backend/stereo_bridge.hpp>
+#include <ciayn/presets/startup.hpp>
 
 #include "control_host.hpp"
 #include "instance_lock.hpp"
@@ -41,7 +42,6 @@ namespace {
 
 using ciayn::backend::CallbackStatus;
 using ciayn::backend::PortBuffer;
-using ciayn::backend::Preset;
 using ciayn::backend::ServiceResult;
 using ciayn::backend::StereoBridge;
 
@@ -58,7 +58,6 @@ struct App {
     Port* out_right{nullptr};
 
     StereoBridge* bridge{nullptr};
-    Preset preset{Preset::neutral};
 
     // Main-loop only.
     bool had_error{false};
@@ -308,13 +307,21 @@ void print_counters(const StereoBridge& bridge)
 
 void print_usage(const char* program)
 {
-    std::printf("Usage: %s [--preset neutral|demo] [--smart [--smart-target JSON]]\n"
-                "          [--control-socket PATH|none]\n"
+    std::printf("Usage: %s [--preset neutral|demo|startup|custom:ID] [--preset-dir DIR]\n"
+                "          [--smart [--smart-target JSON]] [--control-socket PATH|none]\n"
                 "\n"
                 "  --preset neutral  Transparent processing: flat FIR (511-sample delay at\n"
                 "                    1023 taps), clarity/surround/reverb off, limiter at\n"
                 "                    -1 dBFS. This is the default.\n"
                 "  --preset demo     Moderate settings that activate all five effects.\n"
+                "  --preset startup  The startup selection of the preset directory\n"
+                "                    (startup.json; neutral when there is none).\n"
+                "  --preset custom:ID\n"
+                "                    A saved user preset (see tools/ciayn-presets). With\n"
+                "                    --smart, a preset that cannot be loaded falls back to\n"
+                "                    neutral (reported in get_status); without, exit 2.\n"
+                "  --preset-dir DIR  Absolute preset directory. Default:\n"
+                "                    $XDG_CONFIG_HOME/CiAYN/presets (~/.config/CiAYN/presets).\n"
                 "  --smart           Run as a WirePlumber smart filter (system-wide routing):\n"
                 "                    applications without an explicit target are processed\n"
                 "                    and sent to the default output. Without --smart, the\n"
@@ -341,6 +348,8 @@ int main(int argc, char* argv[])
     std::setvbuf(stdout, nullptr, _IOLBF, 0);
 
     App app;
+    std::string preset_request = "neutral";
+    std::string preset_dir;
     bool smart = false;
     const char* smart_target = nullptr;
     ciayn::app::ControlOption control_option;
@@ -373,8 +382,12 @@ int main(int argc, char* argv[])
             return 0;
         }
         if (std::strcmp(argv[i], "--preset") == 0 && i + 1 < argc
-            && ciayn::backend::parse_preset(argv[i + 1], app.preset)) {
-            ++i;
+            && ciayn::presets::valid_preset_request(argv[i + 1])) {
+            preset_request = argv[++i];
+            continue;
+        }
+        if (std::strcmp(argv[i], "--preset-dir") == 0 && i + 1 < argc && argv[i + 1][0] == '/') {
+            preset_dir = argv[++i];
             continue;
         }
         std::fprintf(stderr, "Invalid argument: %s\n\n", argv[i]);
@@ -386,6 +399,18 @@ int main(int argc, char* argv[])
         std::fprintf(stderr, "--smart-target requires --smart\n\n");
         print_usage(argv[0]);
         return 2;
+    }
+
+    // Start-up configuration (M17), resolved before any audio exists.
+    ciayn::presets::StartupLoad start = ciayn::presets::load_startup(preset_request, preset_dir);
+    if (start.failed()) {
+        if (!smart && preset_request.rfind("custom:", 0) == 0) {
+            std::fprintf(stderr, "[CiAYN] Preset %s cannot be loaded: %s\n", preset_request.c_str(),
+                         start.report.error.c_str());
+            return 2;
+        }
+        std::fprintf(stderr, "[CiAYN] Startup preset '%s' could not be loaded: %s. Starting with neutral.\n",
+                     preset_request.c_str(), start.report.error.c_str());
     }
 
     if (smart) {
@@ -412,7 +437,7 @@ int main(int argc, char* argv[])
         if (const int rc = ciayn::app::open_control_endpoint(control_option, endpoint, control_path); rc != 0)
             return rc;
         pw_init(&argc, &argv);
-        const int status = ciayn::app::run_smart_filter(app.preset, smart_target, std::move(endpoint),
+        const int status = ciayn::app::run_smart_filter(std::move(start), smart_target, std::move(endpoint),
                                                         std::move(control_path));
         pw_deinit();
         return status;
@@ -426,11 +451,11 @@ int main(int argc, char* argv[])
     // All DSP memory is allocated here, before any audio callback.
     StereoBridge bridge;
     app.bridge = &bridge;
-    if (!ciayn::backend::apply_preset(bridge.chain(), app.preset)) {
-        std::fprintf(stderr, "[CiAYN] Preset '%s' was rejected.\n",
-                     ciayn::backend::to_string(app.preset));
+    if (const char* stage = start.config.store(bridge.chain()); stage != nullptr) {
+        std::fprintf(stderr, "[CiAYN] Preset '%s' was rejected (%s).\n", start.identity.name.c_str(), stage);
         return 1;
     }
+    const std::string preset_text = ciayn::presets::describe_start(start);
 
     pw_init(&argc, &argv);
 
@@ -489,7 +514,8 @@ int main(int argc, char* argv[])
 
     std::optional<ciayn::app::ControlHost> control;
     if (endpoint.is_open()) {
-        control.emplace(loop, bridge, app.preset, "manual", std::move(endpoint), control_path);
+        control.emplace(loop, bridge, start.identity, start.report, std::move(start.preset_dir), "manual",
+                        std::move(endpoint), control_path);
         app.control = &*control;
     }
 
@@ -500,7 +526,7 @@ int main(int argc, char* argv[])
                 "  preset:  %s\n"
                 "  routing: manual only (pw-link); not a default sink\n"
                 "Press Ctrl+C to stop.\n",
-                ciayn::backend::to_string(app.preset));
+                preset_text.c_str());
 
     pw_main_loop_run(app.loop);
 

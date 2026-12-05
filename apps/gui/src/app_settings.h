@@ -53,6 +53,9 @@ public:
     void setCompact(bool compact);
     QString preferredPreset() const;   // preset used by the next "Enable"
     void setPreferredPreset(const QString& preset);
+    // M17: the stored preference ("" if none), removed from the settings
+    // (it is migrated once into the preset store's startup selection).
+    QString takeStoredPreferredPreset();
     QRect windowGeometry() const;   // invalid rect = no saved geometry
     void setWindowGeometry(const QRect& rect);
     bool windowMaximized() const;

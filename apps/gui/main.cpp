@@ -21,6 +21,12 @@
 //                     default: the one `ciayn-routing status` reports) (M16)
 //   --self-test-controls, --self-test-live-controls
 //                     live-control self-tests (see controls_self_test.h)
+//   --preset-dir DIR  user preset directory ($CIAYN_PRESET_DIR; default:
+//                     $XDG_CONFIG_HOME/CiAYN/presets). Self-tests use a
+//                     temporary directory unless one is given. (M17)
+//   --self-test-presets
+//                     the preset workflow through the real UI against
+//                     ciayn-control-sim (see controls_self_test.h)
 //   --self-test-routing
 //                     live test: press Enable, Bypass, Resume and Stop in the
 //                     real UI, waiting for each state. Refuses to run unless
@@ -30,6 +36,7 @@
 #include "src/app_settings.h"
 #include "src/ciayn_controller.h"
 #include "src/engine_control.h"
+#include "src/preset_manager.h"
 #include "controls_self_test.h"
 
 #include <QCommandLineParser>
@@ -69,6 +76,7 @@ namespace {
 using ciayn::gui::AppSettings;
 using ciayn::gui::CiaynController;
 using ciayn::gui::EngineControl;
+using ciayn::gui::PresetManager;
 
 QString firstExecutable(const QStringList& candidates)
 {
@@ -355,8 +363,14 @@ int main(int argc, char* argv[])
     const QCommandLineOption routingTestOpt(
         QStringLiteral("self-test-routing"),
         QStringLiteral("Live Enable/Bypass/Stop test (needs CIAYN_GUI_TEST_TARGET_SINK=ciayn-test-*)."));
+    const QCommandLineOption presetDirOpt(QStringLiteral("preset-dir"),
+                                          QStringLiteral("User preset directory (default: $XDG_CONFIG_HOME/CiAYN/presets)."),
+                                          QStringLiteral("dir"));
+    const QCommandLineOption presetsTestOpt(
+        QStringLiteral("self-test-presets"),
+        QStringLiteral("Drive the preset workflow against ciayn-control-sim (pass the simulator's --preset-dir)."));
     parser.addOptions({helperOpt, binaryOpt, settingsOpt, selfTestOpt, screenshotsOpt, controlSocketOpt,
-                       controlsTestOpt, liveControlsTestOpt, routingTestOpt});
+                       controlsTestOpt, liveControlsTestOpt, routingTestOpt, presetDirOpt, presetsTestOpt});
     parser.process(app);
 
     const QString appDir = QCoreApplication::applicationDirPath();
@@ -376,7 +390,8 @@ int main(int argc, char* argv[])
     const bool routingTest = parser.isSet(routingTestOpt);
     const bool controlsTest = parser.isSet(controlsTestOpt);
     const bool liveControlsTest = parser.isSet(liveControlsTestOpt);
-    const bool selfTest = parser.isSet(selfTestOpt) || routingTest || controlsTest || liveControlsTest;
+    const bool presetsTest = parser.isSet(presetsTestOpt);
+    const bool selfTest = parser.isSet(selfTestOpt) || routingTest || controlsTest || liveControlsTest || presetsTest;
     if ((routingTest || liveControlsTest)
         && !qEnvironmentVariable("CIAYN_GUI_TEST_TARGET_SINK").startsWith(QStringLiteral("ciayn-test-"))) {
         std::fprintf(stderr, "--self-test-routing / --self-test-live-controls need "
@@ -392,12 +407,42 @@ int main(int argc, char* argv[])
     AppSettings& settings = *settingsOwner;
     AppSettings::setInstance(&settings);
 
+    // User presets (M17). Self-tests never touch the user's presets.
+    QTemporaryDir tempPresets;
+    const QString presetDir = parser.isSet(presetDirOpt)                ? parser.value(presetDirOpt)
+                              : !qEnvironmentVariableIsEmpty("CIAYN_PRESET_DIR") ? qEnvironmentVariable("CIAYN_PRESET_DIR")
+                              : selfTest ? tempPresets.filePath(QStringLiteral("presets"))
+                                         : QString();
+    if (!presetDir.isEmpty() && !QDir::isAbsolutePath(presetDir)) {
+        std::fprintf(stderr, "--preset-dir needs an absolute path\n");
+        return 2;
+    }
+    PresetManager presetManager(presetDir);
+    PresetManager::setInstance(&presetManager);
+    if (!selfTest) {
+        // One-time migration of the M14-M16 "preferred preset".
+        const QString legacy = settings.takeStoredPreferredPreset();
+        if (!legacy.isEmpty())
+            presetManager.migratePreferredPreset(legacy);
+    }
+
     CiaynController::Config config;
+    config.presetDir = presetManager.directory();
     config.helperPath = helper;
     config.audioBinaryPath = QFileInfo::exists(binary) ? binary : QString();
     config.testTargetSink = qEnvironmentVariable("CIAYN_GUI_TEST_TARGET_SINK");
     CiaynController controller(config, &settings);
     CiaynController::setInstance(&controller);
+    controller.setStartupHandler([&presetManager](const QString& selection) {
+        return presetManager.setStartup(selection).value(QStringLiteral("ok")).toBool();
+    });
+    controller.setCustomValuesProvider([&presetManager](const QString& selection) {
+        return selection.startsWith(QStringLiteral("custom:")) ? presetManager.parametersJson(selection.mid(7))
+                                                               : QString();
+    });
+    controller.setStartupSelection(presetManager.startup());
+    QObject::connect(&presetManager, &PresetManager::changed, &controller,
+                     [&] { controller.setStartupSelection(presetManager.startup()); });
 
     // Runtime control (M16): the running engine's socket as ciayn-routing
     // reports it, unless given explicitly.
@@ -407,6 +452,7 @@ int main(int argc, char* argv[])
                                                                  : qEnvironmentVariable("CIAYN_CONTROL_SOCKET");
     engineControl.setSocketOverride(controlSocket);
     engineControl.attachController(&controller);
+    engineControl.setPresetManager(&presetManager);
 
     QQmlApplicationEngine engine;
     QStringList warnings;
@@ -426,6 +472,8 @@ int main(int argc, char* argv[])
     if (selfTest) {
         const int rc = routingTest ? runRoutingSelfTest(root, controller, warnings)
                        : controlsTest ? ciayn::gui::runControlsSelfTest(root, controller, engineControl, warnings)
+                       : presetsTest
+                           ? ciayn::gui::runPresetsSelfTest(root, controller, engineControl, presetManager, warnings)
                        : liveControlsTest
                            ? ciayn::gui::runLiveControlsSelfTest(root, controller, engineControl, warnings)
                            : runSelfTest(app, root, controller, &settings, warnings, parser.value(screenshotsOpt));

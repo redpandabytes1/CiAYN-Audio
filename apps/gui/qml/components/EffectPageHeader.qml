@@ -15,7 +15,7 @@ ColumnLayout {
     property string inactiveText: ""
 
     readonly property string presetName: EngineControl.connected && EngineControl.presetText.length > 0
-                                         ? EngineControl.presetText : CiaynController.displayedPreset
+                                         ? EngineControl.presetText : PresetManager.displayName(CiaynController.displayedPreset)
     readonly property bool running: CiaynController.routingRunning
 
     Layout.fillWidth: true

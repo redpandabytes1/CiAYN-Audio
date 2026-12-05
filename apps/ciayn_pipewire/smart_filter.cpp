@@ -49,7 +49,6 @@ namespace {
 
 using backend::CallbackStatus;
 using backend::PortBuffer;
-using backend::Preset;
 using backend::ServiceResult;
 using backend::StereoBridge;
 
@@ -405,14 +404,15 @@ void print_counters(const Smart& s)
 
 } // namespace
 
-int run_smart_filter(Preset preset, const char* smart_target, control::ControlEndpoint endpoint,
+int run_smart_filter(presets::StartupLoad start, const char* smart_target, control::ControlEndpoint endpoint,
                      std::string control_path)
 {
     StereoBridge bridge;   // all DSP memory allocated here
-    if (!backend::apply_preset(bridge.chain(), preset)) {
-        std::fprintf(stderr, "[CiAYN] Preset '%s' was rejected.\n", backend::to_string(preset));
+    if (const char* stage = start.config.store(bridge.chain()); stage != nullptr) {
+        std::fprintf(stderr, "[CiAYN] Preset '%s' was rejected (%s).\n", start.identity.name.c_str(), stage);
         return 1;
     }
+    const std::string preset_text = presets::describe_start(start);
 
     Smart s;
     s.bridge = &bridge;
@@ -532,7 +532,8 @@ int run_smart_filter(Preset preset, const char* smart_target, control::ControlEn
 
     std::optional<ControlHost> control;
     if (endpoint.is_open()) {
-        control.emplace(loop, bridge, preset, "smart", std::move(endpoint), std::move(control_path));
+        control.emplace(loop, bridge, start.identity, start.report, std::move(start.preset_dir), "smart",
+                        std::move(endpoint), std::move(control_path));
         s.control = &*control;
     }
 
@@ -545,7 +546,7 @@ int run_smart_filter(Preset preset, const char* smart_target, control::ControlEn
                 "  The default output device is not changed.\n"
                 "Press Ctrl+C to stop; applications then return to direct routing.\n",
                 kLinkGroup, smart_target != nullptr ? smart_target : "default output (follows it)",
-                backend::to_string(preset));
+                preset_text.c_str());
 
     pw_main_loop_run(s.loop);
 

@@ -163,7 +163,7 @@ def live_buttons(gui, binary, work, default_before):
 
 def closing(gui, binary, work, shots, default_before):
     print("\n== 2. Windowed launch; closing the window leaves routing running")
-    rc, out = rv.routing_cli("--binary", binary, "enable", "--target-sink", SINK)
+    rc, out = rv.routing_cli("--binary", binary, "enable", "--preset", "neutral", "--target-sink", SINK)
     g, t = rv.wait_for(lambda g: g.id("ciayn-audio-sink") is not None, 8)
     pid_before = main_pid()
     check(rc == 0 and t is not None and pid_before is not None,

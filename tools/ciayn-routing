@@ -19,9 +19,9 @@ Commands
                             Applications return to direct routing.
   bypass on|off             Keep CiAYN running but let WirePlumber route around
                             it (filters metadata, not persistent).
-  restart --preset P        Restart the transient routing unit with preset P
-                            (presets are fixed at start-up). Applications are
-                            routed directly to the output meanwhile.
+  restart [--preset P]      Restart the transient routing unit with preset P
+                            (default: startup). Applications are routed
+                            directly to the output meanwhile.
   preset-info [--preset P] [--rate HZ] [--values JSON]
                             The preset's actual effect values as JSON (from an
                             offline effect chain; the running process is not
@@ -30,6 +30,13 @@ Commands
                             the values in effect).
   install [--preset P]      Install the binary and a systemd user unit
                             (does NOT start or enable anything).
+
+Presets (M17): P is neutral, demo, custom:<id> or startup (the default for
+enable / restart / install): the engine then reads the startup selection
+(startup.json) of the preset directory at every start, so a crash restart or
+a login start uses the current startup preset. The preset directory
+($XDG_CONFIG_HOME/CiAYN/presets, or --preset-dir) is always passed to
+ciayn-audio as an absolute path. Manage presets with ciayn-presets.
   uninstall                 Stop, remove installed files, restore backups.
 
 Testing only: `enable --target-sink NAME` restricts the filter to streams
@@ -50,6 +57,7 @@ import datetime
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -84,6 +92,31 @@ class Paths:
         self.binary = os.path.join(self.lib_dir, "ciayn-audio")
         self.state_dir = os.path.join(data, "ciayn-audio")
         self.manifest = os.path.join(self.state_dir, "manifest.json")
+        self.presets = os.path.join(config, "CiAYN", "presets")
+
+
+PRESET_ID = re.compile(r"^[0-9a-f]{32}$")
+
+
+def preset_choice(value):
+    """argparse type: neutral | demo | startup | custom:<32 hex>."""
+    if value in ("neutral", "demo", "startup") or (value.startswith("custom:") and PRESET_ID.match(value[7:])):
+        return value
+    raise argparse.ArgumentTypeError("preset must be neutral, demo, startup or custom:<id>")
+
+
+def preset_dir_arg(value):
+    if not os.path.isabs(value):
+        raise argparse.ArgumentTypeError("--preset-dir must be an absolute path")
+    return os.path.normpath(value)
+
+
+def unit_quote(arg):
+    """One ExecStart argument (systemd quoting, specifiers and variables escaped)."""
+    arg = arg.replace("%", "%%").replace("$", "$$")
+    if any(c in arg for c in " \t\"'\\;"):
+        return '"' + arg.replace("\\", "\\\\").replace('"', '\\"') + '"'
+    return arg
 
 
 def sha256(path):
@@ -98,7 +131,7 @@ def sha256(path):
 # Install / uninstall (pure file operations, testable in a fake HOME)
 # --------------------------------------------------------------------------
 
-def unit_text(binary, preset):
+def unit_text(binary, preset, preset_dir):
     return f"""{UNIT_HEADER} Remove with: ciayn-routing uninstall
 [Unit]
 Description=CiAYN Audio system-wide enhancement (WirePlumber smart filter)
@@ -114,7 +147,7 @@ StartLimitBurst=5
 
 [Service]
 Type=simple
-ExecStart={binary} --smart --preset {preset}
+ExecStart={binary} --smart --preset {preset} --preset-dir {unit_quote(preset_dir)}
 # While CiAYN is down WirePlumber routes applications directly to the output.
 # A lost PipeWire server makes ciayn-audio exit 1, so it is restarted here.
 Restart=on-failure
@@ -199,7 +232,7 @@ def _place(paths, path, content_bytes, mode, manifest, old_entry, log):
     log(f"installed {path}")
 
 
-def install(paths, source_binary, preset="neutral", log=print):
+def install(paths, source_binary, preset="startup", log=print, preset_dir=None):
     if not os.path.isfile(source_binary) or not os.access(source_binary, os.X_OK):
         raise RuntimeError(f"ciayn-audio binary not found or not executable: {source_binary}")
     old_files = (load_manifest(paths) or {}).get("files", {})
@@ -209,7 +242,7 @@ def install(paths, source_binary, preset="neutral", log=print):
     with open(source_binary, "rb") as f:
         binary_bytes = f.read()
     _place(paths, paths.binary, binary_bytes, 0o755, manifest, old_files.get(paths.binary), log)
-    _place(paths, paths.unit, unit_text(paths.binary, preset).encode(), 0o644, manifest,
+    _place(paths, paths.unit, unit_text(paths.binary, preset, preset_dir or paths.presets).encode(), 0o644, manifest,
            old_files.get(paths.unit), log)
     manifest["complete"] = True
     _write_manifest(paths, manifest)
@@ -607,7 +640,8 @@ def cmd_enable(args, paths):
                "--property=Restart=on-failure", "--property=RestartSec=2",
                f"--property=RestartPreventExitStatus={EXIT_ALREADY_RUNNING}",
                "--property=StartLimitIntervalSec=60", "--property=StartLimitBurst=5",
-               binary, "--smart", "--preset", args.preset]
+               binary, "--smart", "--preset", args.preset,
+               "--preset-dir", getattr(args, "preset_dir", None) or paths.presets]
         if args.target_sink:
             cmd += ["--smart-target", json.dumps({"node.name": args.target_sink})]
     r = run(cmd)
@@ -733,11 +767,13 @@ def main(argv=None):
     p.add_argument("--json", action="store_true")
     p = sub.add_parser("enable")
     p.add_argument("--persistent", action="store_true")
-    p.add_argument("--preset", default="neutral", choices=["neutral", "demo"])
+    p.add_argument("--preset", default="startup", type=preset_choice)
+    p.add_argument("--preset-dir", type=preset_dir_arg)
     p.add_argument("--target-sink", help=argparse.SUPPRESS)   # testing: restrict to one sink
     sub.add_parser("disable")
     p = sub.add_parser("restart")
-    p.add_argument("--preset", required=True, choices=["neutral", "demo"])
+    p.add_argument("--preset", default="startup", type=preset_choice)
+    p.add_argument("--preset-dir", type=preset_dir_arg)
     p.add_argument("--target-sink", help=argparse.SUPPRESS)   # testing: restrict to one sink
     p = sub.add_parser("preset-info")
     p.add_argument("--preset", default="neutral", choices=["neutral", "demo"])
@@ -746,7 +782,8 @@ def main(argv=None):
     p = sub.add_parser("bypass")
     p.add_argument("state", choices=["on", "off"])
     p = sub.add_parser("install")
-    p.add_argument("--preset", default="neutral", choices=["neutral", "demo"])
+    p.add_argument("--preset", default="startup", type=preset_choice)
+    p.add_argument("--preset-dir", type=preset_dir_arg)
     sub.add_parser("uninstall")
     args = parser.parse_args(argv)
 
@@ -772,7 +809,7 @@ def main(argv=None):
             return set_bypass(args.state == "on")
         if args.command == "install":
             source = args.binary or os.path.join(os.path.dirname(SCRIPT_DIR), "build", "bin", "ciayn-audio")
-            install(paths, source, args.preset)
+            install(paths, source, args.preset, preset_dir=args.preset_dir)
             if not args.no_systemctl:
                 run(["systemctl", "--user", "daemon-reload"])
             print("Installed. Nothing was started; run `ciayn-routing enable [--persistent]`.")

@@ -2,6 +2,7 @@
 
 #include "src/ciayn_controller.h"
 #include "src/engine_control.h"
+#include "src/preset_manager.h"
 
 #include <QCoreApplication>
 #include <QElapsedTimer>
@@ -138,6 +139,16 @@ public:
     {
         return waitUntil([&] { return ui(id) == state; }, ms);
     }
+    // Loading a preset over unsaved changes asks first (M17): discard them.
+    void confirmDiscard()
+    {
+        QObject* dialog = find(root_, QStringLiteral("presetDiscardDialog"));
+        if (dialog != nullptr && waitUntil([&] { return dialog->property("opened").toBool(); }, 1500)) {
+            log(QStringLiteral("discard-unsaved prompt shown: discarding"));
+            click(find(root_, QStringLiteral("presetDiscardOk")));
+        }
+    }
+
     // The marker shown under a control.
     QString markerText(QObject* control)
     {
@@ -369,12 +380,13 @@ int runControlsSelfTest(QObject* root, CiaynController& controller, EngineContro
     // Preset: live load through the Dashboard tile, confirmed in the dialog.
     {
         QObject* dash = d.page(0);
-        QObject* tile = find(dash, QStringLiteral("preset_demo"));
+        QObject* tile = find(dash, QStringLiteral("presetLoad_demo"));
         QObject* dialog = find(root, QStringLiteral("reconfigureDialog"));
         if (tile == nullptr || dialog == nullptr) {
             d.fail(QStringLiteral("preset tile or dialog missing"));
         } else {
             d.click(tile);
+            d.confirmDiscard();
             if (!waitUntil([&] { return dialog->property("opened").toBool(); }, 5000)) {
                 d.fail(QStringLiteral("preset confirmation dialog did not open"));
             } else {
@@ -512,8 +524,9 @@ int runLiveControlsSelfTest(QObject* root, CiaynController& controller, EngineCo
     ok = ok && step(QStringLiteral("lookahead"), 5, QStringLiteral("limiter.lookahead_ms"), QStringLiteral("2"));
     if (ok) {
         // Preset through the Dashboard tile (confirmation: needs a reconfiguration).
-        QObject* tile = find(d.page(0), QStringLiteral("preset_demo"));
+        QObject* tile = find(d.page(0), QStringLiteral("presetLoad_demo"));
         d.click(tile);
+        d.confirmDiscard();
         if (!waitUntil([&] { return dialog->property("opened").toBool(); }, 5000)) {
             d.fail(QStringLiteral("preset dialog did not open"));
         } else {
@@ -529,6 +542,305 @@ int runLiveControlsSelfTest(QObject* root, CiaynController& controller, EngineCo
         }
     }
     d.log(QStringLiteral("done"));
+    return finish(d, warnings);
+}
+
+// ---------------------------------------------------------------- presets (M17)
+
+int runPresetsSelfTest(QObject* root, CiaynController& controller, EngineControl& engine, PresetManager& presets,
+                       const QStringList& warnings)
+{
+    Driver d(root, controller, engine, "presets");
+    if (!waitUntil([&] { return engine.connected() && engine.sampleRate() > 0 && controller.hasStatus(); }, 15000)) {
+        d.fail(QStringLiteral("not connected to the engine: %1").arg(engine.connectionText()));
+        return finish(d, warnings);
+    }
+    d.log(QStringLiteral("connected; preset directory %1").arg(presets.directory()));
+    QObject* dash = d.page(0);
+    const auto obj = [&](const QString& name) {
+        QObject* o = find(root, name);
+        if (o == nullptr)
+            d.fail(QStringLiteral("UI object %1 missing").arg(name));
+        return o;
+    };
+    const auto opened = [&](const QString& dialog) {
+        QObject* o = find(root, dialog);
+        return o != nullptr && waitUntil([&] { return o->property("opened").toBool(); }, 5000);
+    };
+    const auto closed = [&](const QString& dialog) {
+        QObject* o = find(root, dialog);
+        return o != nullptr && waitUntil([&] { return !o->property("opened").toBool(); }, 5000);
+    };
+    const auto press = [&](const QString& name) {
+        QObject* b = obj(name);
+        if (b == nullptr)
+            return false;
+        if (!b->property("enabled").toBool() || !b->property("visible").toBool()) {
+            d.fail(QStringLiteral("%1 is not enabled").arg(name));
+            return false;
+        }
+        d.click(b);
+        return true;
+    };
+    const auto setLive = [&](const QString& id, const QVariant& v) {
+        engine.setValue(id, v);
+        return waitUntil([&] { return engine.settled() && d.ui(id) == QStringLiteral("applied"); }, 8000);
+    };
+    const auto idOf = [&](const QString& name) {
+        for (const QVariant& v : presets.presets())
+            if (v.toMap().value(QStringLiteral("name")).toString() == name)
+                return v.toMap().value(QStringLiteral("id")).toString();
+        return QString();
+    };
+    const auto fileValue = [&](const QString& id, const QString& param) {
+        return presets.read(id).value(QStringLiteral("parameters")).toMap().value(param);
+    };
+    const auto engineValues = [&] {
+        QVariantMap m;
+        for (const QString& id : engine.parameterIds())
+            m.insert(id, engine.param(id).value(QStringLiteral("engineValue")));
+        return m;
+    };
+    const auto reconfigures = [&] {
+        return engine.status().value(QStringLiteral("reconfigure")).toMap().value(QStringLiteral("count")).toInt();
+    };
+    const auto nameDialog = [&](const QString& button, const QString& name) {
+        if (!press(button) || !opened(QStringLiteral("presetNameDialog")))
+            return false;
+        d.type(obj(QStringLiteral("presetNameField")), name);   // Return submits
+        return closed(QStringLiteral("presetNameDialog"));
+    };
+
+    if (find(dash, QStringLiteral("presetRow_neutral")) == nullptr || find(dash, QStringLiteral("presetRow_demo")) == nullptr)
+        d.fail(QStringLiteral("factory rows missing"));
+
+    // 1. Save As: the engine adopts the new preset.
+    if (!setLive(QStringLiteral("limiter.ceiling_db"), -4.0) || !engine.presetModified())
+        d.fail(QStringLiteral("live edit before Save As not applied / not modified"));
+    if (!nameDialog(QStringLiteral("presetSaveAs"), QStringLiteral("Quiet")))
+        d.fail(QStringLiteral("Save As dialog did not complete"));
+    const QString quiet = idOf(QStringLiteral("Quiet"));
+    if (!waitUntil([&] { return engine.presetSource() == QStringLiteral("custom") && engine.presetId() == quiet
+                                && !engine.presetModified(); }, 5000)
+        || fileValue(quiet, QStringLiteral("limiter.ceiling_db")).toDouble() != -4.0)
+        d.fail(QStringLiteral("Save As: engine %1 / %2, file ceiling %3")
+                   .arg(engine.presetText(), engine.presetId(), fileValue(quiet, QStringLiteral("limiter.ceiling_db")).toString()));
+    else
+        d.log(QStringLiteral("save as: '%1' adopted (%2)").arg(engine.presetText(), quiet));
+    if (d.ctlGet(QStringLiteral("limiter.ceiling_db")).toDouble() != -4.0)
+        d.fail(QStringLiteral("ciayn-ctl does not confirm the saved ceiling"));
+
+    // 2. Edit -> modified -> Update.
+    setLive(QStringLiteral("surround.width"), 0.5);
+    if (!engine.presetModified())
+        d.fail(QStringLiteral("edit after save: not modified"));
+    if (press(QStringLiteral("presetUpdate")) && opened(QStringLiteral("presetUpdateDialog"))) {
+        press(QStringLiteral("presetUpdateOk"));
+        if (!waitUntil([&] { return !engine.presetModified() && engine.presetRevision() == 2; }, 5000)
+            || fileValue(quiet, QStringLiteral("surround.width")).toDouble() != 0.5)
+            d.fail(QStringLiteral("Update: revision %1, modified %2").arg(engine.presetRevision()).arg(engine.presetModified()));
+        else
+            d.log(QStringLiteral("update: revision 2, not modified"));
+    } else {
+        d.fail(QStringLiteral("Update dialog did not open"));
+    }
+
+    // 3. Update with a stale revision (the file changed meanwhile, e.g. CLI).
+    {
+        QVariantMap v = presets.read(quiet).value(QStringLiteral("parameters")).toMap();
+        presets.updatePreset(quiet, 2, v);   // revision 3 on disk
+        setLive(QStringLiteral("surround.width"), 0.6);
+        press(QStringLiteral("presetUpdate"));
+        if (opened(QStringLiteral("presetUpdateDialog")))
+            press(QStringLiteral("presetUpdateOk"));
+        QObject* msg = obj(QStringLiteral("presetMessage"));
+        if (!waitUntil([&] { return msg != nullptr && msg->property("text").toString().contains(QStringLiteral("revision")); }, 3000)
+            || fileValue(quiet, QStringLiteral("surround.width")).toDouble() != 0.5 || !engine.presetModified())
+            d.fail(QStringLiteral("stale Update not refused: %1").arg(msg != nullptr ? msg->property("text").toString() : QString()));
+        else
+            d.log(QStringLiteral("stale update refused: %1").arg(msg->property("text").toString()));
+    }
+
+    // 4. Duplicate a factory preset.
+    if (!nameDialog(QStringLiteral("presetDuplicate_demo"), QStringLiteral("Demo copy")) || idOf(QStringLiteral("Demo copy")).isEmpty())
+        d.fail(QStringLiteral("Duplicate of demo failed"));
+    const QString demoCopy = idOf(QStringLiteral("Demo copy"));
+
+    // 5. Load a preset that needs a reconfiguration: discard prompt, then
+    //    cancel (nothing sent), then confirm.
+    {
+        const int before = reconfigures();
+        press(QStringLiteral("presetLoad_") + demoCopy);
+        if (!opened(QStringLiteral("presetDiscardDialog"))) {
+            d.fail(QStringLiteral("no discard prompt while modified"));
+        } else {
+            press(QStringLiteral("presetDiscardOk"));
+            if (!opened(QStringLiteral("reconfigureDialog"))) {
+                d.fail(QStringLiteral("reconfigure dialog did not open for Demo copy"));
+            } else {
+                press(QStringLiteral("reconfigureCancel"));
+                pump(500);
+                if (engine.presetId() != quiet || reconfigures() != before)
+                    d.fail(QStringLiteral("cancelled load changed the engine"));
+                press(QStringLiteral("presetLoad_") + demoCopy);
+                if (opened(QStringLiteral("presetDiscardDialog")))
+                    press(QStringLiteral("presetDiscardOk"));
+                if (opened(QStringLiteral("reconfigureDialog")))
+                    press(QStringLiteral("reconfigureApply"));
+                if (!waitUntil([&] { return engine.presetId() == demoCopy && engine.settled() && !engine.presetModified(); }, 10000)
+                    || reconfigures() != before + 1)
+                    d.fail(QStringLiteral("Demo copy not loaded (%1, reconfigures %2)").arg(engine.presetText()).arg(reconfigures() - before));
+                else
+                    d.log(QStringLiteral("loaded '%1' with one reconfiguration").arg(engine.presetText()));
+            }
+        }
+    }
+
+    // 6. Live custom load (EQ + live values only): no reconfiguration.
+    QString liveId;
+    {
+        QVariantMap v = presets.read(demoCopy).value(QStringLiteral("parameters")).toMap();
+        v.insert(QStringLiteral("limiter.ceiling_db"), -6.0);
+        v.insert(QStringLiteral("surround.width"), 0.8);
+        v.insert(QStringLiteral("equalizer.bands"),
+                 QVariantList{QVariantMap{{QStringLiteral("frequency_hz"), 1000.0}, {QStringLiteral("gain_db"), 4.0},
+                                          {QStringLiteral("bandwidth_octaves"), 1.0}}});
+        liveId = presets.createPreset(QStringLiteral("Live one"), {}, v).value(QStringLiteral("id")).toString();
+        const int before = reconfigures();
+        press(QStringLiteral("presetLoad_") + liveId);
+        if (!waitUntil([&] { return engine.presetId() == liveId && engine.settled(); }, 10000) || reconfigures() != before
+            || d.ctlGet(QStringLiteral("limiter.ceiling_db")).toDouble() != -6.0
+            || d.ctlGet(QStringLiteral("surround.width")).toDouble() != 0.8)
+            d.fail(QStringLiteral("live custom load failed (%1)").arg(engine.presetText()));
+        else
+            d.log(QStringLiteral("live load of 'Live one': no reconfiguration; ciayn-ctl confirms the values"));
+    }
+
+    // 7. Rename the active preset: the engine's name follows.
+    if (!nameDialog(QStringLiteral("presetRename_") + liveId, QStringLiteral("Live renamed"))
+        || !waitUntil([&] { return engine.preset() == QStringLiteral("Live renamed"); }, 5000))
+        d.fail(QStringLiteral("rename of the active preset: engine shows %1").arg(engine.preset()));
+
+    // 8. Set as startup.
+    press(QStringLiteral("presetStartup_") + quiet);
+    if (presets.startup() != QStringLiteral("custom:") + quiet
+        || !find(dash, QStringLiteral("presetStartupMark_") + quiet)->property("visible").toBool())
+        d.fail(QStringLiteral("Set as startup: %1").arg(presets.startup()));
+
+    // 9. Delete, cancelled: nothing changes.
+    press(QStringLiteral("presetDelete_") + quiet);
+    if (opened(QStringLiteral("presetDeleteDialog"))) {
+        press(QStringLiteral("presetDeleteCancel"));
+        closed(QStringLiteral("presetDeleteDialog"));
+    }
+    if (!presets.exists(quiet) || presets.startup() != QStringLiteral("custom:") + quiet)
+        d.fail(QStringLiteral("cancelled delete changed something"));
+
+    // 10. Delete the active preset (not startup): unsaved, sound kept.
+    {
+        const QVariantMap before = engineValues();
+        const int tickets = engine.status().value(QStringLiteral("tickets")).toMap().value(QStringLiteral("issued")).toInt();
+        press(QStringLiteral("presetDelete_") + liveId);
+        if (opened(QStringLiteral("presetDeleteDialog"))) {
+            if (find(root, QStringLiteral("presetReplacement"))->property("visible").toBool())
+                d.fail(QStringLiteral("replacement selector shown for a non-startup preset"));
+            press(QStringLiteral("presetDeleteOk"));
+        }
+        const bool ok = waitUntil([&] { return engine.presetSource() == QStringLiteral("unsaved"); }, 5000);
+        pump(300);
+        const QVariantMap after = engineValues();
+        const int ticketsAfter = engine.status().value(QStringLiteral("tickets")).toMap().value(QStringLiteral("issued")).toInt();
+        if (!ok || engine.detachedFrom().value(QStringLiteral("name")).toString() != QStringLiteral("Live renamed")
+            || !engine.presetModified() || before != after || ticketsAfter != tickets || presets.exists(liveId)
+            || presets.startup() != QStringLiteral("custom:") + quiet)
+            d.fail(QStringLiteral("delete active: %1, values same %2, tickets %3->%4")
+                       .arg(engine.presetText()).arg(before == after).arg(tickets).arg(ticketsAfter));
+        else
+            d.log(QStringLiteral("delete active: '%1', values and tickets unchanged").arg(engine.presetText()));
+        if (find(root, QStringLiteral("presetUpdate"))->property("enabled").toBool()
+            || !find(root, QStringLiteral("presetSaveAs"))->property("enabled").toBool()
+            || !find(root, QStringLiteral("presetActiveText"))->property("text").toString().contains(QStringLiteral("Unsaved")))
+            d.fail(QStringLiteral("unsaved state: Update must be disabled, Save as enabled, text shows Unsaved"));
+    }
+
+    // 11. Delete the startup preset (not active), replacement: Demo copy.
+    press(QStringLiteral("presetDelete_") + quiet);
+    if (opened(QStringLiteral("presetDeleteDialog"))) {
+        QObject* box = find(root, QStringLiteral("presetReplacement"));
+        if (box == nullptr || !box->property("visible").toBool()) {
+            d.fail(QStringLiteral("no replacement selector for the startup preset"));
+        } else {
+            const QVariantList reps = find(root, QStringLiteral("presetDeleteDialog"))->property("replacements").toList();
+            for (int i = 0; i < reps.size(); ++i)
+                if (reps[i].toMap().value(QStringLiteral("selection")).toString() == QStringLiteral("custom:") + demoCopy)
+                    box->setProperty("currentIndex", i);
+            press(QStringLiteral("presetDeleteOk"));
+        }
+    }
+    if (!waitUntil([&] { return !presets.exists(quiet); }, 3000) || presets.startup() != QStringLiteral("custom:") + demoCopy
+        || !find(dash, QStringLiteral("presetStartupMark_") + demoCopy)->property("visible").toBool()
+        || engine.presetSource() != QStringLiteral("unsaved"))
+        d.fail(QStringLiteral("delete startup: startup %1").arg(presets.startup()));
+    else
+        d.log(QStringLiteral("delete startup: startup moved to Demo copy"));
+
+    // 12. Active and startup: load Demo copy, delete it with replacement Neutral.
+    press(QStringLiteral("presetLoad_") + demoCopy);
+    if (opened(QStringLiteral("presetDiscardDialog")))
+        press(QStringLiteral("presetDiscardOk"));
+    if (find(root, QStringLiteral("reconfigureDialog"))->property("opened").toBool()
+        || opened(QStringLiteral("reconfigureDialog")))
+        press(QStringLiteral("reconfigureApply"));
+    if (!waitUntil([&] { return engine.presetId() == demoCopy && engine.settled(); }, 10000))
+        d.fail(QStringLiteral("Demo copy not loaded again (%1)").arg(engine.presetText()));
+    {
+        const QVariantMap before = engineValues();
+        press(QStringLiteral("presetDelete_") + demoCopy);
+        if (opened(QStringLiteral("presetDeleteDialog"))) {
+            find(root, QStringLiteral("presetReplacement"))->setProperty("currentIndex", 0);   // Neutral
+            press(QStringLiteral("presetDeleteOk"));
+        }
+        if (!waitUntil([&] { return engine.presetSource() == QStringLiteral("unsaved"); }, 5000)
+            || presets.startup() != QStringLiteral("neutral") || presets.exists(demoCopy) || engineValues() != before
+            || !find(dash, QStringLiteral("presetStartupMark_neutral"))->property("visible").toBool())
+            d.fail(QStringLiteral("delete active+startup: %1, startup %2").arg(engine.presetText(), presets.startup()));
+        else
+            d.log(QStringLiteral("delete active+startup: '%1', startup neutral").arg(engine.presetText()));
+    }
+
+    // 13. A failing delete (injected): error shown, nothing changed.
+    {
+        const QString keep = presets.duplicatePreset(QStringLiteral("neutral"), QStringLiteral("Sticky")).value(QStringLiteral("id")).toString();
+        presets.faults().fail_unlink = true;
+        const QString identity = engine.presetText();
+        press(QStringLiteral("presetDelete_") + keep);
+        if (opened(QStringLiteral("presetDeleteDialog")))
+            press(QStringLiteral("presetDeleteOk"));
+        QObject* err = find(root, QStringLiteral("presetDeleteError"));
+        const bool shown = waitUntil([&] { return err != nullptr && !err->property("text").toString().isEmpty(); }, 3000);
+        presets.faults() = {};
+        if (opened(QStringLiteral("presetDeleteDialog")))
+            press(QStringLiteral("presetDeleteCancel"));
+        if (!shown || !presets.exists(keep) || engine.presetText() != identity)
+            d.fail(QStringLiteral("injected delete failure: error shown %1, preset kept %2").arg(shown).arg(presets.exists(keep)));
+        else
+            d.log(QStringLiteral("injected delete failure reported: %1").arg(err->property("text").toString()));
+
+        // 14. Deleted behind the GUI's back (CLI): the GUI / engine detach.
+        press(QStringLiteral("presetLoad_") + keep);
+        if (opened(QStringLiteral("presetDiscardDialog")))
+            press(QStringLiteral("presetDiscardOk"));
+        if (opened(QStringLiteral("reconfigureDialog")))
+            press(QStringLiteral("reconfigureApply"));
+        if (!waitUntil([&] { return engine.presetId() == keep && engine.settled(); }, 10000))
+            d.fail(QStringLiteral("Sticky not loaded (%1)").arg(engine.presetText()));
+        presets.removePreset(keep, 0, QString());
+        if (!waitUntil([&] { return engine.presetSource() == QStringLiteral("unsaved"); }, 5000))
+            d.fail(QStringLiteral("external delete: engine still shows %1").arg(engine.presetText()));
+        else
+            d.log(QStringLiteral("external delete detected: %1 (%2)")
+                      .arg(engine.presetText(), engine.detachedFrom().value(QStringLiteral("reason")).toString()));
+    }
     return finish(d, warnings);
 }
 

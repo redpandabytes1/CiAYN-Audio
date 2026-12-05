@@ -54,6 +54,7 @@ class QJSEngine;
 namespace ciayn::gui {
 
 class CiaynController;
+class PresetManager;
 
 class EngineControl final : public QObject {
     Q_OBJECT
@@ -77,6 +78,14 @@ class EngineControl final : public QObject {
     Q_PROPERTY(QString preset READ preset NOTIFY statusChanged)
     Q_PROPERTY(bool presetModified READ presetModified NOTIFY statusChanged)
     Q_PROPERTY(QString presetText READ presetText NOTIFY statusChanged)
+    // M17: the engine's preset identity ("factory" | "custom" | "unsaved").
+    Q_PROPERTY(QString presetSource READ presetSource NOTIFY statusChanged)
+    Q_PROPERTY(QString presetId READ presetId NOTIFY statusChanged)
+    Q_PROPERTY(int presetRevision READ presetRevision NOTIFY statusChanged)
+    Q_PROPERTY(QVariantMap detachedFrom READ detachedFrom NOTIFY statusChanged)
+    Q_PROPERTY(QVariantMap startupReport READ startupReport NOTIFY statusChanged)
+    // The engine accepts load_config / adopt_preset / detach_preset.
+    Q_PROPERTY(bool presetsSupported READ presetsSupported NOTIFY connectionChanged)
     Q_PROPERTY(bool eqLive READ eqLive NOTIFY connectionChanged)
     Q_PROPERTY(QString instanceId READ instanceId NOTIFY connectionChanged)
 
@@ -139,6 +148,8 @@ public:
     // overrides the one reported by ciayn-routing.
     void setSocketOverride(const QString& path);
     void setSocketPath(const QString& path);
+    // User presets (M17), optional.
+    void setPresetManager(PresetManager* manager);
 
     Connection connection() const noexcept { return connection_; }
     QString connectionText() const;
@@ -157,6 +168,12 @@ public:
     QString preset() const;
     bool presetModified() const;
     QString presetText() const;
+    QString presetSource() const;
+    QString presetId() const;
+    int presetRevision() const;
+    QVariantMap detachedFrom() const;
+    QVariantMap startupReport() const;
+    bool presetsSupported() const;
     bool eqLive() const;
     QString instanceId() const { return instance_; }
 
@@ -199,6 +216,21 @@ public:
     // Live preset load (load_preset). Needs a confirmation if the engine
     // answers requires_reconfigure. Returns false if not connected.
     Q_INVOKABLE bool loadPreset(const QString& preset);
+    // ---- user presets (M17); each returns {ok, code, message, ...}
+    // Loads a saved preset as one complete configuration (load_config),
+    // with the same confirmation / ticket / uncertain-outcome rules as
+    // loadPreset.
+    Q_INVOKABLE QVariantMap loadCustom(const QString& id);
+    // Saves the engine's current values (only when settled) as a new preset
+    // and makes it the engine's active preset (adopt_preset).
+    Q_INVOKABLE QVariantMap saveAs(const QString& name, const QString& description = {});
+    // Overwrites the active custom preset with the current values.
+    Q_INVOKABLE QVariantMap updateActive();
+    // Renames a preset; the engine's name follows if it is the active one.
+    Q_INVOKABLE QVariantMap renamePreset(const QString& id, int revision, const QString& name);
+    // Deletes a preset (store rules of §4a); if the engine runs it, the
+    // running sound is kept as an unsaved configuration (detach_preset).
+    Q_INVOKABLE QVariantMap deletePreset(const QString& id, int revision, const QString& startupReplacement);
     Q_INVOKABLE void confirm();
     Q_INVOKABLE void cancelConfirmation();
     // EQ helper: a new band (0 dB, 1 octave) at 1 kHz or the geometric
@@ -240,12 +272,14 @@ private:
         quint64 ticket{0};        // the latest own ticket for this parameter
     };
 
-    enum class Kind { Live, Eq, Reconfigure, Preset };
+    enum class Kind { Live, Eq, Reconfigure, Preset, Config };
+    static bool wholePreset(Kind k) noexcept { return k == Kind::Preset || k == Kind::Config; }
 
     struct Mutation {
         Kind kind{Kind::Live};
         QJsonObject values;       // parameter id -> value
-        QString preset;
+        QString preset;           // the preset's display name
+        QJsonObject label;        // load_config label
         bool allowReconfigure{false};
         int latencyBefore{-1};    // the engine's latency when it was sent
     };
@@ -276,6 +310,10 @@ private:
     void send(const Mutation& m);
     void onMutationResponse(const Mutation& m, const RuntimeResponse& r, const QString& instance);
     void markUncertain(const QStringList& ids, bool reconnecting);
+    QJsonObject currentValues() const;
+    void adopt(const QJsonObject& label, const QJsonObject* parameters, const QString& name);
+    void detach(const QString& id);
+    void checkActivePresetExists();
     void dropQueued(Ui ui, const QString& message);
 
     void setUi(const QString& id, Ui ui, const QString& message = {});
@@ -291,6 +329,9 @@ private:
     RuntimeClient* control_;
     RuntimeClient* monitor_;
     CiaynController* controller_{nullptr};
+    PresetManager* presets_{nullptr};
+    QString detachPending_;      // detach_preset to (re)send: idempotent
+    QString detachChecked_;      // the active id already found missing
     QString socketOverride_;
     QString socketPath_;
 

@@ -29,6 +29,7 @@ qt_add_qml_module(ciayn_gui_module
         src/param_validation.h src/param_validation.cpp
         src/runtime_client.h src/runtime_client.cpp
         src/engine_control.h src/engine_control.cpp
+        src/preset_manager.h src/preset_manager.cpp
     QML_FILES
         qml/Main.qml
         qml/Theme.qml
@@ -47,6 +48,7 @@ qt_add_qml_module(ciayn_gui_module
         qml/components/EqBandEditor.qml
         qml/components/ConnectionPill.qml
         qml/components/ControlNote.qml
+        qml/components/PresetList.qml
         qml/pages/DashboardPage.qml
         qml/pages/EqualizerPage.qml
         qml/pages/ClarityPage.qml
@@ -63,6 +65,7 @@ target_include_directories(ciayn_gui_module
 
 target_link_libraries(ciayn_gui_module
     PUBLIC
+        ciayn_presets
         Qt6::Core
         Qt6::Gui
         Qt6::Network
@@ -85,6 +88,7 @@ qt_add_executable(ciayn-audio-gui
 target_link_libraries(ciayn-audio-gui
     PRIVATE
         ciayn_gui_moduleplugin
+        ciayn_presets
         Qt6::Quick
         Qt6::QuickControls2
 )
@@ -167,6 +171,24 @@ if(BUILD_TESTING)
         ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
         TIMEOUT 300
     )
+    qt_add_executable(ciayn_gui_preset_manager_test
+        ${PROJECT_SOURCE_DIR}/tests/gui/preset_manager_test.cpp
+    )
+    target_include_directories(ciayn_gui_preset_manager_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(ciayn_gui_preset_manager_test PRIVATE ciayn_gui_module Qt6::Test)
+    target_compile_definitions(ciayn_gui_preset_manager_test PRIVATE
+        CIAYN_CONTROL_SIM="$<TARGET_FILE:ciayn-control-sim>"
+    )
+    ciayn_enable_warnings(ciayn_gui_preset_manager_test)
+    set_target_properties(ciayn_gui_preset_manager_test PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
+    )
+    add_dependencies(ciayn_gui_preset_manager_test ciayn-control-sim)
+    add_test(NAME ciayn_gui_preset_manager_test COMMAND ciayn_gui_preset_manager_test)
+    set_tests_properties(ciayn_gui_preset_manager_test PROPERTIES
+        ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
+        TIMEOUT 120
+    )
     add_test(NAME ciayn_gui_runtime_client_test COMMAND ciayn_gui_runtime_client_test)
     set_tests_properties(ciayn_gui_runtime_client_test PROPERTIES
         ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
@@ -201,6 +223,16 @@ if(BUILD_TESTING)
                 ${PROJECT_SOURCE_DIR}/tools/ciayn-ctl
         )
         set_tests_properties(ciayn_gui_qml_controls_test PROPERTIES TIMEOUT 300)
+
+        # User presets through the real UI against the simulator (M17).
+        add_test(NAME ciayn_gui_qml_presets_test
+            COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/gui/qml_presets_test.py
+                $<TARGET_FILE:ciayn-audio-gui> $<TARGET_FILE:ciayn-control-sim>
+                $<TARGET_FILE:ciayn-preset-info>
+                ${PROJECT_SOURCE_DIR}/tests/gui/fake-ciayn-routing-running
+                ${PROJECT_SOURCE_DIR}/tools/ciayn-ctl
+        )
+        set_tests_properties(ciayn_gui_qml_presets_test PROPERTIES TIMEOUT 300)
     endif()
 
     # QML lint over every QML file (when qmllint is available).

@@ -23,6 +23,7 @@
 #include <ciayn/control/eq_designer.hpp>
 #include <ciayn/control/event_loop.hpp>
 #include <ciayn/control/parameters.hpp>
+#include <ciayn/control/secure_dir.hpp>
 #include <ciayn/control/tickets.hpp>
 
 #include <chrono>
@@ -51,10 +52,54 @@ struct RequestOutcome {
 
 using Change = std::pair<ParamId, ParamValue>;
 
+// What the running configuration is called (M17). Display information:
+// the engine validates every value; the label of a custom preset comes
+// from the client that loaded or saved it.
+struct PresetIdentity {
+    enum class Source { factory, custom, unsaved };
+    Source source{Source::factory};
+    std::string name{"neutral"};   // factory name, custom name, or "unsaved"
+    std::string id;                // custom: the preset id
+    std::uint64_t revision{0};     // custom
+    // unsaved: the custom preset it was detached from
+    std::string detached_id;
+    std::string detached_name;
+    std::string detached_reason;   // "deleted" | "missing"
+
+    static PresetIdentity factory(std::string name)
+    {
+        PresetIdentity p;
+        p.name = std::move(name);
+        return p;
+    }
+    static PresetIdentity custom(std::string id, std::string name, std::uint64_t revision)
+    {
+        PresetIdentity p;
+        p.source = Source::custom;
+        p.id = std::move(id);
+        p.name = std::move(name);
+        p.revision = revision;
+        return p;
+    }
+};
+
+[[nodiscard]] const char* to_string(PresetIdentity::Source s) noexcept;
+
+// How the startup configuration was chosen (reported by get_status).
+struct StartupReport {
+    bool present{false};
+    std::string requested;   // "startup", "neutral", "custom:<id>", ...
+    std::string loaded;      // "neutral" | "demo" | "custom:<id>"
+    std::string error;       // why it fell back to neutral
+};
+
 class LiveController {
 public:
     LiveController(backend::StereoBridge& bridge, backend::Preset preset,
                    ControllerOptions options = {});
+    // The chain already holds the configuration named by `identity` (a
+    // custom startup preset, M17).
+    LiveController(backend::StereoBridge& bridge, PresetIdentity identity, ControllerOptions options = {});
     ~LiveController();
     LiveController(const LiveController&) = delete;
     LiveController& operator=(const LiveController&) = delete;
@@ -62,6 +107,24 @@ public:
     // ---- requests -----------------------------------------------------
     RequestOutcome set_parameters(const std::vector<Change>& changes, bool allow_reconfigure);
     RequestOutcome load_preset(backend::Preset preset, bool allow_reconfigure);
+    // A complete configuration, applied as one unit (M17): see
+    // load_candidate() for the three all-or-nothing paths.
+    RequestOutcome load_config(const ChainConfig& config, PresetIdentity identity, bool allow_reconfigure);
+    // Identity only, no audio change, no ticket (M17). With `parameters`,
+    // they must equal the configured values exactly (else "conflict");
+    // without, only the name/revision of the active custom preset change.
+    RequestOutcome adopt_preset(PresetIdentity identity, const ChainConfig* parameters);
+    // The active custom preset `id` was deleted: the identity becomes
+    // "unsaved". Idempotent. Any other id: "conflict".
+    RequestOutcome detach_preset(const std::string& id, const std::string& reason = "deleted");
+
+    // Self-check (M17): with a preset directory, an active custom preset
+    // whose file disappeared is detached ("missing"). At most once per
+    // second; call it when serving status.
+    void set_preset_dir(Fd dir) noexcept { preset_dir_ = std::move(dir); }
+    void check_active_preset(Clock::time_point now = Clock::now());
+    void set_startup_report(StartupReport r) { startup_ = std::move(r); }
+    [[nodiscard]] const StartupReport& startup_report() const noexcept { return startup_; }
 
     [[nodiscard]] const Ticket* ticket(std::uint64_t id, bool* expired = nullptr);
 
@@ -84,9 +147,11 @@ public:
 
     // ---- state for status / parameters ---------------------------------
     [[nodiscard]] const ChainConfig& desired() const noexcept { return desired_; }
-    [[nodiscard]] std::string preset_name() const;
-    // True once a request changed values after the last preset load.
-    [[nodiscard]] bool preset_modified() const noexcept { return preset_modified_; }
+    [[nodiscard]] std::string preset_name() const { return identity_.name; }
+    [[nodiscard]] const PresetIdentity& identity() const noexcept { return identity_; }
+    // True when the configured values differ (exactly) from the preset
+    // loaded or adopted last; always true for an unsaved configuration.
+    [[nodiscard]] bool preset_modified() const;
     [[nodiscard]] bool eq_live() const noexcept { return eq_live_; }
     [[nodiscard]] ParamClass effective_class(ParamId id) const noexcept;
     [[nodiscard]] bool param_pending(ParamId id);
@@ -120,7 +185,9 @@ private:
     struct PendingReconfigure {
         std::uint64_t ticket{0};
         ChainConfig previous;
-        std::string previous_preset;
+        PresetIdentity previous_identity;
+        ChainConfig previous_loaded;
+        bool previous_first_check{false};
         Clock::time_point started;
         bool started_quiescence{false};
     };
@@ -136,11 +203,20 @@ private:
 
     std::uint64_t next_seq() noexcept { return ++seq_; }
     RequestOutcome reject(const char* code, std::string message, std::vector<std::string> params = {});
+    RequestOutcome load_candidate(const ChainConfig& candidate, const PresetIdentity& identity,
+                                  bool allow_reconfigure);
     RequestOutcome accept_reconfigure(const ChainConfig& candidate, std::vector<Change> writes,
-                                      TicketKind kind, const std::string& preset);
+                                      TicketKind kind, const PresetIdentity* identity);
     RequestOutcome accept_eq(const ChainConfig& candidate, std::vector<Change> writes);
     RequestOutcome accept_live(const ChainConfig& candidate, std::vector<Change> writes,
-                               TicketKind kind, const std::string& preset);
+                               TicketKind kind, const PresetIdentity* identity);
+    RequestOutcome accept_composite(const ChainConfig& candidate, std::vector<Change> writes,
+                                    const PresetIdentity& identity);
+    void step_composite();
+    void drop_composite();
+    void first_prepare_check();
+    void set_identity(const PresetIdentity& identity, const ChainConfig& loaded);
+    void label_ticket(Ticket& t, const PresetIdentity& identity) const;
     bool push_with_compaction(const backend::ControlCommand* cmds, std::size_t n);
     std::vector<dsp::LiveUpdate> live_updates(const ChainConfig& c, const std::vector<Change>& writes) const;
 
@@ -158,8 +234,25 @@ private:
     backend::StereoBridge& bridge_;
     ControllerOptions options_;
     ChainConfig desired_;
-    backend::Preset preset_;
-    bool preset_modified_{false};
+    PresetIdentity identity_;
+    ChainConfig loaded_;                 // configuration of the preset loaded / adopted last
+    StartupReport startup_;
+    bool first_prepare_checked_{false};
+    Fd preset_dir_;
+    Clock::time_point last_preset_check_{};
+
+    // A preset whose EQ differs, staged until its design is ready (M17):
+    // then the EQ switch and every live update go out as one batch.
+    struct PendingComposite {
+        std::uint64_t ticket{0};
+        ChainConfig candidate;
+        PresetIdentity identity;
+        std::uint64_t job_id{0};
+        enum class Stage { waiting, designing, ready } stage{Stage::waiting};
+        int slot{-1};
+        std::vector<float> coefficients;
+    };
+    std::optional<PendingComposite> composite_;
 
     TicketStore tickets_;
     std::uint64_t seq_{0};

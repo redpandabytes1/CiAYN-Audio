@@ -825,7 +825,7 @@ def phase_c(binary, work):
     guardian = Guardian([["systemctl", "--user", "stop", "ciayn-audio-routing.service"]])
     try:
         sink = TestSink("ciayn-test-A", 1)
-        rc, out = routing_cli("--binary", binary, "enable", "--target-sink", "ciayn-test-A")
+        rc, out = routing_cli("--binary", binary, "enable", "--preset", "neutral", "--target-sink", "ciayn-test-A")
         g, t = wait_for(lambda g: g.id("ciayn-audio-sink") is not None, 8)
         check(rc == 0 and t is not None,
               f"C: `ciayn-routing enable` started the filter as transient unit ({out.strip().splitlines()[-1] if out.strip() else ''})")
@@ -839,7 +839,7 @@ def phase_c(binary, work):
               f"C: `status --json` reports routing active, transient unit active, player -> CiAYN -> "
               f"ciayn-test-A, default unchanged")
         # Single instance.
-        rc, out = routing_cli("--binary", binary, "enable", "--target-sink", "ciayn-test-A")
+        rc, out = routing_cli("--binary", binary, "enable", "--preset", "neutral", "--target-sink", "ciayn-test-A")
         rc2, count = second_instance(binary)
         check(rc == 0 and "already running" in out and rc2 == 3 and count == 1,
               f"C: `enable` again reports 'already running'; a direct second instance exits {rc2} "

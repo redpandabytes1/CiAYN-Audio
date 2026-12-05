@@ -1,4 +1,4 @@
-# CiAYN Audio - Desktop GUI (v1: Milestone 14, v2 live controls: Milestone 16)
+# CiAYN Audio - Desktop GUI (v1: Milestone 14, v2 live controls: Milestone 16, user presets: Milestone 17)
 
 ## Purpose
 
@@ -128,6 +128,9 @@ every action and starts no process.
 - Polling continues, so the GUI recovers by itself when PipeWire returns.
 
 ### Preset change
+Since M17 this is the Dashboard's Presets card (see
+[User presets](#user-presets-milestone-17)). The M14 behaviour below still
+applies when the engine has no live control:
 - **Routing stopped:** choosing a preset only selects it for the next
   start. The choice is stored in the settings, and the effect pages switch
   to it.
@@ -150,7 +153,7 @@ CiAYN keeps running.
 | `ui/latencyUnit` | `ms` \| `samples` |
 | `ui/accent` | `teal` \| `amber` \| `violet` |
 | `ui/compact` | bool |
-| `routing/preferredPreset` | `neutral` \| `demo` |
+| `routing/preferredPreset` | `neutral` \| `demo` (until M16; M17 migrates it once into the preset store's `startup.json` and removes it) |
 | `window/geometry` | QRect |
 | `window/maximized` | bool |
 
@@ -452,3 +455,68 @@ while a change is in progress the EQ plot is dimmed and marked
 - Stage bypass and global DSP bypass are not part of the runtime API v1;
   the routing bypass (WirePlumber) stays on the Dashboard.
 - Only the built-in presets.
+
+## User presets (Milestone 17)
+
+The Dashboard's **Presets** card lists the factory presets (read-only) and
+the user's saved presets, and replaces the two preset tiles. File format,
+storage, engine commands and deletion rules are in
+[presets.md](presets.md).
+
+### Source files
+- `src/preset_manager.{h,cpp}`: `PresetManager`, a QML singleton over the
+  Qt-free `ciayn_presets` library. It provides the rows, the startup
+  selection and the operations (create, update, rename, duplicate, delete,
+  set startup), each returning `{ok, code, message, …}` with the store's
+  message shown verbatim. A `QFileSystemWatcher` (100 ms debounce) follows
+  changes made by other programs.
+- `qml/components/PresetList.qml`: the card and its dialogs (Save as /
+  Rename / Duplicate name dialog with live name validation; Delete with the
+  three cases and the startup-replacement selector; Update confirmation;
+  "Discard unsaved changes?").
+- `EngineControl`: `loadCustom` (a `load_config` mutation with the same
+  queue, ticket, uncertain-outcome and confirmation handling as M16
+  presets), `saveAs`, `updateActive`, `renamePreset`, `deletePreset`, and
+  the engine's identity (`presetSource`, `presetId`, `presetRevision`,
+  `detachedFrom`, `startupReport`, `presetsSupported`).
+
+### Behaviour
+- **Active** and **modified** come from the engine (`get_status`), never
+  from the GUI's selection. **Startup** comes from `startup.json`.
+- **Save as…** needs a settled engine (nothing queued or pending). It
+  snapshots the engine's values, creates the file, then sends
+  `adopt_preset` with those values. If the engine changed meanwhile, the
+  preset is kept and the engine shows "modified".
+- **Update “X”** (active user preset, modified) writes with the revision
+  last read. If another program changed the file, it is refused ("was
+  changed elsewhere") and nothing is written.
+- **Rename** of the active preset also renames it in the engine
+  (`adopt_preset` without values).
+- **Delete** follows the three cases of presets.md. When the deleted preset
+  is active, `detach_preset` is sent: the engine keeps the sound as
+  "Unsaved (was “X”)". A delete made while the GUI was away is detected on
+  reconnect, and `detach_preset` is sent then.
+- **Loading** a user preset goes live, with the reconfiguration dialog when
+  needed. Over unsaved changes, it first asks "Discard unsaved changes?".
+- **Routing off:** Load is disabled ("Start routing to load a preset") and
+  **Set as startup** is the action. Enable passes no preset (the helper
+  uses `startup`), and the effect pages show the startup preset's values
+  (`ciayn-preset-info --values` for a user preset).
+- **Directory:** `--preset-dir DIR`, else `$CIAYN_PRESET_DIR`, else
+  `$XDG_CONFIG_HOME/CiAYN/presets`. Every self-test mode uses a temporary
+  directory unless one is given; tests never touch `~/.config/CiAYN`.
+- **Factory titles.** Factory presets keep their M16 engine text
+  (`neutral`, `demo (modified)`) in the header and notices. The card and
+  the "Signal chain" heading use the titles Neutral and Demo.
+
+### Tests
+- `ciayn_gui_preset_manager_test`: the manager (listing with invalid and
+  incompatible rows, name rules, replacements, migration, the watcher) and
+  a deletion while disconnected, then `detach_preset` on reconnect.
+- `ciayn_gui_engine_control_test`, `uncertainOutcome` row "e": a lost
+  `load_config` response is never resent.
+- `ciayn_gui_qml_presets_test` (`--self-test-presets`): the whole workflow
+  through the real UI against the simulator, verified with `ciayn-ctl` and
+  the files; no routing command is ever run.
+- The M16 self-tests use `presetLoad_demo` (the card's Load button) instead
+  of the old tile, and accept the discard prompt.

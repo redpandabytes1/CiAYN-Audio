@@ -8,7 +8,8 @@
 //   {"v":1, "id":<echoed>, "ok":false, "error":{"code":"...", "message":"...", "params":[...]}}
 //
 // Commands: hello, get_status, get_parameters, set_parameters, load_preset,
-// get_ticket. set_parameters / load_preset answer with the ticket object
+// get_ticket; M17 (additive): load_config (a complete configuration, one
+// ticket), adopt_preset / detach_preset (identity only, answered at once). set_parameters / load_preset answer with the ticket object
 // once the ticket is terminal or after 250 ms (then "state":"pending").
 //
 // Control thread only.
@@ -84,6 +85,7 @@ private:
     json::Value hello() const;
     json::Value status();
     json::Value parameters();
+    void identity_fields(json::Value& r) const;
 
     LiveController& ctl_;
     ProtocolOptions options_;

@@ -1,4 +1,5 @@
 #include <ciayn/control/protocol.hpp>
+#include <ciayn/control/param_json.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -13,32 +14,13 @@ namespace ciayn::control {
 
 namespace {
 
-struct Failure {
-    std::string code;
-    std::string message;
-    std::vector<std::string> params;
-};
+using Failure = ParamError;
 
 json::Value names(const std::vector<std::string>& v)
 {
     json::Value a = json::Value::array();
     for (const auto& s : v)
         a.push(s);
-    return a;
-}
-
-json::Value value_json(ParamId id, const ParamValue& v)
-{
-    if (info(id).type != ParamType::bands)
-        return v.number;
-    json::Value a = json::Value::array();
-    for (const auto& b : v.bands) {
-        json::Value o = json::Value::object();
-        o.set("frequency_hz", b.frequency_hz);
-        o.set("gain_db", b.gain_db);
-        o.set("bandwidth_octaves", b.bandwidth_octaves);
-        a.push(std::move(o));
-    }
     return a;
 }
 
@@ -69,36 +51,57 @@ std::optional<Failure> optional_bool(const json::Value& req, const char* key, bo
     return std::nullopt;
 }
 
-// Parses one change value according to the parameter's type.
-std::optional<Failure> parse_value(ParamId id, const json::Value& v, ParamValue& out)
+bool valid_preset_id(const std::string& s)
 {
-    const ParamInfo& p = info(id);
-    const std::vector<std::string> who{p.name};
-    if (p.type == ParamType::bands) {
-        if (!v.is_array())
-            return Failure{"invalid_value", std::string(p.name) + " must be an array of bands", who};
-        if (v.items().size() > dsp::FirEqualizerConfig::max_bands)
-            return Failure{"out_of_range", "at most " + std::to_string(dsp::FirEqualizerConfig::max_bands)
-                               + " bands", who};
-        for (const json::Value& b : v.items()) {
-            if (!b.is_object())
-                return Failure{"invalid_value", "each band must be an object", who};
-            const json::Value* f = b.find("frequency_hz");
-            const json::Value* g = b.find("gain_db");
-            const json::Value* w = b.find("bandwidth_octaves");
-            if (b.members().size() != 3 || f == nullptr || g == nullptr || w == nullptr
-                || !f->is_number() || !g->is_number() || !w->is_number())
-                return Failure{"invalid_value",
-                               "a band is {frequency_hz, gain_db, bandwidth_octaves} (numbers)", who};
-            out.bands.push_back({f->as_number(), g->as_number(), w->as_number()});
-        }
+    return s.size() == 32
+        && std::all_of(s.begin(), s.end(), [](char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); });
+}
+
+// label: {"source":"custom","id":<32 hex>,"name":<string>,"revision":<int>}
+// or {"source":"unsaved"}. Display information only (M17).
+std::optional<Failure> parse_label(const json::Value* v, bool require_custom, PresetIdentity& out)
+{
+    out = PresetIdentity{};
+    out.source = PresetIdentity::Source::unsaved;
+    out.name = "unsaved";
+    if (v == nullptr) {
+        if (require_custom)
+            return Failure{"bad_request", "label is required", {}};
         return std::nullopt;
     }
-    if (!v.is_number())
-        return Failure{"invalid_value", std::string(p.name) + " must be a number", who};
-    out.number = v.as_number();
-    if (p.type == ParamType::integer && out.number != std::floor(out.number))
-        return Failure{"invalid_value", std::string(p.name) + " must be an integer", who};
+    if (!v->is_object())
+        return Failure{"bad_request", "label must be an object", {}};
+    for (const auto& [k, x] : v->members()) {
+        static_cast<void>(x);
+        if (k != "source" && k != "id" && k != "name" && k != "revision")
+            return Failure{"bad_request", "unknown label member: " + k, {}};
+    }
+    const json::Value* src = v->find("source");
+    if (src == nullptr || !src->is_string())
+        return Failure{"bad_request", "label.source must be \"custom\" or \"unsaved\"", {}};
+    if (src->as_string() == "unsaved" && !require_custom) {
+        if (v->members().size() != 1)
+            return Failure{"bad_request", "an unsaved label has no id, name or revision", {}};
+        return std::nullopt;
+    }
+    if (src->as_string() != "custom")
+        return Failure{"bad_request",
+                       require_custom ? "label.source must be \"custom\"" : "label.source must be \"custom\" or \"unsaved\"",
+                       {}};
+    const json::Value* pid = v->find("id");
+    const json::Value* name = v->find("name");
+    const json::Value* rev = v->find("revision");
+    if (pid == nullptr || !pid->is_string() || !valid_preset_id(pid->as_string()))
+        return Failure{"bad_request", "label.id must be 32 lowercase hexadecimal characters", {}};
+    if (name == nullptr || !name->is_string() || name->as_string().empty() || name->as_string().size() > 256)
+        return Failure{"bad_request", "label.name must be a non-empty string (at most 256 bytes)", {}};
+    for (unsigned char c : name->as_string())
+        if (c < 0x20 || c == 0x7f)
+            return Failure{"bad_request", "label.name contains a control character", {}};
+    if (rev == nullptr || !rev->is_number() || rev->as_number() < 1 || rev->as_number() > 9.0e15
+        || rev->as_number() != std::floor(rev->as_number()))
+        return Failure{"bad_request", "label.revision must be a positive integer", {}};
+    out = PresetIdentity::custom(pid->as_string(), name->as_string(), static_cast<std::uint64_t>(rev->as_number()));
     return std::nullopt;
 }
 
@@ -166,6 +169,10 @@ json::Value Protocol::ticket_object(std::uint64_t id)
     }
     if (!t->preset.empty())
         o.set("preset", t->preset);
+    if (!t->preset_source.empty())
+        o.set("preset_source", t->preset_source);
+    if (!t->preset_id.empty())
+        o.set("preset_id", t->preset_id);
     auto param_names = [](const std::vector<ParamId>& ids) {
         json::Value a = json::Value::array();
         for (ParamId p : ids)
@@ -221,7 +228,8 @@ json::Value Protocol::hello() const
     caps.set("response_wait_ms", static_cast<std::uint64_t>(options_.response_wait.count()));
     caps.set("ticket_history", static_cast<std::uint64_t>(TicketStore::capacity));
     json::Value cmds = json::Value::array();
-    for (const char* c : {"hello", "get_status", "get_parameters", "set_parameters", "load_preset", "get_ticket"})
+    for (const char* c : {"hello", "get_status", "get_parameters", "set_parameters", "load_preset", "get_ticket",
+                          "load_config", "adopt_preset", "detach_preset"})
         cmds.push(c);
     for (const auto& c : options_.extra_commands)
         cmds.push(c);
@@ -230,6 +238,11 @@ json::Value Protocol::hello() const
     presets.push("neutral");
     presets.push("demo");
     caps.set("presets", std::move(presets));
+    // M17 (additive): complete-configuration loads and preset identity.
+    caps.set("load_config", true);
+    caps.set("adopt_preset", true);
+    caps.set("detach_preset", true);
+    caps.set("max_line", static_cast<std::uint64_t>(ServerLimits{}.max_line));
     r.set("capabilities", std::move(caps));
     return r;
 }
@@ -253,8 +266,18 @@ json::Value Protocol::status()
     r.set("state", state);
     r.set("mode", ctl_.mode());
     r.set("instance_id", instance_id_);
-    r.set("preset", ctl_.preset_name());
-    r.set("preset_modified", ctl_.preset_modified());
+    ctl_.check_active_preset();
+    identity_fields(r);
+    if (const StartupReport& st = ctl_.startup_report(); st.present) {
+        json::Value o = json::Value::object();
+        o.set("requested", st.requested);
+        o.set("loaded", st.loaded);
+        if (st.error.empty())
+            o.set("error", json::Value());
+        else
+            o.set("error", st.error);
+        r.set("startup", std::move(o));
+    }
     r.set("sample_rate", b.prepared_rate());
     r.set("observed_rate", b.observed_rate());
     const std::uint32_t lat = b.prepared_rate() != 0 ? b.latency_samples() : 0;
@@ -314,8 +337,31 @@ json::Value Protocol::status()
     return r;
 }
 
+void Protocol::identity_fields(json::Value& r) const
+{
+    const PresetIdentity& p = ctl_.identity();
+    r.set("preset", p.name);
+    r.set("preset_modified", ctl_.preset_modified());
+    r.set("preset_source", to_string(p.source));
+    if (p.source == PresetIdentity::Source::custom) {
+        r.set("preset_id", p.id);
+        r.set("preset_revision", p.revision);
+    } else {
+        r.set("preset_id", json::Value());
+        r.set("preset_revision", json::Value());
+    }
+    if (p.source == PresetIdentity::Source::unsaved && !p.detached_id.empty()) {
+        json::Value d = json::Value::object();
+        d.set("id", p.detached_id);
+        d.set("name", p.detached_name);
+        d.set("reason", p.detached_reason);
+        r.set("detached_from", std::move(d));
+    }
+}
+
 json::Value Protocol::parameters()
 {
+    ctl_.check_active_preset();
     json::Value list = json::Value::array();
     const ChainConfig& cfg = ctl_.desired();
     for (const ParamInfo& p : parameter_table()) {
@@ -365,8 +411,7 @@ json::Value Protocol::parameters()
         list.push(std::move(o));
     }
     json::Value r = json::Value::object();
-    r.set("preset", ctl_.preset_name());
-    r.set("preset_modified", ctl_.preset_modified());
+    identity_fields(r);
     r.set("parameters", std::move(list));
     return r;
 }
@@ -462,6 +507,52 @@ std::optional<std::string> Protocol::handle_request(ClientId client, const std::
         if (!backend::parse_preset(p->as_string().c_str(), preset))
             return error_response(id, "invalid_value", "unknown preset: " + p->as_string() + " (neutral, demo)");
         outcome = ctl_.load_preset(preset, allow);
+    } else if (cmd == "load_config") {
+        if (auto f = allowed(req, {"parameters", "label", "allow_reconfigure"}))
+            return fail(*f);
+        bool allow = false;
+        if (auto f = optional_bool(req, "allow_reconfigure", allow))
+            return fail(*f);
+        const json::Value* params = req.find("parameters");
+        if (params == nullptr)
+            return error_response(id, "bad_request", "parameters (a complete configuration) is required");
+        ChainConfig cfg = ctl_.desired();
+        if (auto f = parse_parameter_set(*params, true, cfg))
+            return fail(*f);
+        PresetIdentity label;
+        if (auto f = parse_label(req.find("label"), false, label))
+            return fail(*f);
+        outcome = ctl_.load_config(cfg, std::move(label), allow);
+    } else if (cmd == "adopt_preset" || cmd == "detach_preset") {
+        // Identity only: synchronous, no ticket, no audio change.
+        RequestOutcome o;
+        if (cmd == "adopt_preset") {
+            if (auto f = allowed(req, {"label", "parameters"}))
+                return fail(*f);
+            PresetIdentity label;
+            if (auto f = parse_label(req.find("label"), true, label))
+                return fail(*f);
+            const json::Value* params = req.find("parameters");
+            ChainConfig cfg = ctl_.desired();
+            if (params != nullptr) {
+                if (auto f = parse_parameter_set(*params, true, cfg))
+                    return fail(*f);
+            }
+            o = ctl_.adopt_preset(std::move(label), params != nullptr ? &cfg : nullptr);
+        } else {
+            // "preset_id": "id" is the request id of every command.
+            if (auto f = allowed(req, {"preset_id"}))
+                return fail(*f);
+            const json::Value* pid = req.find("preset_id");
+            if (pid == nullptr || !pid->is_string() || !valid_preset_id(pid->as_string()))
+                return error_response(id, "bad_request", "preset_id must be 32 lowercase hexadecimal characters");
+            o = ctl_.detach_preset(pid->as_string(), "deleted");
+        }
+        if (!o.ok)
+            return error_response(id, o.code, o.message, o.params);
+        json::Value res = json::Value::object();
+        identity_fields(res);
+        return ok_response(id, std::move(res));
     } else {
         if (options_.extra) {
             if (std::optional<ProtocolOptions::Extra> e = options_.extra(cmd, req)) {

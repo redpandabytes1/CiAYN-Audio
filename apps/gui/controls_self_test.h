@@ -24,10 +24,20 @@ namespace ciayn::gui {
 
 class CiaynController;
 class EngineControl;
+class PresetManager;
 
 int runControlsSelfTest(QObject* root, CiaynController& controller, EngineControl& engine,
                         const QStringList& warnings);
 int runLiveControlsSelfTest(QObject* root, CiaynController& controller, EngineControl& engine,
                             const QStringList& warnings);
+// --self-test-presets (M17, CTest): against ciayn-control-sim and a temporary
+// preset directory, through the real UI: Save As, edit + Update, Load of a
+// custom preset (live, then one that needs a reconfiguration: cancel, then
+// confirm), Duplicate, Rename of the active preset, Set as startup, the
+// "discard unsaved changes" prompt, and Delete in its three cases (active,
+// startup, both) with the startup replacement; each result is verified in
+// the engine (ciayn-ctl) and in the preset files.
+int runPresetsSelfTest(QObject* root, CiaynController& controller, EngineControl& engine,
+                       PresetManager& presets, const QStringList& warnings);
 
 } // namespace ciayn::gui

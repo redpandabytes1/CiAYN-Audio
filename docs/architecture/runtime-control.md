@@ -1,4 +1,4 @@
-# CiAYN Audio - Runtime Control API (v1, Milestone 15)
+# CiAYN Audio - Runtime Control API (v1, Milestone 15; M16 and M17 additions)
 
 ## Purpose
 
@@ -195,6 +195,35 @@ All additive; existing clients are unaffected.
 
 The desktop GUI is a client of this API since M16; see
 [gui.md](gui.md#gui-v2-live-controls-milestone-16).
+
+### Additions in M17 (protocol still v1)
+
+User presets; all additive. Details in [presets.md](presets.md).
+
+| Command | Arguments | Effect |
+|---|---|---|
+| `load_config` | `parameters` (all 21), `label?`, `allow_reconfigure?` | Applies a complete configuration as one ticket, all-or-nothing: no change → applied; a reconfigure-class difference → `requires_reconfigure` or one re-prepare with full rollback; otherwise one batch (with an EQ change: the FIR is designed first, then one batch carries `eq_switch` and the live updates). `label`: `{"source":"custom","id","name","revision"}` or `{"source":"unsaved"}`. |
+| `adopt_preset` | `label` (custom), `parameters?` | Synchronous identity change, no audio change. With `parameters`: they must equal the engine's values exactly (else `conflict`); used after Save As / Update. Without: a rename of the active preset (same id). |
+| `detach_preset` | `preset_id` | Synchronous, no audio change, no ticket: the active custom preset was deleted, so the identity becomes `unsaved` with `detached_from {id, name, reason}`. Idempotent; another id → `conflict`. (`id` is the request id of every command, hence `preset_id`.) |
+
+- **New fields** in `get_status` and `get_parameters`: `preset_source`
+  (`factory` | `custom` | `unsaved`), `preset_id`, `preset_revision`,
+  `detached_from`, and in `get_status` `startup {requested, loaded,
+  error}`. `preset` is the custom name, or `unsaved`.
+- **`preset_modified`** now means "differs from the configuration loaded
+  or adopted" (an exact comparison), so a change and a change back clear
+  it. It is always true when unsaved.
+- **Tickets** carry `preset_source` and `preset_id` when they load a
+  configuration.
+- **`hello.capabilities`**: `load_config`, `adopt_preset`, `detach_preset`
+  (true) and `max_line` (16384). Clients disable user-preset loads against
+  an engine without them.
+- While a staged configuration waits for its EQ design, other mutations get
+  `reconfigure_in_progress` (M16 clients already retry).
+- The engine checks, at most once a second when serving `get_status` /
+  `get_parameters`, that its active custom preset's file still exists. If
+  not, it detaches itself (`reason: "missing"`).
+- `load_preset neutral|demo` responses are unchanged.
 
 ## Parameters
 

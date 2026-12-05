@@ -103,6 +103,16 @@ QString AppSettings::preferredPreset() const
     return p == QStringLiteral("demo") ? p : QStringLiteral("neutral");
 }
 
+QString AppSettings::takeStoredPreferredPreset()
+{
+    if (!settings_->contains(kPreset))
+        return {};
+    const QString p = preferredPreset();
+    settings_->remove(kPreset);
+    emit preferredPresetChanged();
+    return p;
+}
+
 void AppSettings::setPreferredPreset(const QString& preset)
 {
     if (preset != QStringLiteral("neutral") && preset != QStringLiteral("demo"))

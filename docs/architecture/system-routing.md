@@ -241,11 +241,12 @@ A stdlib-only Python script.
 | Command | Effect |
 |---|---|
 | `ciayn-routing status [--json]` | Routing on/off/bypassed, service state, default output, which streams go through CiAYN and where its output goes, graph health check (exit 1 on problems) |
-| `ciayn-routing enable` | Starts routing until disabled or logout. Uses the installed unit if present, otherwise a **transient** `systemd-run --user` unit `ciayn-audio-routing` (no files). Clears a runtime bypass. **Refuses** if the other unit is running or a CiAYN filter already exists outside systemd; reports "already running" for its own unit. |
+| `ciayn-routing enable [--preset P] [--preset-dir DIR]` | Starts routing until disabled or logout. The preset defaults to `startup` (the user's startup preset, M17); the absolute preset directory is always passed to the engine. Uses the installed unit if present, otherwise a **transient** `systemd-run --user` unit `ciayn-audio-routing` (no files). Clears a runtime bypass. **Refuses** if the other unit is running or a CiAYN filter already exists outside systemd; reports "already running" for its own unit. |
 | `ciayn-routing enable --persistent` | (after `install`) `systemctl --user enable --now ciayn-audio`: also starts with PipeWire at every login |
 | `ciayn-routing disable` | Stops routing, removes autostart; applications go direct |
 | `ciayn-routing bypass on\|off` | Runtime bypass through the `filters` metadata (`filter.smart.disabled`); not persistent |
-| `ciayn-routing install [--preset neutral\|demo]` | Copies the binary and writes the user unit. **Starts nothing.** |
+| `ciayn-routing install [--preset P] [--preset-dir DIR]` | Copies the binary and writes the user unit (`ExecStart=… --smart --preset startup --preset-dir DIR` by default). **Starts nothing.** |
+| `ciayn-routing restart [--preset P] [--preset-dir DIR]` | Restarts the transient unit (used by the GUI when live control is unavailable) |
 | `ciayn-routing uninstall` | Stops and disables, removes exactly the installed files, restores any backup |
 
 `status` also reports `control_socket`: the runtime-control socket (M15) of
@@ -253,6 +254,19 @@ the running instance, taken from its `--control-socket` argument or the
 default `$XDG_RUNTIME_DIR/ciayn-audio/control.sock`. It is `null` when
 control is disabled or the socket is absent. Live parameter changes go
 through `tools/ciayn-ctl`. See [runtime-control.md](runtime-control.md).
+
+**Presets (M17).** `P` is `neutral`, `demo`, `startup` or `custom:<id>`;
+the default is `startup`. The engine resolves it at each start, before the
+first audio cycle, so a crash restart (`Restart=on-failure`, same argv), a
+re-enable and a reboot with the installed unit all run the current startup
+preset. If it cannot be loaded, the engine runs neutral and reports why in
+`get_status.startup`; it does not crash-loop. `status.running_preset`
+shows the argv value (`startup`, `custom:<id>`); the engine's real
+identity is in `ciayn-ctl status`. The preset directory is resolved by the
+tool (`$XDG_CONFIG_HOME/CiAYN/presets`) and passed as an absolute path,
+because the systemd user manager may not share the shell's environment.
+Values with `%` or `$` are escaped for the unit file. See
+[presets.md](presets.md).
 
 `enable --preset demo` selects the preset for a transient run.
 `--binary PATH` selects the `ciayn-audio` to use. The default is the

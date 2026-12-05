@@ -150,7 +150,7 @@ def main():
     try:
         sink = rv.TestSink(SINK, 1)
         print("\n== 1. Routing (CLI) and test signal")
-        rc, out = rv.routing_cli("--binary", binary, "enable", "--target-sink", SINK)
+        rc, out = rv.routing_cli("--binary", binary, "enable", "--preset", "neutral", "--target-sink", SINK)
         g, t = rv.wait_for(lambda g: g.id("ciayn-audio-sink") is not None, 8)
         pid0 = main_pid()
         check(rc == 0 and t is not None and pid0 is not None,

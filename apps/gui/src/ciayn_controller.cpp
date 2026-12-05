@@ -24,9 +24,28 @@ constexpr int kStatusExitIssues = 1;      // valid JSON, graph problems listed
 constexpr int kStatusExitNoPipeWire = 3;  // valid JSON, PipeWire unavailable
 constexpr int kMaxActivity = 8;
 
-bool validPreset(const QString& p)
+bool factoryPreset(const QString& p)
 {
     return p == QStringLiteral("neutral") || p == QStringLiteral("demo");
+}
+
+// neutral, demo or custom:<32 lowercase hex> (M17).
+bool validPreset(const QString& p)
+{
+    if (factoryPreset(p))
+        return true;
+    if (!p.startsWith(QStringLiteral("custom:")) || p.size() != 7 + 32)
+        return false;
+    for (const QChar c : p.mid(7))
+        if (!((c >= QLatin1Char('0') && c <= QLatin1Char('9')) || (c >= QLatin1Char('a') && c <= QLatin1Char('f'))))
+            return false;
+    return true;
+}
+
+// A preset key of the engine's live state: also "unsaved".
+bool validLiveKey(const QString& p)
+{
+    return validPreset(p) || p == QStringLiteral("unsaved");
 }
 
 QString lastLine(const QByteArray& text)
@@ -128,7 +147,7 @@ double CiaynController::latencyMs() const noexcept
 QString CiaynController::displayedPreset() const
 {
     // The effect pages show what actually runs; otherwise the next preset.
-    if (routingRunning() && validPreset(runningPreset()))
+    if (routingRunning() && validLiveKey(runningPreset()))
         return runningPreset();
     return selectedPreset_;
 }
@@ -150,7 +169,12 @@ QStringList CiaynController::statusArguments() const
 QStringList CiaynController::enableArguments(const QString& preset) const
 {
     QStringList a = baseArguments();
-    a << QStringLiteral("enable") << QStringLiteral("--preset") << preset;
+    a << QStringLiteral("enable");
+    // Empty: the helper's default (the startup selection, M17).
+    if (!preset.isEmpty())
+        a << QStringLiteral("--preset") << preset;
+    if (!config_.presetDir.isEmpty())
+        a << QStringLiteral("--preset-dir") << config_.presetDir;
     if (!config_.testTargetSink.isEmpty())
         a << QStringLiteral("--target-sink") << config_.testTargetSink;
     return a;
@@ -167,6 +191,8 @@ QStringList CiaynController::restartArguments(const QString& preset) const
 {
     QStringList a = baseArguments();
     a << QStringLiteral("restart") << QStringLiteral("--preset") << preset;
+    if (!config_.presetDir.isEmpty())
+        a << QStringLiteral("--preset-dir") << config_.presetDir;
     if (!config_.testTargetSink.isEmpty())
         a << QStringLiteral("--target-sink") << config_.testTargetSink;
     return a;
@@ -270,9 +296,12 @@ void CiaynController::enableRouting()
         setError(tr("Cannot enable routing: PipeWire is not available."));
         return;
     }
-    commandPreset_ = selectedPreset_;
-    startCommand(QStringLiteral("enable"), enableArguments(selectedPreset_), RoutingStarting,
-                 tr("Enabling routing (%1 preset)…").arg(selectedPreset_));
+    // With user presets (M17) the engine reads the startup selection itself.
+    const QString preset = startupHandler_ ? QString() : selectedPreset_;
+    commandPreset_ = preset;
+    startCommand(QStringLiteral("enable"), enableArguments(preset), RoutingStarting,
+                 preset.isEmpty() ? tr("Enabling routing (startup preset)…")
+                                  : tr("Enabling routing (%1 preset)…").arg(preset));
 }
 
 void CiaynController::disableRouting()
@@ -306,6 +335,13 @@ void CiaynController::requestPreset(const QString& preset)
         emit presetConfirmationRequested(preset);
         return;
     }
+    if (startupHandler_) {
+        // M17: the next start uses the startup selection of the preset store.
+        if (!startupHandler_(preset))
+            return;
+        setStartupSelection(preset);
+        return;
+    }
     if (preset != selectedPreset_) {
         selectedPreset_ = preset;
         if (settings_ != nullptr)
@@ -313,6 +349,15 @@ void CiaynController::requestPreset(const QString& preset)
         emit presetChanged();
         requestPresetInfo();
     }
+}
+
+void CiaynController::setStartupSelection(const QString& selection)
+{
+    if (!validPreset(selection) || selection == selectedPreset_)
+        return;
+    selectedPreset_ = selection;
+    emit presetChanged();
+    requestPresetInfo();
 }
 
 void CiaynController::confirmPresetChange()
@@ -347,7 +392,7 @@ void CiaynController::onCommandFinished(const HelperResult& result)
         if (lastMessage_.isEmpty())
             lastMessage_ = tr("Done.");
         if (command == QStringLiteral("restart") || command == QStringLiteral("enable")) {
-            if (selectedPreset_ != commandPreset_) {
+            if (!startupHandler_ && !commandPreset_.isEmpty() && selectedPreset_ != commandPreset_) {
                 selectedPreset_ = commandPreset_;
                 if (settings_ != nullptr)
                     settings_->setPreferredPreset(commandPreset_);
@@ -370,7 +415,7 @@ void CiaynController::onCommandFinished(const HelperResult& result)
 
 void CiaynController::setLiveState(const QString& preset, const QString& valuesJson)
 {
-    const QString p = validPreset(preset) ? preset : QString();
+    const QString p = validLiveKey(preset) ? preset : QString();
     if (p == runningPresetOverride_ && valuesJson == liveInfoValues_ && p == liveInfoPreset_)
         return;
     const bool presetChangedNow = p != runningPresetOverride_;
@@ -388,7 +433,7 @@ void CiaynController::noteLivePreset(const QString& preset)
 {
     if (!validPreset(preset))
         return;
-    if (preset != selectedPreset_) {
+    if (!startupHandler_ && preset != selectedPreset_) {
         selectedPreset_ = preset;
         if (settings_ != nullptr)
             settings_->setPreferredPreset(preset);
@@ -405,7 +450,19 @@ void CiaynController::requestPresetInfo()
     const int rate = status_.sampleRate > 0 ? status_.sampleRate : 48000;
     // With runtime control, the values in effect (not only the preset's).
     const bool live = routingRunning() && !liveInfoValues_.isEmpty() && preset == liveInfoPreset_;
-    const QString values = live ? liveInfoValues_ : QString();
+    QString values = live ? liveInfoValues_ : QString();
+    // A custom preset (routing off, or not connected): its saved values on
+    // top of neutral (a complete set, so the base does not matter).
+    if (!live && !factoryPreset(preset) && customValues_)
+        values = customValues_(preset);
+    if (!factoryPreset(preset) && values.isEmpty()) {
+        presetInfo_.clear();
+        presetInfoLive_ = false;
+        presetInfoError_ = tr("The values of this preset are not available.");
+        presetInfoKey_.clear();
+        emit presetInfoChanged();
+        return;
+    }
     const QString key = preset + QLatin1Char('@') + QString::number(rate) + QLatin1Char('|') + values;
     if (key == presetInfoKey_ || !helperAvailable_)
         return;
@@ -416,8 +473,8 @@ void CiaynController::requestPresetInfo()
     presetInfoQueued_ = false;
     presetInfoKey_ = key;
     presetInfoRequestLive_ = live;
-    QStringList args = presetInfoArguments(preset, rate);
-    if (live)
+    QStringList args = presetInfoArguments(factoryPreset(preset) ? preset : QStringLiteral("neutral"), rate);
+    if (!values.isEmpty())
         args << QStringLiteral("--values") << values;
     infoProc_.start(config_.helperPath, args, config_.statusTimeoutMs);
 }

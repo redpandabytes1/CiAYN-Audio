@@ -136,14 +136,17 @@ control::ProtocolOptions protocol_options(const std::string& path)
 
 } // namespace
 
-ControlHost::ControlHost(pw_loop* loop, backend::StereoBridge& bridge, backend::Preset preset, const char* mode,
+ControlHost::ControlHost(pw_loop* loop, backend::StereoBridge& bridge, control::PresetIdentity identity,
+                         control::StartupReport startup, control::Fd preset_dir, const char* mode,
                          control::ControlEndpoint endpoint, std::string path)
     : loop_(loop)
-    , controller_(bridge, preset, controller_options(mode))
+    , controller_(bridge, std::move(identity), controller_options(mode))
     , protocol_(controller_, protocol_options(path))
     , server_(loop_, protocol_)
     , path_(std::move(path))
 {
+    controller_.set_startup_report(std::move(startup));
+    controller_.set_preset_dir(std::move(preset_dir));
     protocol_.set_completer([this](control::ClientId c, const std::string& line) { server_.complete(c, line); });
     server_.start(std::move(endpoint), control::Identity::current().euid);
     if (!controller_.eq_live())

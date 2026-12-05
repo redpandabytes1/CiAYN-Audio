@@ -108,6 +108,9 @@ public:
         bool autoPoll{true};
         // Testing only: restrict enable/restart to one sink (--target-sink).
         QString testTargetSink;
+        // User preset directory passed to enable/restart (--preset-dir, M17);
+        // empty: the helper's default.
+        QString presetDir;
     };
 
     explicit CiaynController(Config config, AppSettings* settings = nullptr,
@@ -163,6 +166,20 @@ public:
     void setLivePresetHandler(std::function<bool(const QString&)> handler)
     {
         livePresetHandler_ = std::move(handler);
+    }
+    // User presets (M17). When set, the selection for the next start is the
+    // preset store's startup selection: requestPreset() with routing off
+    // writes it through `handler` (false: refused), Enable passes no preset
+    // (the helper's default reads it), and setStartupSelection() mirrors it.
+    void setStartupHandler(std::function<bool(const QString&)> handler)
+    {
+        startupHandler_ = std::move(handler);
+    }
+    void setStartupSelection(const QString& selection);
+    // The saved values (compact JSON) of "custom:<id>", for preset-info.
+    void setCustomValuesProvider(std::function<QString(const QString&)> provider)
+    {
+        customValues_ = std::move(provider);
     }
     QString lastUpdated() const { return lastUpdated_; }
 
@@ -257,6 +274,8 @@ private:
     QString liveInfoValues_;     // effect (compact JSON), from EngineControl
     QString runningPresetOverride_;   // the engine's live preset (load_preset)
     std::function<bool(const QString&)> livePresetHandler_;
+    std::function<bool(const QString&)> startupHandler_;
+    std::function<QString(const QString&)> customValues_;
 
     QString operation_;
     QString lastError_;

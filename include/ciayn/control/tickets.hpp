@@ -36,7 +36,9 @@ struct Ticket {
     std::uint64_t accept_seq{0};     // acceptance order; covered by a prepare with P >= accept_seq
     std::uint64_t confirm_seq{0};    // queued seq confirming it in a normal step (0: none yet)
     std::vector<std::pair<ParamId, ParamValue>> writes;
-    std::string preset;              // load_preset: the preset name
+    std::string preset;              // load_preset / load_config: the preset name
+    std::string preset_source;       // "factory" | "custom" (M17; empty: not a preset)
+    std::string preset_id;           // custom preset id
     TicketState state{TicketState::pending};
 
     // superseded

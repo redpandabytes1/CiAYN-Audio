@@ -129,9 +129,11 @@ ciayn_enable_warnings(ciayn_backend)
 add_library(ciayn_control STATIC
     src/control/json.cpp
     src/control/secure_dir.cpp
+    src/control/safe_file.cpp
     src/control/event_loop.cpp
     src/control/control_server.cpp
     src/control/parameters.cpp
+    src/control/param_json.cpp
     src/control/eq_designer.cpp
     src/control/live_controller.cpp
     src/control/protocol.cpp
@@ -149,8 +151,25 @@ target_compile_definitions(ciayn_control PRIVATE CIAYN_ENGINE_VERSION="${PROJECT
 
 ciayn_enable_warnings(ciayn_control)
 
+# User presets (M17): file format, storage, startup resolution. Qt-free;
+# used by the engine (startup), the tools and the GUI.
+add_library(ciayn_presets STATIC
+    src/presets/preset_file.cpp
+    src/presets/preset_store.cpp
+    src/presets/startup.cpp
+)
+
+target_link_libraries(ciayn_presets
+    PUBLIC
+        ciayn_control
+)
+
+target_compile_definitions(ciayn_presets PRIVATE CIAYN_ENGINE_VERSION="${PROJECT_VERSION}")
+
+ciayn_enable_warnings(ciayn_presets)
+
 # The engine libraries must never depend on Qt.
-foreach(_ciayn_engine_lib ciayn_dsp_core ciayn_backend ciayn_control)
+foreach(_ciayn_engine_lib ciayn_dsp_core ciayn_backend ciayn_control ciayn_presets)
     get_target_property(_ciayn_libs ${_ciayn_engine_lib} LINK_LIBRARIES)
     if(_ciayn_libs AND _ciayn_libs MATCHES "Qt[0-9]*::")
         message(FATAL_ERROR "${_ciayn_engine_lib} must not link Qt (${_ciayn_libs})")
@@ -175,6 +194,24 @@ set_target_properties(ciayn-preset-info PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
 )
 
+# User preset manager (M17): list / show / validate / save / update /
+# rename / duplicate / delete / startup. Engine libraries only (no Qt, no
+# PipeWire); used by tools/ciayn-ctl and on its own.
+add_executable(ciayn-presets
+    apps/presets_cli/main.cpp
+)
+
+target_link_libraries(ciayn-presets
+    PRIVATE
+        ciayn_presets
+)
+
+ciayn_enable_warnings(ciayn-presets)
+
+set_target_properties(ciayn-presets PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
+)
+
 # Control simulator (M15): the full control stack with a simulated audio
 # thread instead of PipeWire; used by the ciayn-ctl tests.
 add_executable(ciayn-control-sim
@@ -183,7 +220,7 @@ add_executable(ciayn-control-sim
 
 target_link_libraries(ciayn-control-sim
     PRIVATE
-        ciayn_control
+        ciayn_presets
 )
 
 ciayn_enable_warnings(ciayn-control-sim)
@@ -251,7 +288,7 @@ if(CIAYN_BUILD_PIPEWIRE)
 
     target_link_libraries(ciayn-audio
         PRIVATE
-            ciayn_control
+            ciayn_presets
             PkgConfig::PIPEWIRE
     )
 
@@ -358,6 +395,16 @@ if(BUILD_TESTING)
     ciayn_add_control_test(ciayn_parameter_registry_test tests/unit/parameter_registry_test.cpp)
     ciayn_add_control_test(ciayn_protocol_test tests/unit/protocol_test.cpp)
     ciayn_add_control_test(ciayn_control_stress_test tests/unit/control_stress_test.cpp)
+    ciayn_add_control_test(ciayn_load_config_test tests/unit/load_config_test.cpp)
+
+    # ---- user presets (M17) ----
+    function(ciayn_add_presets_test name source)
+        ciayn_add_unit_test(${name} ${source})
+        target_link_libraries(${name} PRIVATE ciayn_presets)
+    endfunction()
+
+    ciayn_add_presets_test(ciayn_preset_file_test tests/unit/preset_file_test.cpp)
+    ciayn_add_presets_test(ciayn_preset_store_test tests/unit/preset_store_test.cpp)
 
     # Routing control tool (install/uninstall in a fake HOME, graph checks).
     find_package(Python3 COMPONENTS Interpreter)
@@ -377,6 +424,15 @@ if(BUILD_TESTING)
                 $<TARGET_FILE:ciayn-preset-info>
         )
 
+        # User presets (M17): ciayn-presets and simulator start-up.
+        add_test(
+            NAME ciayn_presets_tool_test
+            COMMAND Python3::Interpreter -I
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/ciayn_presets_test.py
+                $<TARGET_FILE:ciayn-presets>
+                $<TARGET_FILE:ciayn-control-sim>
+        )
+
         # Protocol v1 + ciayn-ctl against the control simulator (no PipeWire).
         add_test(
             NAME ciayn_ctl_test
@@ -384,6 +440,7 @@ if(BUILD_TESTING)
                 ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/ciayn_ctl_test.py
                 $<TARGET_FILE:ciayn-control-sim>
                 ${CMAKE_CURRENT_SOURCE_DIR}/tools/ciayn-ctl
+                $<TARGET_FILE:ciayn-presets>
         )
     endif()
 endif()

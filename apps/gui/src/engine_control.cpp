@@ -2,6 +2,7 @@
 
 #include "ciayn_controller.h"
 #include "param_validation.h"
+#include "preset_manager.h"
 
 #include <QJSEngine>
 #include <QJSValue>
@@ -105,9 +106,20 @@ void EngineControl::attachController(CiaynController* controller)
             setSocketPath(controller_->controlSocket());
         updateConnection();
     });
-    controller_->setLivePresetHandler([this](const QString& preset) { return loadPreset(preset); });
+    controller_->setLivePresetHandler([this](const QString& preset) {
+        if (preset.startsWith(QStringLiteral("custom:")))
+            return loadCustom(preset.mid(7)).value(QStringLiteral("ok")).toBool();
+        return loadPreset(preset);
+    });
     if (socketOverride_.isEmpty())
         setSocketPath(controller_->controlSocket());
+}
+
+void EngineControl::setPresetManager(PresetManager* manager)
+{
+    presets_ = manager;
+    if (presets_ != nullptr)
+        connect(presets_, &PresetManager::changed, this, [this] { checkActivePresetExists(); });
 }
 
 void EngineControl::setSocketOverride(const QString& path)
@@ -204,6 +216,9 @@ void EngineControl::onClientReady(RuntimeClient* client)
     if (id.isEmpty() || id != instance_)
         instanceChanged(id);
     updateConnection();
+    detachChecked_.clear();   // re-check the active preset after a reconnect
+    if (!detachPending_.isEmpty() && client == control_)
+        detach(detachPending_);   // idempotent: resent after an unknown outcome
     requestParameters();
     pollStatus();
     pollTickets();   // same instance: recover open tickets
@@ -252,7 +267,7 @@ void EngineControl::onClientLost(RuntimeClient* client, bool hadOutstanding)
         QStringList ids = liveQueue_.keys();
         ids += eqQueue_.keys();
         for (const Mutation& m : std::as_const(priority_))
-            ids += m.kind == Kind::Preset ? allIds() : m.values.keys();
+            ids += wholePreset(m.kind) ? allIds() : m.values.keys();
         liveQueue_ = QJsonObject();
         eqQueue_.clear();
         priority_.clear();
@@ -356,6 +371,7 @@ void EngineControl::onStatus(const QJsonObject& s)
     }
     emit statusChanged();
     publishLiveState();
+    checkActivePresetExists();
     if (!reconfiguring())
         pump();
 }
@@ -442,7 +458,7 @@ void EngineControl::onTicket(const QJsonObject& t, const QString& instance)
             mine << p.key();
 
     if (state == QStringLiteral("pending")) {
-        const QString msg = tk.kind == Kind::Reconfigure || tk.kind == Kind::Preset
+        const QString msg = tk.kind == Kind::Reconfigure || wholePreset(tk.kind)
                                 ? tr("Reconfiguring…")
                             : engineState() == QStringLiteral("suspended")
                                 ? tr("Pending — nothing is playing; applies when audio resumes")
@@ -468,9 +484,9 @@ void EngineControl::onTicket(const QJsonObject& t, const QString& instance)
             params_[id].ticket = 0;
             setUi(id, Ui::Applied, msg);
         }
-        if (tk.kind == Kind::Preset) {
+        if (wholePreset(tk.kind)) {
             setNotice(tr("Preset %1 loaded into the running engine (no restart).").arg(tk.preset), false);
-            if (controller_ != nullptr)
+            if (controller_ != nullptr && tk.kind == Kind::Preset)
                 controller_->noteLivePreset(tk.preset);
         } else if (tk.kind == Kind::Reconfigure) {
             // Reported with the duration from the next status (last_ms).
@@ -507,7 +523,7 @@ void EngineControl::onTicket(const QJsonObject& t, const QString& instance)
             params_[id].ticket = 0;
             setUi(id, Ui::Rejected, msg);
         }
-        if (tk.kind == Kind::Preset || tk.kind == Kind::Reconfigure)
+        if (wholePreset(tk.kind) || tk.kind == Kind::Reconfigure)
             setNotice(msg, true);
     } else if (state == QStringLiteral("cancelled")) {
         const bool remain = t.value(QStringLiteral("values_remain_configured")).toBool();
@@ -528,7 +544,7 @@ void EngineControl::onTicket(const QJsonObject& t, const QString& instance)
         }
     }
     requestParameters();
-    if (tk.kind == Kind::Reconfigure || tk.kind == Kind::Preset)
+    if (tk.kind == Kind::Reconfigure || wholePreset(tk.kind))
         pollStatus();
     bump();
 }
@@ -565,7 +581,11 @@ void EngineControl::send(const Mutation& m)
 {
     QJsonObject args;
     QString cmd;
-    if (m.kind == Kind::Preset) {
+    if (m.kind == Kind::Config) {
+        cmd = QStringLiteral("load_config");
+        args.insert(QStringLiteral("parameters"), m.values);
+        args.insert(QStringLiteral("label"), m.label);
+    } else if (m.kind == Kind::Preset) {
         cmd = QStringLiteral("load_preset");
         args.insert(QStringLiteral("preset"), m.preset);
     } else {
@@ -592,7 +612,7 @@ void EngineControl::send(const Mutation& m)
     });
     if (id == 0) {
         inFlight_.reset();
-        markUncertain(m.kind == Kind::Preset ? allIds() : m.values.keys(), true);
+        markUncertain(wholePreset(m.kind) ? allIds() : m.values.keys(), true);
         hadUncertain_ = true;
     }
     bump();
@@ -601,12 +621,12 @@ void EngineControl::send(const Mutation& m)
 void EngineControl::onMutationResponse(const Mutation& m, const RuntimeResponse& r, const QString& inst)
 {
     inFlight_.reset();
-    const QStringList ids = m.kind == Kind::Preset ? allIds() : m.values.keys();
+    const QStringList ids = wholePreset(m.kind) ? allIds() : m.values.keys();
     if (r.transportFailure) {
         // Uncertain outcome: never resent, no ticket invented.
         markUncertain(ids, true);
         hadUncertain_ = true;
-        if (m.kind == Kind::Preset)
+        if (wholePreset(m.kind))
             setNotice(tr("Preset %1: outcome unknown (connection lost) — the engine's state is shown "
                          "after reconnecting.").arg(m.preset), true);
         bump();
@@ -636,7 +656,7 @@ void EngineControl::onMutationResponse(const Mutation& m, const RuntimeResponse&
             // The newest own ticket owns the parameter; an even newer queued
             // value keeps its "queued" state.
             p->ticket = tid;
-            if (m.kind == Kind::Preset) {
+            if (wholePreset(m.kind)) {
                 p->requested = QJsonValue();
                 setUi(id, Ui::Pending, tr("Loading preset…"));
             }
@@ -663,7 +683,7 @@ void EngineControl::onMutationResponse(const Mutation& m, const RuntimeResponse&
         bump();
         return;
     }
-    if (r.code == QStringLiteral("requires_reconfigure") && m.kind == Kind::Preset && !m.allowReconfigure) {
+    if (r.code == QStringLiteral("requires_reconfigure") && wholePreset(m.kind) && !m.allowReconfigure) {
         Mutation confirmed = m;
         confirmed.allowReconfigure = true;
         confirmMutation_ = confirmed;
@@ -676,7 +696,7 @@ void EngineControl::onMutationResponse(const Mutation& m, const RuntimeResponse&
         return;
     }
     const QString msg = r.message.isEmpty() ? r.code : tr("%1 (%2)").arg(r.message, r.code);
-    if (m.kind == Kind::Preset) {
+    if (wholePreset(m.kind)) {
         setNotice(tr("Preset %1 not loaded: %2").arg(m.preset, msg), true);
     } else {
         for (const QString& id : ids) {
@@ -853,7 +873,7 @@ void EngineControl::cancelConfirmation()
     confirmMutation_.reset();
     confirmation_.clear();
     emit confirmationChanged();
-    if (m.kind == Kind::Preset) {
+    if (wholePreset(m.kind)) {
         setNotice(tr("Preset change cancelled: nothing was sent."), false);
     } else {
         for (auto it = m.values.begin(); it != m.values.end(); ++it)
@@ -980,7 +1000,236 @@ QString EngineControl::presetText() const
     const QString p = preset();
     if (p.isEmpty())
         return {};
+    if (presetSource() == QStringLiteral("unsaved")) {
+        const QString was = detachedFrom().value(QStringLiteral("name")).toString();
+        return was.isEmpty() ? tr("Unsaved configuration") : tr("Unsaved (was “%1”)").arg(was);
+    }
+    // Factory presets keep their M16 text (the factory name).
     return presetModified() ? tr("%1 (modified)").arg(p) : p;
+}
+
+QString EngineControl::presetSource() const
+{
+    // Engines before M17 report factory presets only.
+    return status_.value(QStringLiteral("preset_source")).toString(preset().isEmpty() ? QString() : QStringLiteral("factory"));
+}
+
+QString EngineControl::presetId() const
+{
+    return status_.value(QStringLiteral("preset_id")).toString();
+}
+
+int EngineControl::presetRevision() const
+{
+    return status_.value(QStringLiteral("preset_revision")).toInt(0);
+}
+
+QVariantMap EngineControl::detachedFrom() const
+{
+    return status_.value(QStringLiteral("detached_from")).toObject().toVariantMap();
+}
+
+QVariantMap EngineControl::startupReport() const
+{
+    return status_.value(QStringLiteral("startup")).toObject().toVariantMap();
+}
+
+bool EngineControl::presetsSupported() const
+{
+    const QJsonObject caps = control_->hello().value(QStringLiteral("capabilities")).toObject();
+    return caps.value(QStringLiteral("load_config")).toBool() && caps.value(QStringLiteral("detach_preset")).toBool();
+}
+
+// ---------------------------------------------------------------- user presets (M17)
+
+namespace {
+
+QVariantMap fail(const QString& code, const QString& message)
+{
+    return {{QStringLiteral("ok"), false}, {QStringLiteral("code"), code}, {QStringLiteral("message"), message}};
+}
+
+} // namespace
+
+QJsonObject EngineControl::currentValues() const
+{
+    QJsonObject values;
+    for (const QString& id : order_) {
+        const Param& p = params_[id];
+        if (p.meta.value(QStringLiteral("class")).toString() != QStringLiteral("read_only"))
+            values.insert(id, p.engineValue);
+    }
+    return values;
+}
+
+QVariantMap EngineControl::loadCustom(const QString& id)
+{
+    if (!connected())
+        return fail(QStringLiteral("not_connected"), tr("Not connected to the audio engine."));
+    if (!presetsSupported())
+        return fail(QStringLiteral("unsupported"), tr("This engine cannot load saved presets (update CiAYN)."));
+    if (presets_ == nullptr)
+        return fail(QStringLiteral("unavailable"), tr("No preset directory."));
+    const QVariantMap r = presets_->read(id);
+    if (!r.value(QStringLiteral("ok")).toBool()) {
+        setNotice(tr("Preset not loaded: %1").arg(r.value(QStringLiteral("message")).toString()), true);
+        return r;
+    }
+    Mutation m;
+    m.kind = Kind::Config;
+    m.preset = r.value(QStringLiteral("name")).toString();
+    m.values = QJsonObject::fromVariantMap(r.value(QStringLiteral("parameters")).toMap());
+    m.label = QJsonObject{{QStringLiteral("source"), QStringLiteral("custom")},
+                          {QStringLiteral("id"), r.value(QStringLiteral("id")).toString()},
+                          {QStringLiteral("name"), m.preset},
+                          {QStringLiteral("revision"), r.value(QStringLiteral("revision")).toLongLong()}};
+    priority_.append(m);
+    setNotice(tr("Loading preset %1…").arg(m.preset), false);
+    pump();
+    return {{QStringLiteral("ok"), true}};
+}
+
+QVariantMap EngineControl::saveAs(const QString& name, const QString& description)
+{
+    if (!connected())
+        return fail(QStringLiteral("not_connected"), tr("Not connected to the audio engine."));
+    if (!presetsSupported())
+        return fail(QStringLiteral("unsupported"), tr("This engine cannot adopt saved presets (update CiAYN)."));
+    if (presets_ == nullptr)
+        return fail(QStringLiteral("unavailable"), tr("No preset directory."));
+    if (!settled())
+        return fail(QStringLiteral("busy"), tr("A change is still being applied; save when it has finished."));
+    const QJsonObject values = currentValues();
+    QString source;
+    if (presetSource() == QStringLiteral("factory"))
+        source = preset();
+    else if (presetSource() == QStringLiteral("custom"))
+        source = QStringLiteral("custom:") + presetId();
+    const QVariantMap r = presets_->createPreset(name, description, values.toVariantMap(), source, sampleRate());
+    if (!r.value(QStringLiteral("ok")).toBool())
+        return r;
+    const QJsonObject label{{QStringLiteral("source"), QStringLiteral("custom")},
+                            {QStringLiteral("id"), r.value(QStringLiteral("id")).toString()},
+                            {QStringLiteral("name"), r.value(QStringLiteral("name")).toString()},
+                            {QStringLiteral("revision"), r.value(QStringLiteral("revision")).toLongLong()}};
+    adopt(label, &values, r.value(QStringLiteral("name")).toString());
+    return r;
+}
+
+QVariantMap EngineControl::updateActive()
+{
+    if (!connected())
+        return fail(QStringLiteral("not_connected"), tr("Not connected to the audio engine."));
+    if (presets_ == nullptr || presetSource() != QStringLiteral("custom"))
+        return fail(QStringLiteral("invalid_value"), tr("The running configuration is not a saved preset."));
+    if (!settled())
+        return fail(QStringLiteral("busy"), tr("A change is still being applied; update when it has finished."));
+    const QJsonObject values = currentValues();
+    const QVariantMap r = presets_->updatePreset(presetId(), presetRevision(), values.toVariantMap());
+    if (!r.value(QStringLiteral("ok")).toBool())
+        return r;
+    const QJsonObject label{{QStringLiteral("source"), QStringLiteral("custom")},
+                            {QStringLiteral("id"), r.value(QStringLiteral("id")).toString()},
+                            {QStringLiteral("name"), r.value(QStringLiteral("name")).toString()},
+                            {QStringLiteral("revision"), r.value(QStringLiteral("revision")).toLongLong()}};
+    adopt(label, &values, r.value(QStringLiteral("name")).toString());
+    return r;
+}
+
+QVariantMap EngineControl::renamePreset(const QString& id, int revision, const QString& name)
+{
+    if (presets_ == nullptr)
+        return fail(QStringLiteral("unavailable"), tr("No preset directory."));
+    const QVariantMap r = presets_->renamePreset(id, revision, name);
+    if (r.value(QStringLiteral("ok")).toBool() && connected() && presetSource() == QStringLiteral("custom")
+        && presetId() == id) {
+        const QJsonObject label{{QStringLiteral("source"), QStringLiteral("custom")},
+                                {QStringLiteral("id"), id},
+                                {QStringLiteral("name"), r.value(QStringLiteral("name")).toString()},
+                                {QStringLiteral("revision"), r.value(QStringLiteral("revision")).toLongLong()}};
+        adopt(label, nullptr, r.value(QStringLiteral("name")).toString());
+    }
+    return r;
+}
+
+QVariantMap EngineControl::deletePreset(const QString& id, int revision, const QString& startupReplacement)
+{
+    if (presets_ == nullptr)
+        return fail(QStringLiteral("unavailable"), tr("No preset directory."));
+    const QString name = presets_->preset(id).value(QStringLiteral("title")).toString();
+    const QVariantMap r = presets_->removePreset(id, revision, startupReplacement);
+    if (!r.value(QStringLiteral("ok")).toBool()) {
+        setNotice(tr("“%1” was not deleted: %2").arg(name, r.value(QStringLiteral("message")).toString()), true);
+        return r;
+    }
+    QString text = tr("Deleted “%1”.").arg(name);
+    if (r.value(QStringLiteral("startupChanged")).toBool())
+        text += tr(" Startup preset: %1.").arg(presets_->displayName(r.value(QStringLiteral("startup")).toString()));
+    if (connected() && presetSource() == QStringLiteral("custom") && presetId() == id) {
+        text += tr(" The running sound is kept as an unsaved configuration.");
+        detach(id);
+    }
+    setNotice(text, false);
+    return r;
+}
+
+void EngineControl::adopt(const QJsonObject& label, const QJsonObject* parameters, const QString& name)
+{
+    QJsonObject args{{QStringLiteral("label"), label}};
+    if (parameters != nullptr)
+        args.insert(QStringLiteral("parameters"), *parameters);
+    const QString inst = control_->instanceId();
+    const quint64 id = control_->request(QStringLiteral("adopt_preset"), args, [this, name, inst](const RuntimeResponse& r) {
+        emit mutationAnswered(QStringLiteral("adopt_preset"), r.ok);
+        if (r.transportFailure) {
+            setNotice(tr("Saved “%1”; whether the engine took it as its active preset is unknown "
+                         "(connection lost).").arg(name), true);
+        } else if (!r.ok && r.code == QStringLiteral("conflict")) {
+            setNotice(tr("Saved “%1”; the engine's values changed meanwhile, so it is shown as modified.").arg(name),
+                      false);
+        } else if (!r.ok) {
+            setNotice(tr("Saved “%1”; the engine refused it as its active preset: %2").arg(name, r.message), true);
+        } else {
+            setNotice(tr("Saved “%1”; it is now the active preset.").arg(name), false);
+        }
+        if (inst == instance_)
+            pollStatus();
+    });
+    if (id == 0)
+        setNotice(tr("Saved “%1”; the engine could not be told (not connected).").arg(name), true);
+}
+
+void EngineControl::detach(const QString& id)
+{
+    detachPending_ = id;
+    if (!connected())
+        return;
+    const quint64 rid = control_->request(QStringLiteral("detach_preset"), QJsonObject{{QStringLiteral("preset_id"), id}},
+                                          [this, id](const RuntimeResponse& r) {
+        emit mutationAnswered(QStringLiteral("detach_preset"), r.ok);
+        if (r.transportFailure)
+            return;   // resent after reconnecting (idempotent)
+        if (detachPending_ == id)
+            detachPending_.clear();
+        if (!r.ok && r.code != QStringLiteral("conflict"))
+            setNotice(tr("The engine kept the deleted preset's name: %1").arg(r.message), true);
+        pollStatus();
+    });
+    Q_UNUSED(rid);
+}
+
+void EngineControl::checkActivePresetExists()
+{
+    // A preset deleted while the GUI was away (or by the CLI): the engine
+    // must not keep presenting it as saved.
+    if (presets_ == nullptr || !presets_->available() || !presets_->error().isEmpty() || !connected()
+        || presetSource() != QStringLiteral("custom"))
+        return;
+    const QString id = presetId();
+    if (id.isEmpty() || id == detachChecked_ || presets_->exists(id))
+        return;
+    detachChecked_ = id;
+    detach(id);
 }
 
 bool EngineControl::eqLive() const
@@ -1056,15 +1305,20 @@ void EngineControl::publishLiveState()
     }
     if (!settled() || preset().isEmpty())
         return;
+    // The preset key the controller describes: a factory name,
+    // "custom:<id>" or "unsaved" (M17).
+    const QString key0 = presetSource() == QStringLiteral("custom")    ? QStringLiteral("custom:") + presetId()
+                         : presetSource() == QStringLiteral("unsaved") ? QStringLiteral("unsaved")
+                                                                       : preset();
     QJsonObject values;
     for (const QString& id : order_)
         values.insert(id, params_.value(id).engineValue);
     const QString json = QString::fromUtf8(QJsonDocument(values).toJson(QJsonDocument::Compact));
-    const QString key = preset() + QLatin1Char('|') + json;
+    const QString key = key0 + QLatin1Char('|') + json;
     if (key == lastPublished_)
         return;
     lastPublished_ = key;
-    controller_->setLiveState(preset(), json);
+    controller_->setLiveState(key0, json);
 }
 
 EngineControl::Ui EngineControl::uiState(const QString& id) const

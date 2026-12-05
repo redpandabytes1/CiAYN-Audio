@@ -7,6 +7,7 @@
 
 #include <ciayn/backend/stereo_bridge.hpp>
 #include <ciayn/control/live_controller.hpp>
+#include <ciayn/control/param_json.hpp>
 #include <ciayn/control/protocol.hpp>
 
 #include "test_check.hpp"
@@ -428,10 +429,167 @@ void metadata_matches_validation()
           "even tap count: same message as M15");
 }
 
+// M17 additions: load_config, adopt_preset, detach_preset, identity fields.
+std::string load_config_line(const ChainConfig& c, const std::string& label, const std::string& extra = "")
+{
+    return R"({"v":1,"id":"L","cmd":"load_config","parameters":)" + config_json(c).dump()
+        + (label.empty() ? "" : ",\"label\":" + label) + extra + "}";
+}
+
+const json::Value& result(const json::Value& r)
+{
+    static const json::Value none;
+    const json::Value* res = r.find("result");
+    return res != nullptr ? *res : none;
+}
+
+std::string str(const json::Value& o, const char* key)
+{
+    const json::Value* v = o.find(key);
+    return v != nullptr && v->is_string() ? v->as_string() : (v != nullptr && v->is_null() ? "null" : "?");
+}
+
+void presets_m17()
+{
+    Rig r;
+    const json::Value h = r.call(R"({"v":1,"cmd":"hello"})");
+    const json::Value* caps = result(h).find("capabilities");
+    std::string cmds;
+    for (const json::Value& c : caps->find("commands")->items())
+        cmds += c.as_string() + " ";
+    check(caps->find("load_config")->as_bool() && caps->find("adopt_preset")->as_bool()
+              && caps->find("detach_preset")->as_bool() && caps->find("max_line")->as_number() == 16384
+              && cmds.find("load_config") != std::string::npos && cmds.find("detach_preset") != std::string::npos,
+          "hello: load_config / adopt_preset / detach_preset / max_line capabilities (additive)");
+
+    json::Value st = result(r.call(R"({"v":1,"cmd":"get_status"})"));
+    check(str(st, "preset") == "neutral" && str(st, "preset_source") == "factory" && str(st, "preset_id") == "null"
+              && st.find("preset_revision")->is_null() && st.find("detached_from") == nullptr
+              && st.find("startup") == nullptr,
+          "status: factory identity fields; no startup report without one");
+
+    const std::string id = "0123456789abcdef0123456789abcdef";
+    const std::string label = R"({"source":"custom","id":")" + id + R"(","name":"Late night","revision":3})";
+    ChainConfig c = r.ctl.desired();
+    c.limiter.ceiling_db = -4.0;
+    c.surround.width = 0.5;
+    const std::optional<std::string> deferred = r.proto.handle_request(1, load_config_line(c, label));
+    json::Value tk;
+    if (deferred) {
+        json::ParseError e;
+        static_cast<void>(json::parse(*deferred, tk, e));
+    } else {
+        for (int i = 0; i < 5; ++i) {
+            r.block();
+            r.ctl.tick();
+            r.proto.tick(Clock::now());
+        }
+        json::ParseError e;
+        if (!r.done[1].empty())
+            static_cast<void>(json::parse(r.done[1].back(), tk, e));
+    }
+    check(state_of(tk) == "applied" && str(result(tk), "kind") == "preset" && str(result(tk), "preset") == "Late night"
+              && str(result(tk), "preset_source") == "custom" && str(result(tk), "preset_id") == id,
+          "load_config: one preset ticket, applied, labelled");
+    st = result(r.call(R"({"v":1,"cmd":"get_status"})"));
+    check(str(st, "preset") == "Late night" && str(st, "preset_source") == "custom" && str(st, "preset_id") == id
+              && st.find("preset_revision")->as_number() == 3 && !st.find("preset_modified")->as_bool(),
+          "status after load_config: custom identity, revision, not modified");
+    const json::Value gp = result(r.call(R"({"v":1,"cmd":"get_parameters"})"));
+    check(str(gp, "preset_source") == "custom" && str(gp, "preset_id") == id,
+          "get_parameters carries the identity fields");
+
+    // Validation of the whole request.
+    json::Value missing = config_json(c);
+    json::Value partial = json::Value::object();
+    for (const auto& [k, v] : missing.members())
+        if (k != "limiter.release_ms")
+            partial.set(k, v);
+    const json::Value inc = r.call(R"({"v":1,"cmd":"load_config","parameters":)" + partial.dump() + "}");
+    check(code(inc) == "invalid_value" && inc.find("error")->find("message")->as_string().find("limiter.release_ms")
+                                              != std::string::npos,
+          "load_config with a missing parameter: invalid_value naming it");
+    json::Value extra = config_json(c);
+    extra.set("limiter.colour", 1);
+    check(code(r.call(R"({"v":1,"cmd":"load_config","parameters":)" + extra.dump() + "}")) == "unknown_parameter",
+          "load_config with an unknown parameter: unknown_parameter");
+    ChainConfig bad = c;
+    bad.limiter.ceiling_db = -1.5;
+    json::Value badj = config_json(bad);
+    badj.set("limiter.ceiling_db", 7);
+    check(code(r.call(R"({"v":1,"cmd":"load_config","parameters":)" + badj.dump() + "}")) == "out_of_range"
+              && str(result(r.call(R"({"v":1,"cmd":"get_status"})")), "preset") == "Late night",
+          "load_config with one out-of-range value: rejected, nothing changed");
+    check(code(r.call(load_config_line(c, R"({"source":"factory","preset":"demo"})"))) == "bad_request"
+              && code(r.call(load_config_line(c, R"({"source":"custom","id":"../x","name":"a","revision":1})")))
+                  == "bad_request"
+              && code(r.call(load_config_line(c, R"({"source":"custom","id":")" + id + R"(","name":"a"})")))
+                  == "bad_request"
+              && code(r.call(load_config_line(c, label, R"(,"x":1)"))) == "bad_request",
+          "load_config: bad labels and unknown members refused");
+    check(code(r.call(R"({"v":1,"cmd":"load_config"})")) == "bad_request", "load_config without parameters: bad_request");
+
+    // adopt_preset
+    const std::string label2 = R"({"source":"custom","id":")" + id + R"(","name":"Renamed","revision":4})";
+    json::Value a = r.call(R"({"v":1,"cmd":"adopt_preset","label":)" + label2 + "}");
+    check(is_ok(a) && str(result(a), "preset") == "Renamed" && result(a).find("preset_revision")->as_number() == 4,
+          "adopt_preset (rename only): identity follows, answered at once");
+    ChainConfig other = c;
+    other.surround.width = 0.9;
+    a = r.call(R"({"v":1,"cmd":"adopt_preset","label":)" + label2 + R"(,"parameters":)" + config_json(other).dump()
+               + "}");
+    check(code(a) == "conflict", "adopt_preset with different parameters: conflict");
+    check(code(r.call(R"({"v":1,"cmd":"adopt_preset","label":{"source":"unsaved"}})")) == "bad_request"
+              && code(r.call(R"({"v":1,"cmd":"adopt_preset"})")) == "bad_request",
+          "adopt_preset needs a custom label");
+
+    // detach_preset
+    check(code(r.call(R"({"v":1,"cmd":"detach_preset","preset_id":"ffffffffffffffffffffffffffffffff"})")) == "conflict"
+              && code(r.call(R"({"v":1,"cmd":"detach_preset","preset_id":"nope"})")) == "bad_request",
+          "detach_preset: other id conflict, malformed id bad_request");
+    const auto issued = r.ctl.tickets_issued();
+    json::Value d = r.call(R"({"v":1,"cmd":"detach_preset","preset_id":")" + id + R"("})");
+    const json::Value* df = result(d).find("detached_from");
+    check(is_ok(d) && str(result(d), "preset") == "unsaved" && str(result(d), "preset_source") == "unsaved"
+              && str(result(d), "preset_id") == "null" && result(d).find("preset_modified")->as_bool()
+              && df != nullptr && str(*df, "id") == id && str(*df, "name") == "Renamed"
+              && str(*df, "reason") == "deleted" && r.ctl.tickets_issued() == issued,
+          "detach_preset: unsaved, detached_from, modified, no ticket");
+    check(is_ok(r.call(R"({"v":1,"cmd":"detach_preset","preset_id":")" + id + R"("})")),
+          "detach_preset again: idempotent ok");
+
+    // Startup report.
+    StartupReport rep;
+    rep.present = true;
+    rep.requested = "startup";
+    rep.loaded = "neutral";
+    rep.error = "preset file missing";
+    r.ctl.set_startup_report(rep);
+    st = result(r.call(R"({"v":1,"cmd":"get_status"})"));
+    const json::Value* sr = st.find("startup");
+    check(sr != nullptr && str(*sr, "requested") == "startup" && str(*sr, "loaded") == "neutral"
+              && str(*sr, "error") == "preset file missing",
+          "status: startup {requested, loaded, error}");
+
+    // Unsaved label.
+    ChainConfig u = c;
+    u.surround.width = 0.2;
+    static_cast<void>(r.proto.handle_request(2, load_config_line(u, R"({"source":"unsaved"})")));
+    for (int i = 0; i < 5; ++i) {
+        r.block();
+        r.ctl.tick();
+        r.proto.tick(Clock::now());
+    }
+    st = result(r.call(R"({"v":1,"cmd":"get_status"})"));
+    check(str(st, "preset_source") == "unsaved" && st.find("detached_from") == nullptr
+              && st.find("preset_modified")->as_bool(),
+          "load_config with an unsaved label: unsaved identity, modified");
+}
+
 void fuzz()
 {
     Rig r;
-    const std::vector<std::string> corpus = {
+    std::vector<std::string> corpus = {
         R"({"v":1,"id":1,"cmd":"hello"})",
         R"({"v":1,"id":2,"cmd":"get_status"})",
         R"({"v":1,"id":3,"cmd":"get_parameters"})",
@@ -441,7 +599,24 @@ void fuzz()
         R"({"v":1,"id":7,"cmd":"load_preset","preset":"neutral"})",
         R"({"v":1,"id":8,"cmd":"get_ticket","ticket":1})",
         R"({"v":1,"id":"s","cmd":"set_parameters","changes":[{"param":"reverb.room_size","value":1.1}],"allow_reconfigure":false})",
+        R"({"v":1,"id":9,"cmd":"adopt_preset","label":{"source":"custom","id":"0123456789abcdef0123456789abcdef","name":"A","revision":1}})",
+        R"({"v":1,"id":10,"cmd":"detach_preset","preset_id":"0123456789abcdef0123456789abcdef"})",
     };
+    {
+        // A complete load_config request.
+        json::Value req = json::Value::object();
+        req.set("v", 1);
+        req.set("id", 11);
+        req.set("cmd", "load_config");
+        req.set("parameters", config_json(r.ctl.desired()));
+        json::Value label = json::Value::object();
+        label.set("source", "custom");
+        label.set("id", "0123456789abcdef0123456789abcdef");
+        label.set("name", "Fuzz");
+        label.set("revision", 2);
+        req.set("label", std::move(label));
+        corpus.push_back(req.dump());
+    }
     std::mt19937 rng(777);
     const std::string alphabet = "{}[]\",:0123456789.-+eEtrufalsn \\u\x01\xff\xc3\xa9vidcmhpg_";
     int total = 0, answered = 0, deferred_n = 0, well_formed = 0, roundtrip = 0;
@@ -500,6 +675,7 @@ int main()
     deferred();
     identity();
     metadata_matches_validation();
+    presets_m17();
     fuzz();
     return ciayn::test::finish("protocol");
 }

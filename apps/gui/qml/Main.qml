@@ -431,7 +431,8 @@ ApplicationWindow {
         width: Math.min(520, window.width - 80)
         modal: true
         focus: true
-        title: qsTr("Switch to the %1 preset?").arg(preset)
+        readonly property string presetName: PresetManager.displayName(preset)
+        title: qsTr("Switch to the %1 preset?").arg(presetName)
         onAccepted: CiaynController.confirmPresetChange()
         onRejected: CiaynController.cancelPresetChange()
 
@@ -452,7 +453,7 @@ ApplicationWindow {
             text: qsTr("Live runtime control is not available, so switching restarts the routing service "
                      + "with the %1 preset.\n\nDuring the restart (about 1–2 seconds) applications play "
                      + "directly to your output without processing. Your default output is not changed. "
-                     + "A routing bypass, if set, is cleared by the restart.").arg(presetDialog.preset)
+                     + "A routing bypass, if set, is cleared by the restart.").arg(presetDialog.presetName)
             color: Theme.textMuted
             wrapMode: Text.WordWrap
             font.pixelSize: Theme.fontBody
@@ -465,7 +466,7 @@ ApplicationWindow {
                 DialogButtonBox.buttonRole: DialogButtonBox.RejectRole
             }
             ActionButton {
-                text: qsTr("Restart with %1").arg(presetDialog.preset)
+                text: qsTr("Restart with %1").arg(presetDialog.presetName)
                 variant: "primary"
                 DialogButtonBox.buttonRole: DialogButtonBox.AcceptRole
             }

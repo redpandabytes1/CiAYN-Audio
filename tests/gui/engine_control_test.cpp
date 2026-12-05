@@ -3,13 +3,14 @@
 // supersession, rejection, pending while suspended, reconfiguration
 // confirmation, presets (live, no restart), disconnect and restart, stale
 // tickets across an engine restart (10a), uncertain outcomes through a
-// dropping relay (10b), local validation (11), metadata vs. the engine's
+// dropping relay (10b; "e": a saved preset's load_config, M17), local validation (11), metadata vs. the engine's
 // own validation (11a) and the polling budget (12).
 //
 // "Another client" is a separate RuntimeClient connection, like ciayn-ctl.
 
 #include "ciayn_controller.h"
 #include "engine_control.h"
+#include "preset_manager.h"
 #include "runtime_client.h"
 
 #include <QDir>
@@ -226,7 +227,8 @@ private:
                 }
                 p->dropOnId = id;
             }
-            if (cmd == QStringLiteral("set_parameters") || cmd == QStringLiteral("load_preset")) {
+            if (cmd == QStringLiteral("set_parameters") || cmd == QStringLiteral("load_preset")
+                || cmd == QStringLiteral("load_config")) {
                 p->mutationIds << id;
                 maxOutstandingMutations = std::max(maxOutstandingMutations, static_cast<int>(p->mutationIds.size()));
             }
@@ -812,6 +814,7 @@ private slots:
         QTest::newRow("b dropped before forwarding") << QStringLiteral("b");
         QTest::newRow("c engine restarted meanwhile") << QStringLiteral("c");
         QTest::newRow("d preset, response lost") << QStringLiteral("d");
+        QTest::newRow("e saved preset (load_config), response lost") << QStringLiteral("e");
     }
 
     void uncertainOutcome()
@@ -837,10 +840,28 @@ private slots:
                 seen << st;
         });
         const bool preset = mode == QStringLiteral("d");
+        const bool custom = mode == QStringLiteral("e");
+        QTemporaryDir presetDir;
+        std::unique_ptr<PresetManager> presets;
+        QString customId;
+        if (custom) {
+            // A saved preset that differs from neutral only in a live value.
+            presets = std::make_unique<PresetManager>(presetDir.filePath(QStringLiteral("presets")));
+            e.setPresetManager(presets.get());
+            QVariantMap v;
+            for (const QString& id : e.parameterIds())
+                v.insert(id, e.param(id).value(QStringLiteral("engineValue")));
+            v.insert(c, -8.0);
+            customId = presets->createPreset(QStringLiteral("Lost"), {}, v).value(QStringLiteral("id")).toString();
+            QVERIFY(!customId.isEmpty());
+        }
         proxy.arm(mode == QStringLiteral("b") ? DropProxy::Arm::BeforeForward : DropProxy::Arm::AfterResponse,
-                  preset ? QStringLiteral("load_preset") : QStringLiteral("set_parameters"));
+                  preset ? QStringLiteral("load_preset")
+                  : custom ? QStringLiteral("load_config") : QStringLiteral("set_parameters"));
         proxy.stopAccepting();   // reconnect only when the test allows it
-        if (preset) {
+        if (custom) {
+            QVERIFY(e.loadCustom(customId).value(QStringLiteral("ok")).toBool());
+        } else if (preset) {
             // neutral -> demo needs a reconfiguration: confirm first.
             QSignalSpy asked(&e, &EngineControl::confirmationRequested);
             proxy.arm(DropProxy::Arm::None, {});
@@ -866,13 +887,15 @@ private slots:
             other = std::make_unique<Other>(s);
         }
         const int mutationsBefore = proxy.forwarded(QStringLiteral("set_parameters"))
-                                    + proxy.forwarded(QStringLiteral("load_preset"));
+                                    + proxy.forwarded(QStringLiteral("load_preset"))
+                                    + proxy.forwarded(QStringLiteral("load_config"));
         e.monitorClient().clearSentLog();
         QVERIFY(proxy.listen());
         QVERIFY(waitConnected(e, 8000));
         QTest::qWait(3000);
         // Never resent.
-        QCOMPARE(proxy.forwarded(QStringLiteral("set_parameters")) + proxy.forwarded(QStringLiteral("load_preset")),
+        QCOMPARE(proxy.forwarded(QStringLiteral("set_parameters")) + proxy.forwarded(QStringLiteral("load_preset"))
+                     + proxy.forwarded(QStringLiteral("load_config")),
                  mutationsBefore);
         QCOMPARE(countSent(e.monitorClient(), QStringLiteral("get_ticket")), 0);
         QVERIFY(!seen.contains(QStringLiteral("applied")));
@@ -895,9 +918,15 @@ private slots:
             e.setValue(c, -9.0);
             QVERIFY(waitUi(e, c, QStringLiteral("applied")));
             QCOMPARE(other->issued(), issued0 + 2);
-        } else {   // d
+        } else if (preset) {   // d
             QCOMPARE(issued, issued0 + 1);
             QTRY_COMPARE(e.preset(), QStringLiteral("demo"));   // from get_status
+            QVERIFY(!e.notice().contains(QStringLiteral("loaded")));
+        } else {   // e: the engine's identity, from get_status, not assumed
+            QCOMPARE(issued, issued0 + 1);
+            QCOMPARE(num(e, c), -8.0);
+            QTRY_COMPARE(e.presetId(), customId);
+            QCOMPARE(e.presetSource(), QStringLiteral("custom"));
             QVERIFY(!e.notice().contains(QStringLiteral("loaded")));
         }
     }

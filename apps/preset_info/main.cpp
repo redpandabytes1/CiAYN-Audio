@@ -20,6 +20,7 @@
 
 #include <ciayn/backend/stereo_bridge.hpp>
 #include <ciayn/control/json.hpp>
+#include <ciayn/control/param_json.hpp>
 #include <ciayn/control/parameters.hpp>
 #include <ciayn/dsp/effect_chain.hpp>
 
@@ -190,33 +191,8 @@ std::string apply_values(EffectChain& chain, const std::string& text, std::uint3
     if (!control::json::parse(text, obj, perr) || !obj.is_object())
         return "--values must be a JSON object";
     control::ChainConfig cfg = control::ChainConfig::from(chain);
-    for (const auto& [name, v] : obj.members()) {
-        const auto id = control::find_parameter(name);
-        if (!id)
-            return "unknown parameter: " + name;
-        const control::ParamInfo& p = control::info(*id);
-        control::ParamValue pv;
-        if (p.type == control::ParamType::bands) {
-            if (!v.is_array())
-                return name + " must be an array of bands";
-            for (const auto& b : v.items()) {
-                const auto* f = b.find("frequency_hz");
-                const auto* g = b.find("gain_db");
-                const auto* w = b.find("bandwidth_octaves");
-                if (f == nullptr || g == nullptr || w == nullptr || !f->is_number() || !g->is_number()
-                    || !w->is_number())
-                    return "a band is {frequency_hz, gain_db, bandwidth_octaves}";
-                pv.bands.push_back({f->as_number(), g->as_number(), w->as_number()});
-            }
-        } else {
-            if (!v.is_number())
-                return name + " must be a number";
-            pv.number = v.as_number();
-        }
-        if (const std::string why = control::check_value(*id, pv); !why.empty())
-            return why;
-        control::set_value(cfg, *id, pv);
-    }
+    if (auto e = control::parse_parameter_set(obj, false, cfg))
+        return e->message;
     if (const std::string why = control::check_config(cfg, rate); !why.empty())
         return why;
     if (const char* stage = cfg.store(chain); stage != nullptr)
