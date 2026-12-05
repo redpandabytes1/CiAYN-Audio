@@ -29,6 +29,13 @@ option(CIAYN_BUILD_PIPEWIRE
 
 message(STATUS "CiAYN: PipeWire backend: ${CIAYN_BUILD_PIPEWIRE}")
 
+option(CIAYN_BUILD_GUI
+    "Build the Qt6/QML desktop GUI (ciayn-audio-gui); requires Qt 6.5+"
+    OFF
+)
+
+message(STATUS "CiAYN: Qt GUI: ${CIAYN_BUILD_GUI}")
+
 # ------------------------------------------
 # Common compiler warnings
 # ------------------------------------------
@@ -97,6 +104,28 @@ target_link_libraries(ciayn_backend
 )
 
 ciayn_enable_warnings(ciayn_backend)
+
+# Preset description tool (offline EffectChain -> JSON); no dependencies,
+# used by tools/ciayn-routing `preset-info` and the GUI's effect pages.
+add_executable(ciayn-preset-info
+    apps/preset_info/main.cpp
+)
+
+target_link_libraries(ciayn-preset-info
+    PRIVATE
+        ciayn_backend
+)
+
+ciayn_enable_warnings(ciayn-preset-info)
+
+set_target_properties(ciayn-preset-info PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
+)
+
+# Qt6/QML desktop GUI (optional; DSP-only builds never need Qt)
+if(CIAYN_BUILD_GUI)
+    add_subdirectory(apps/gui)
+endif()
 
 if(CIAYN_BUILD_PIPEWIRE)
     find_package(PkgConfig REQUIRED)
@@ -251,6 +280,13 @@ if(BUILD_TESTING)
             COMMAND Python3::Interpreter -I
                 ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/ciayn_routing_test.py
                 ${CMAKE_CURRENT_SOURCE_DIR}/tools/ciayn-routing
+        )
+
+        add_test(
+            NAME ciayn_preset_info_test
+            COMMAND Python3::Interpreter -I
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/preset_info_test.py
+                $<TARGET_FILE:ciayn-preset-info>
         )
     endif()
 endif()

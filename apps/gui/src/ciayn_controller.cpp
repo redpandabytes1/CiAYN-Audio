@@ -1,0 +1,435 @@
+#include "ciayn_controller.h"
+
+#include "app_settings.h"
+
+#include <QDateTime>
+#include <QFileInfo>
+#include <QJSEngine>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QQmlEngine>
+
+#ifndef CIAYN_VERSION
+#define CIAYN_VERSION "0.0.0"
+#endif
+
+namespace ciayn::gui {
+
+namespace {
+
+CiaynController* g_instance = nullptr;
+
+constexpr int kStatusExitHealthy = 0;
+constexpr int kStatusExitIssues = 1;      // valid JSON, graph problems listed
+constexpr int kStatusExitNoPipeWire = 3;  // valid JSON, PipeWire unavailable
+constexpr int kMaxActivity = 8;
+
+bool validPreset(const QString& p)
+{
+    return p == QStringLiteral("neutral") || p == QStringLiteral("demo");
+}
+
+QString lastLine(const QByteArray& text)
+{
+    const QStringList lines =
+        QString::fromUtf8(text).split(QLatin1Char('\n'), Qt::SkipEmptyParts);
+    return lines.isEmpty() ? QString() : lines.last().trimmed();
+}
+
+} // namespace
+
+CiaynController::CiaynController(Config config, AppSettings* settings, QObject* parent)
+    : QObject(parent)
+    , config_(std::move(config))
+    , settings_(settings)
+{
+    if (settings_ != nullptr)
+        selectedPreset_ = settings_->preferredPreset();
+    connect(&statusProc_, &HelperProcess::finished, this, &CiaynController::onStatusFinished);
+    connect(&commandProc_, &HelperProcess::finished, this, &CiaynController::onCommandFinished);
+    connect(&infoProc_, &HelperProcess::finished, this, &CiaynController::onPresetInfoFinished);
+    poll_.setInterval(config_.pollIntervalMs);
+    connect(&poll_, &QTimer::timeout, this, &CiaynController::refresh);
+    checkHelper();
+    if (config_.autoPoll) {
+        poll_.start();
+        QTimer::singleShot(0, this, &CiaynController::refresh);
+    }
+}
+
+CiaynController::~CiaynController()
+{
+    // Deliberately nothing: closing the GUI never stops routing.
+    if (g_instance == this)
+        g_instance = nullptr;
+}
+
+CiaynController* CiaynController::create(QQmlEngine*, QJSEngine*)
+{
+    Q_ASSERT(g_instance != nullptr);
+    QJSEngine::setObjectOwnership(g_instance, QJSEngine::CppOwnership);
+    return g_instance;
+}
+
+void CiaynController::setInstance(CiaynController* instance) { g_instance = instance; }
+
+QString CiaynController::version() const { return QStringLiteral(CIAYN_VERSION); }
+
+// ---------------------------------------------------------------- state
+
+CiaynController::RoutingState CiaynController::routingState() const noexcept
+{
+    if (commandProc_.isRunning() && transitional_ != RoutingUnknown)
+        return transitional_;
+    if (!helperAvailable_ || statusError_)
+        return hasStatus_ ? RoutingError : RoutingUnknown;
+    if (!status_.valid || pipewireState_ != PipeWireConnected)
+        return RoutingUnknown;
+    if (status_.running)
+        return status_.bypassed ? RoutingBypassed : RoutingActive;
+    return RoutingOff;
+}
+
+QString CiaynController::routingStateText() const
+{
+    switch (routingState()) {
+    case RoutingOff:        return tr("Off");
+    case RoutingActive:     return tr("Active");
+    case RoutingBypassed:   return tr("Bypassed");
+    case RoutingStarting:   return tr("Starting…");
+    case RoutingStopping:   return tr("Stopping…");
+    case RoutingRestarting: return tr("Restarting…");
+    case RoutingError:      return tr("Status unavailable");
+    case RoutingUnknown:    break;
+    }
+    return pipewireState_ == PipeWireUnavailable ? tr("PipeWire unavailable") : tr("Unknown");
+}
+
+QVariantMap CiaynController::currentOutput() const
+{
+    return status_.hasCurrentOutput ? status_.currentOutput.toVariant() : QVariantMap{};
+}
+
+QVariantList CiaynController::outputs() const
+{
+    QVariantList list;
+    for (const OutputDevice& d : status_.outputs)
+        list << d.toVariant();
+    return list;
+}
+
+double CiaynController::latencyMs() const noexcept
+{
+    if (status_.latencySamples < 0 || status_.sampleRate <= 0)
+        return -1.0;
+    return 1000.0 * status_.latencySamples / status_.sampleRate;
+}
+
+QString CiaynController::displayedPreset() const
+{
+    // The effect pages show what actually runs; otherwise the next preset.
+    if (routingRunning() && validPreset(status_.runningPreset))
+        return status_.runningPreset;
+    return selectedPreset_;
+}
+
+// ---------------------------------------------------------------- arguments
+
+QStringList CiaynController::baseArguments() const
+{
+    if (config_.audioBinaryPath.isEmpty())
+        return {};
+    return {QStringLiteral("--binary"), config_.audioBinaryPath};
+}
+
+QStringList CiaynController::statusArguments() const
+{
+    return {QStringLiteral("status"), QStringLiteral("--json")};
+}
+
+QStringList CiaynController::enableArguments(const QString& preset) const
+{
+    QStringList a = baseArguments();
+    a << QStringLiteral("enable") << QStringLiteral("--preset") << preset;
+    if (!config_.testTargetSink.isEmpty())
+        a << QStringLiteral("--target-sink") << config_.testTargetSink;
+    return a;
+}
+
+QStringList CiaynController::disableArguments() const { return {QStringLiteral("disable")}; }
+
+QStringList CiaynController::bypassArguments(bool on) const
+{
+    return {QStringLiteral("bypass"), on ? QStringLiteral("on") : QStringLiteral("off")};
+}
+
+QStringList CiaynController::restartArguments(const QString& preset) const
+{
+    QStringList a = baseArguments();
+    a << QStringLiteral("restart") << QStringLiteral("--preset") << preset;
+    if (!config_.testTargetSink.isEmpty())
+        a << QStringLiteral("--target-sink") << config_.testTargetSink;
+    return a;
+}
+
+QStringList CiaynController::presetInfoArguments(const QString& preset, int rate) const
+{
+    QStringList a = baseArguments();
+    a << QStringLiteral("preset-info") << QStringLiteral("--preset") << preset
+      << QStringLiteral("--rate") << QString::number(rate);
+    return a;
+}
+
+// ---------------------------------------------------------------- status
+
+bool CiaynController::checkHelper()
+{
+    const QFileInfo fi(config_.helperPath);
+    const bool ok = !config_.helperPath.isEmpty() && fi.isFile() && fi.isExecutable();
+    if (ok != helperAvailable_) {
+        helperAvailable_ = ok;
+        emit statusChanged();
+    }
+    if (!ok)
+        setError(tr("Routing helper not found or not executable: %1")
+                     .arg(config_.helperPath.isEmpty() ? tr("(no path)") : config_.helperPath));
+    return ok;
+}
+
+void CiaynController::refresh()
+{
+    if (!checkHelper())
+        return;
+    if (statusProc_.isRunning()) {
+        refreshQueued_ = true;   // never overlap status requests
+        return;
+    }
+    refreshQueued_ = false;
+    statusProc_.start(config_.helperPath, statusArguments(), config_.statusTimeoutMs);
+}
+
+void CiaynController::onStatusFinished(const HelperResult& result)
+{
+    const bool parsable = result.outcome == HelperResult::Outcome::Finished
+                          && (result.exitCode == kStatusExitHealthy
+                              || result.exitCode == kStatusExitIssues
+                              || result.exitCode == kStatusExitNoPipeWire);
+    RoutingStatus s;
+    if (parsable)
+        s = parseStatus(result.standardOutput);
+
+    hasStatus_ = true;
+    if (parsable && s.valid) {
+        const bool wasError = statusError_;
+        statusError_ = false;
+        status_ = s;
+        pipewireState_ = s.pipewireAvailable ? PipeWireConnected : PipeWireUnavailable;
+        lastUpdated_ = QDateTime::currentDateTime().toString(QStringLiteral("HH:mm:ss"));
+        if (wasError && lastError_.startsWith(tr("Status")))
+            clearError();
+    } else {
+        statusError_ = true;
+        status_ = RoutingStatus{};
+        pipewireState_ = PipeWireUnknown;
+        setError(parsable ? tr("Status: %1").arg(s.parseError)
+                          : result.describeFailure(tr("Status request")));
+    }
+    emit statusChanged();
+    emit presetChanged();   // displayedPreset depends on the running preset
+    emit statusReceived();
+    requestPresetInfo();
+    if (refreshQueued_)
+        refresh();
+}
+
+// ---------------------------------------------------------------- commands
+
+bool CiaynController::startCommand(const QString& command, const QStringList& args,
+                                   RoutingState transitional, const QString& description)
+{
+    if (commandProc_.isRunning()) {
+        setError(tr("Another operation is still running: %1").arg(operation_));
+        return false;
+    }
+    if (!checkHelper())
+        return false;
+    commandName_ = command;
+    transitional_ = transitional;
+    operation_ = description;
+    lastError_.clear();
+    commandProc_.start(config_.helperPath, args, config_.commandTimeoutMs);
+    addActivity(description, false);
+    emit operationChanged();
+    emit statusChanged();
+    return true;
+}
+
+void CiaynController::enableRouting()
+{
+    if (pipewireState_ == PipeWireUnavailable) {
+        setError(tr("Cannot enable routing: PipeWire is not available."));
+        return;
+    }
+    commandPreset_ = selectedPreset_;
+    startCommand(QStringLiteral("enable"), enableArguments(selectedPreset_), RoutingStarting,
+                 tr("Enabling routing (%1 preset)…").arg(selectedPreset_));
+}
+
+void CiaynController::disableRouting()
+{
+    startCommand(QStringLiteral("disable"), disableArguments(), RoutingStopping,
+                 tr("Stopping routing…"));
+}
+
+void CiaynController::setBypass(bool on)
+{
+    if (!routingRunning()) {
+        setError(tr("Bypass needs active routing."));
+        return;
+    }
+    startCommand(on ? QStringLiteral("bypass-on") : QStringLiteral("bypass-off"),
+                 bypassArguments(on), routingState(),
+                 on ? tr("Bypassing CiAYN…") : tr("Routing through CiAYN again…"));
+}
+
+void CiaynController::requestPreset(const QString& preset)
+{
+    if (!validPreset(preset)) {
+        setError(tr("Unknown preset: %1").arg(preset));
+        return;
+    }
+    if (routingRunning() && preset != status_.runningPreset) {
+        pendingPreset_ = preset;
+        emit presetChanged();
+        emit presetConfirmationRequested(preset);
+        return;
+    }
+    if (preset != selectedPreset_) {
+        selectedPreset_ = preset;
+        if (settings_ != nullptr)
+            settings_->setPreferredPreset(preset);
+        emit presetChanged();
+        requestPresetInfo();
+    }
+}
+
+void CiaynController::confirmPresetChange()
+{
+    if (pendingPreset_.isEmpty())
+        return;
+    const QString preset = pendingPreset_;
+    commandPreset_ = preset;
+    if (startCommand(QStringLiteral("restart"), restartArguments(preset), RoutingRestarting,
+                     tr("Restarting routing with the %1 preset…").arg(preset))) {
+        pendingPreset_.clear();
+        emit presetChanged();
+    }
+}
+
+void CiaynController::cancelPresetChange()
+{
+    if (pendingPreset_.isEmpty())
+        return;
+    pendingPreset_.clear();
+    emit presetChanged();
+}
+
+void CiaynController::onCommandFinished(const HelperResult& result)
+{
+    const QString command = commandName_;
+    const bool ok = result.ok();
+    transitional_ = RoutingUnknown;
+    operation_.clear();
+    if (ok) {
+        lastMessage_ = lastLine(result.standardOutput);
+        if (lastMessage_.isEmpty())
+            lastMessage_ = tr("Done.");
+        if (command == QStringLiteral("restart") || command == QStringLiteral("enable")) {
+            if (selectedPreset_ != commandPreset_) {
+                selectedPreset_ = commandPreset_;
+                if (settings_ != nullptr)
+                    settings_->setPreferredPreset(commandPreset_);
+                emit presetChanged();
+            }
+            if (command == QStringLiteral("restart"))
+                lastMessage_ += tr(" A routing bypass does not survive the restart.");
+        }
+        addActivity(lastMessage_, false);
+    } else {
+        setError(result.describeFailure(tr("Command '%1'").arg(command)));
+    }
+    emit operationChanged();
+    emit statusChanged();
+    emit commandFinished(command, ok);
+    refresh();
+}
+
+// ---------------------------------------------------------------- preset info
+
+void CiaynController::requestPresetInfo()
+{
+    const QString preset = displayedPreset();
+    const int rate = status_.sampleRate > 0 ? status_.sampleRate : 48000;
+    const QString key = preset + QLatin1Char('@') + QString::number(rate);
+    if (key == presetInfoKey_ || !helperAvailable_)
+        return;
+    if (infoProc_.isRunning()) {
+        presetInfoQueued_ = true;
+        return;
+    }
+    presetInfoQueued_ = false;
+    presetInfoKey_ = key;
+    infoProc_.start(config_.helperPath, presetInfoArguments(preset, rate), config_.statusTimeoutMs);
+}
+
+void CiaynController::onPresetInfoFinished(const HelperResult& result)
+{
+    if (result.ok()) {
+        const QJsonDocument doc = QJsonDocument::fromJson(result.standardOutput);
+        if (doc.isObject()) {
+            presetInfo_ = doc.object().toVariantMap();
+            presetInfoError_.clear();
+        } else {
+            presetInfo_.clear();
+            presetInfoError_ = tr("Preset information is not valid JSON.");
+        }
+    } else {
+        presetInfo_.clear();
+        presetInfoError_ = result.describeFailure(tr("Preset information"));
+        presetInfoKey_.clear();   // retry at the next status update
+    }
+    emit presetInfoChanged();
+    if (presetInfoQueued_)
+        requestPresetInfo();
+}
+
+// ---------------------------------------------------------------- messages
+
+void CiaynController::setError(const QString& error)
+{
+    if (error == lastError_)
+        return;   // repeated poll failures are reported once
+    lastError_ = error;
+    addActivity(error, true);
+    emit operationChanged();
+}
+
+void CiaynController::clearError()
+{
+    if (lastError_.isEmpty())
+        return;
+    lastError_.clear();
+    emit operationChanged();
+}
+
+void CiaynController::addActivity(const QString& text, bool error)
+{
+    activity_.prepend(QVariantMap{
+        {QStringLiteral("time"), QDateTime::currentDateTime().toString(QStringLiteral("HH:mm:ss"))},
+        {QStringLiteral("text"), text},
+        {QStringLiteral("error"), error}});
+    while (activity_.size() > kMaxActivity)
+        activity_.removeLast();
+}
+
+} // namespace ciayn::gui

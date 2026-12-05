@@ -375,6 +375,112 @@ def test_graph_analysis(cr):
     check(any("more than one" in i for i in r["issues"]), "two CiAYN instances are flagged")
 
 
+def test_status_details(cr):
+    g = base_graph() + [link(1, 30, 20), link(2, 21, 10)]
+    for o in g:
+        if o.get("id") == 21:
+            o["info"]["params"] = {"Format": [{"mediaType": "audio", "rate": 44100}],
+                                   "ProcessLatency": [{"quantum": 0.0, "rate": 751, "ns": 0}]}
+        if o.get("id") == 20:
+            # As in the real graph: the pid is on the owning client.
+            o["info"]["props"]["client.id"] = 85
+        if o.get("id") == 10:
+            o["info"]["props"]["node.description"] = "Speakers"
+    g.append({"id": 85, "type": "PipeWire:Interface:Client",
+              "info": {"props": {"application.name": "ciayn-audio", "application.process.id": 4242}}})
+    g.append(meta("settings", [{"subject": 0, "key": "clock.rate", "value": 48000},
+                               {"subject": 0, "key": "clock.quantum", "value": 1024}]))
+    r = cr.analyse_graph(g)
+    check(r["sample_rate"] == 44100 and r["sample_rate_source"] == "ciayn-output-format"
+          and r["latency_samples"] == 751 and r["graph_quantum"] == 1024 and r["process_id"] == 4242,
+          "status: rate from CiAYN's negotiated format, reported DSP latency, quantum, "
+          "process id from the owning client")
+    check([o["name"] for o in r["outputs"]] == ["alsa_out", "other_sink"]
+          and r["current_output"] == {"id": 10, "name": "alsa_out", "description": "Speakers",
+                                      "is_default": True},
+          "status: physical outputs listed (CiAYN excluded), current default output identified")
+    idle = [n for n in base_graph() if n["id"] not in (20, 21)] + \
+        [meta("settings", [{"subject": 0, "key": "clock.rate", "value": 48000}])]
+    r = cr.analyse_graph(idle)
+    check(r["sample_rate"] == 48000 and r["sample_rate_source"] == "graph-clock"
+          and r["latency_samples"] is None,
+          "status: without CiAYN the graph clock rate is reported and no DSP latency is claimed")
+    check(cr.preset_from_argv(["/x/ciayn-audio", "--smart", "--preset", "demo"]) == "demo"
+          and cr.preset_from_argv(["/x/ciayn-audio", "--smart"]) == "neutral"
+          and cr.preset_from_argv(None) is None,
+          "running preset parsed from the process arguments (default neutral)")
+
+
+def test_status_unavailable(cr):
+    import argparse
+    saved = cr.pw_dump
+
+    def fail():
+        raise RuntimeError("pw-dump failed: is PipeWire running?")
+    try:
+        cr.pw_dump = fail
+        out = io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(out):
+            rc = cr.cmd_status(argparse.Namespace(json=True, no_systemctl=True),
+                               cr.Paths(os.path.join(tmp, "home")))
+    finally:
+        cr.pw_dump = saved
+    d = json.loads(out.getvalue())
+    check(rc == 3 and d["pipewire"] == "unavailable" and not d["running"] and d["outputs"] == []
+          and "PipeWire" in d["error"],
+          "status --json with PipeWire unavailable: exit 3 and a complete JSON report")
+
+
+def test_restart_and_preset_info(cr):
+    import argparse
+    with tempfile.TemporaryDirectory() as tmp:
+        paths = cr.Paths(os.path.join(tmp, "home"))
+        binary = make_binary(tmp)
+        calls = []
+        R = type("R", (), {"returncode": 0, "stdout": "", "stderr": ""})
+        state = {"transient": True, "graph": base_graph()}
+        saved = (cr.active, cr.pw_dump, cr.run)
+        try:
+            def fake_run(cmd, check=False):
+                calls.append(cmd)
+                if cmd[:3] == ["systemctl", "--user", "stop"]:
+                    state["transient"] = False
+                    state["graph"] = [n for n in base_graph() if n["id"] not in (20, 21)]
+                return R()
+            cr.run = fake_run
+            cr.active = lambda unit: unit == cr.TRANSIENT_UNIT + ".service" and state["transient"]
+            cr.pw_dump = lambda: state["graph"]
+            args = argparse.Namespace(preset="demo", target_sink=None, binary=binary, persistent=False)
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                rc = cr.cmd_restart(args, paths)
+            stops = [c for c in calls if c[:3] == ["systemctl", "--user", "stop"]]
+            starts = [c for c in calls if c and c[0] == "systemd-run"]
+            check(rc == 0 and len(stops) == 1 and len(starts) == 1
+                  and calls.index(stops[0]) < calls.index(starts[0])
+                  and starts[0][-2:] == ["--preset", "demo"],
+                  "restart --preset demo: stops the transient unit, waits for CiAYN to go, "
+                  "starts it with the new preset")
+            calls.clear()
+            cr.active = lambda unit: unit == cr.UNIT_NAME
+            with contextlib.redirect_stderr(io.StringIO()):
+                rc = cr.cmd_restart(args, paths)
+            check(rc == 1 and not calls, "restart refuses while the installed unit is in use")
+        finally:
+            cr.active, cr.pw_dump, cr.run = saved
+        err = io.StringIO()
+        # Independent of the caller's environment ($CIAYN_PRESET_INFO wins).
+        saved_env = os.environ.pop("CIAYN_PRESET_INFO", None)
+        try:
+            with contextlib.redirect_stderr(err):
+                rc = cr.main(["--binary", os.path.join(tmp, "nowhere", "ciayn-audio"),
+                              "preset-info", "--preset", "demo"])
+        finally:
+            if saved_env is not None:
+                os.environ["CIAYN_PRESET_INFO"] = saved_env
+        check(rc == 2 and "not found" in err.getvalue(),
+              "preset-info with a missing ciayn-preset-info: exit 2 with a clear message")
+
+
 def test_cli(cr):
     with tempfile.TemporaryDirectory() as tmp:
         home = os.path.join(tmp, "home")
@@ -406,6 +512,9 @@ def main():
     test_wants_link_and_unit_hardening(cr)
     test_enable_single_instance(cr)
     test_graph_analysis(cr)
+    test_status_details(cr)
+    test_status_unavailable(cr)
+    test_restart_and_preset_info(cr)
     test_cli(cr)
     if FAILURES:
         print(f"\n{len(FAILURES)} ciayn-routing test(s) failed.")

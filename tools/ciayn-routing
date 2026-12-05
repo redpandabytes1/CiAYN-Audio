@@ -8,13 +8,23 @@ output again when CiAYN stops or crashes. No WirePlumber or PipeWire
 configuration is written by this tool.
 
 Commands
-  status [--json]           Routing state and graph health check.
+  status [--json]           Routing state and graph health check. --json adds
+                            the PipeWire state, running preset, sample rate,
+                            DSP latency and the physical outputs; exit 3 if
+                            PipeWire is unavailable.
   enable [--persistent]     Start routing now. --persistent also starts it at
                             every login (requires `install`).
   disable                   Stop routing (and remove login autostart).
                             Applications return to direct routing.
   bypass on|off             Keep CiAYN running but let WirePlumber route around
                             it (filters metadata, not persistent).
+  restart --preset P        Restart the transient routing unit with preset P
+                            (presets are fixed at start-up). Applications are
+                            routed directly to the output meanwhile.
+  preset-info [--preset P] [--rate HZ]
+                            The preset's actual effect values as JSON (from an
+                            offline effect chain; the running process is not
+                            touched).
   install [--preset P]      Install the binary and a systemd user unit
                             (does NOT start or enable anything).
   uninstall                 Stop, remove installed files, restore backups.
@@ -40,6 +50,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 
 UNIT_NAME = "ciayn-audio.service"
 TRANSIENT_UNIT = "ciayn-audio-routing"
@@ -247,12 +258,15 @@ def uninstall(paths, log=print):
 # --------------------------------------------------------------------------
 
 def analyse_graph(dump):
-    nodes, links, metadata = {}, [], {}
+    nodes, links, metadata, params, clients = {}, [], {}, {}, {}
     for o in dump:
         t = o.get("type", "")
         info = o.get("info") or {}
-        if t.endswith(":Node"):
+        if t.endswith(":Client"):
+            clients[o["id"]] = info.get("props", {})
+        elif t.endswith(":Node"):
             nodes[o["id"]] = info.get("props", {})
+            params[o["id"]] = info.get("params") or {}
         elif t.endswith(":Link"):
             out_n, in_n = info.get("output-node-id"), info.get("input-node-id")
             if out_n is not None and in_n is not None:
@@ -337,6 +351,54 @@ def analyse_graph(dump):
     if inputs and not outputs and main:
         issues.append("applications feed CiAYN but its output is not connected")
 
+    # Graph clock settings.
+    settings = {}
+    for item in metadata.get("settings", []):
+        if item.get("subject") == 0:
+            settings[item.get("key")] = item.get("value")
+
+    def as_int(v):
+        try:
+            return int(v)
+        except (TypeError, ValueError):
+            return None
+
+    # Sample rate: the format negotiated by CiAYN's output while it runs,
+    # otherwise the graph clock rate.
+    sample_rate, rate_source = None, None
+    if stream:
+        for fmt in params.get(stream[0], {}).get("Format") or []:
+            if isinstance(fmt, dict) and as_int(fmt.get("rate")):
+                sample_rate, rate_source = as_int(fmt.get("rate")), "ciayn-output-format"
+    if sample_rate is None and as_int(settings.get("clock.rate")):
+        sample_rate, rate_source = as_int(settings.get("clock.rate")), "graph-clock"
+
+    # DSP latency as reported by CiAYN (SPA_PARAM_ProcessLatency, samples).
+    latency = None
+    if stream:
+        for pl in params.get(stream[0], {}).get("ProcessLatency") or []:
+            if isinstance(pl, dict) and as_int(pl.get("rate")):
+                latency = as_int(pl.get("rate"))
+
+    # The process id is a property of the PipeWire client that owns the
+    # node (node "client.id" -> client "application.process.id").
+    process_id = None
+    if main:
+        props = nodes.get(main[0], {})
+        owner = clients.get(as_int(props.get("client.id")), {})
+        process_id = as_int(owner.get("application.process.id")) \
+            or as_int(props.get("application.process.id"))
+
+    physical = []
+    for i, p in sorted(nodes.items()):
+        if p.get("media.class") == "Audio/Sink" and i not in group_ids \
+                and not str(p.get("node.name", "")).startswith("ciayn-"):
+            physical.append({"id": i, "name": p.get("node.name"),
+                             "description": p.get("node.description") or p.get("node.nick")
+                             or p.get("node.name"),
+                             "is_default": p.get("node.name") == default_sink})
+    current = next((o for o in physical if o["is_default"]), None)
+
     return {
         "running": bool(main and stream),
         "main_node_id": main[0] if main else None,
@@ -345,6 +407,13 @@ def analyse_graph(dump):
         "target_override": target_override,
         "default_sink": default_sink,
         "configured_default_sink": configured_sink,
+        "current_output": current,
+        "outputs": physical,
+        "sample_rate": sample_rate,
+        "sample_rate_source": rate_source,
+        "graph_quantum": as_int(settings.get("clock.quantum")),
+        "latency_samples": latency,
+        "process_id": process_id,
         "recovery": recovery,
         "streams_into_ciayn": inputs,
         "ciayn_output_to": outputs,
@@ -362,10 +431,16 @@ def run(cmd, check=False):
 
 
 def pw_dump():
-    r = run(["pw-dump"])
+    try:
+        r = run(["pw-dump"])
+    except FileNotFoundError:
+        raise RuntimeError("pw-dump not found (PipeWire tools are not installed)")
     if r.returncode != 0:
         raise RuntimeError("pw-dump failed: is PipeWire running?")
-    return json.loads(r.stdout or "[]")
+    try:
+        return json.loads(r.stdout or "[]")
+    except ValueError:
+        raise RuntimeError("pw-dump returned invalid JSON")
 
 
 def unit_state(unit):
@@ -380,8 +455,46 @@ def default_binary(paths):
     return os.path.join(os.path.dirname(SCRIPT_DIR), "build", "bin", "ciayn-audio")
 
 
+def preset_from_argv(argv):
+    """The --preset value in an argument list (ciayn-audio default: neutral)."""
+    if not argv:
+        return None
+    for i, a in enumerate(argv):
+        if a == "--preset" and i + 1 < len(argv):
+            return argv[i + 1]
+    return "neutral"
+
+
+def running_argv(pid):
+    try:
+        with open(f"/proc/{int(pid)}/cmdline", "rb") as f:
+            return [a.decode(errors="replace") for a in f.read().split(b"\0") if a]
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def unavailable_report(error):
+    return {"pipewire": "unavailable", "error": error, "running": False, "bypassed": False,
+            "healthy": False, "issues": [], "recovery": [], "outputs": [], "current_output": None,
+            "default_sink": None, "streams_into_ciayn": [], "ciayn_output_to": [],
+            "sample_rate": None, "sample_rate_source": None, "graph_quantum": None,
+            "latency_samples": None, "running_preset": None, "process_id": None}
+
+
 def cmd_status(args, paths):
-    report = analyse_graph(pw_dump())
+    try:
+        report = analyse_graph(pw_dump())
+        report["pipewire"] = "connected"
+    except (RuntimeError, ValueError, OSError, subprocess.TimeoutExpired) as e:
+        report = unavailable_report(str(e) or "pw-dump failed")
+        report["installed"] = load_manifest(paths) is not None
+        if args.json:
+            print(json.dumps(report, indent=2))
+        else:
+            print(f"PipeWire is not available: {report['error']}")
+        return 3
+    report["running_preset"] = preset_from_argv(running_argv(report["process_id"])) \
+        if report["running"] else None
     report["installed"] = load_manifest(paths) is not None
     if not args.no_systemctl:
         report["service"] = unit_state(UNIT_NAME)
@@ -505,6 +618,55 @@ def cmd_disable(args, paths):
     return 1 if rc else 0
 
 
+def cmd_restart(args, paths):
+    """Restarts the transient unit with a new preset (presets are start-up
+    configuration). Applications are routed directly while it restarts."""
+    if active(UNIT_NAME):
+        print("The installed ciayn-audio.service is in use; restart it with systemctl "
+              "(the GUI only manages the temporary routing unit).", file=sys.stderr)
+        return 1
+    was_running = active(TRANSIENT_UNIT + ".service")
+    if was_running:
+        r = run(["systemctl", "--user", "stop", TRANSIENT_UNIT + ".service"])
+        if r.returncode != 0:
+            print(r.stderr.strip() or "stopping the routing unit failed", file=sys.stderr)
+            return 1
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if analyse_graph(pw_dump())["main_node_id"] is None:
+                break
+            time.sleep(0.1)
+        else:
+            print("CiAYN did not stop within 5 s.", file=sys.stderr)
+            return 1
+    args.persistent = False
+    rc = cmd_enable(args, paths)
+    if rc == 0:
+        print(f"CiAYN routing {'restarted' if was_running else 'started'} with preset {args.preset}.")
+    return rc
+
+
+def preset_info_tool(args, paths):
+    env = os.environ.get("CIAYN_PRESET_INFO")
+    if env:
+        return env
+    binary = args.binary or default_binary(paths)
+    return os.path.join(os.path.dirname(binary), "ciayn-preset-info")
+
+
+def cmd_preset_info(args, paths):
+    tool = preset_info_tool(args, paths)
+    if not os.access(tool, os.X_OK):
+        print(f"ciayn-preset-info not found: {tool}", file=sys.stderr)
+        return 2
+    r = run([tool, "--preset", args.preset, "--rate", str(args.rate)])
+    if r.returncode != 0:
+        print(r.stderr.strip() or "ciayn-preset-info failed", file=sys.stderr)
+        return 1
+    sys.stdout.write(r.stdout)
+    return 0
+
+
 def set_bypass(on, quiet=False):
     report = analyse_graph(pw_dump())
     main = report["main_node_id"]
@@ -540,6 +702,12 @@ def main(argv=None):
     p.add_argument("--preset", default="neutral", choices=["neutral", "demo"])
     p.add_argument("--target-sink", help=argparse.SUPPRESS)   # testing: restrict to one sink
     sub.add_parser("disable")
+    p = sub.add_parser("restart")
+    p.add_argument("--preset", required=True, choices=["neutral", "demo"])
+    p.add_argument("--target-sink", help=argparse.SUPPRESS)   # testing: restrict to one sink
+    p = sub.add_parser("preset-info")
+    p.add_argument("--preset", default="neutral", choices=["neutral", "demo"])
+    p.add_argument("--rate", type=int, default=48000)
     p = sub.add_parser("bypass")
     p.add_argument("state", choices=["on", "off"])
     p = sub.add_parser("install")
@@ -554,13 +722,17 @@ def main(argv=None):
     try:
         if args.command == "status":
             return cmd_status(args, paths)
-        if args.command in ("enable", "disable") and args.no_systemctl:
+        if args.command == "preset-info":
+            return cmd_preset_info(args, paths)
+        if args.command in ("enable", "disable", "restart") and args.no_systemctl:
             print(f"`{args.command}` needs systemctl.", file=sys.stderr)
             return 2
         if args.command == "enable":
             return cmd_enable(args, paths)
         if args.command == "disable":
             return cmd_disable(args, paths)
+        if args.command == "restart":
+            return cmd_restart(args, paths)
         if args.command == "bypass":
             return set_bypass(args.state == "on")
         if args.command == "install":

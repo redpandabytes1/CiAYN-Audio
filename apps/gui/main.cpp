@@ -1,0 +1,400 @@
+// ciayn-audio-gui - CiAYN Audio desktop GUI (Milestone 14).
+//
+// Qt6/QML front end. All audio control goes through tools/ciayn-routing via
+// CiaynController; the GUI never touches DSP objects or the audio callback.
+//
+// Options:
+//   --helper PATH     ciayn-routing to use ($CIAYN_ROUTING_HELPER; default:
+//                     next to this binary, else the source tree's tools/)
+//   --binary PATH     ciayn-audio passed to the helper ($CIAYN_AUDIO_BINARY;
+//                     default: next to this binary)
+//   --settings FILE   use an INI file for GUI preferences (tests)
+//   --self-test       load the UI, visit every page, wait for one status
+//                     update (or check the missing-helper notice), report
+//                     QML warnings, close the window and exit (0 = success)
+//   --screenshots DIR with --self-test: save a PNG of every page
+//   --self-test-routing
+//                     live test: press Enable, Bypass, Resume and Stop in the
+//                     real UI, waiting for each state. Refuses to run unless
+//                     CIAYN_GUI_TEST_TARGET_SINK names a ciayn-test-* sink,
+//                     so it can only ever route to a temporary test sink.
+
+#include "src/app_settings.h"
+#include "src/ciayn_controller.h"
+
+#include <QCommandLineParser>
+#include <QElapsedTimer>
+#include <QMetaObject>
+#include <QDir>
+#include <QFileInfo>
+#include <QGuiApplication>
+#include <QIcon>
+#include <QImage>
+#include <QPainter>
+#include <QPainterPath>
+#include <QPixmap>
+#include <QQmlApplicationEngine>
+#include <QQmlEngine>
+#include <QQuickStyle>
+#include <QQuickWindow>
+#include <QTemporaryDir>
+#include <QTimer>
+#include <QtQml/QQmlExtensionPlugin>
+
+#include <cmath>
+#include <cstdio>
+#include <memory>
+
+Q_IMPORT_QML_PLUGIN(CiAYN_GuiPlugin)
+
+#ifndef CIAYN_SOURCE_DIR
+#define CIAYN_SOURCE_DIR ""
+#endif
+#ifndef CIAYN_VERSION
+#define CIAYN_VERSION "0.0.0"
+#endif
+
+namespace {
+
+using ciayn::gui::AppSettings;
+using ciayn::gui::CiaynController;
+
+QString firstExecutable(const QStringList& candidates)
+{
+    for (const QString& c : candidates) {
+        const QFileInfo fi(c);
+        if (!c.isEmpty() && fi.isFile() && fi.isExecutable())
+            return fi.absoluteFilePath();
+    }
+    return candidates.isEmpty() ? QString() : candidates.first();
+}
+
+// The window icon, drawn here (no image assets or SVG module needed):
+// a rounded dark tile with a teal waveform passing through a limiter line.
+QIcon makeIcon()
+{
+    QIcon icon;
+    for (int size : {16, 32, 48, 64, 128, 256}) {
+        QImage img(size, size, QImage::Format_ARGB32_Premultiplied);
+        img.fill(Qt::transparent);
+        QPainter p(&img);
+        p.setRenderHint(QPainter::Antialiasing);
+        const double s = size;
+        p.setPen(Qt::NoPen);
+        p.setBrush(QColor(0x16, 0x1b, 0x22));
+        p.drawRoundedRect(QRectF(0, 0, s, s), s * 0.22, s * 0.22);
+        QPainterPath wave;
+        for (int i = 0; i <= 64; ++i) {
+            const double x = s * (0.14 + 0.72 * i / 64.0);
+            const double env = std::sin(M_PI * i / 64.0);
+            const double y = s * 0.5 - s * 0.26 * env * std::sin(i * 0.55);
+            if (i == 0)
+                wave.moveTo(x, y);
+            else
+                wave.lineTo(x, y);
+        }
+        p.setBrush(Qt::NoBrush);
+        p.setPen(QPen(QColor(0x2d, 0xd4, 0xbf), std::max(1.5, s * 0.06), Qt::SolidLine,
+                      Qt::RoundCap, Qt::RoundJoin));
+        p.drawPath(wave);
+        p.setPen(QPen(QColor(0xf5, 0x9e, 0x0b, 200), std::max(1.0, s * 0.025)));
+        p.drawLine(QPointF(s * 0.14, s * 0.27), QPointF(s * 0.86, s * 0.27));
+        p.end();
+        icon.addPixmap(QPixmap::fromImage(img));
+    }
+    return icon;
+}
+
+// Runs the event loop for `ms` milliseconds.
+void pump(int ms)
+{
+    QEventLoop loop;
+    QTimer::singleShot(ms, &loop, &QEventLoop::quit);
+    loop.exec();
+}
+
+// Runs the event loop until pred() holds or timeoutMs elapses.
+template <typename Pred>
+bool waitUntil(Pred pred, int timeoutMs)
+{
+    QElapsedTimer t;
+    t.start();
+    while (!pred()) {
+        if (t.elapsed() > timeoutMs)
+            return false;
+        pump(100);
+    }
+    return true;
+}
+
+int runSelfTest(QGuiApplication& app, QObject* root, CiaynController& controller,
+                AppSettings* settings, const QStringList& warnings, const QString& screenshotDir)
+{
+    auto* window = qobject_cast<QQuickWindow*>(root);
+    QStringList failures;
+    {
+        // QML must use main()'s instances, not singletons of its own.
+        QQmlEngine* engine = qmlEngine(root);
+        auto* qmlSettings = engine != nullptr ? engine->singletonInstance<AppSettings*>(
+                                QStringLiteral("CiAYN.Gui"), QStringLiteral("AppSettings")) : nullptr;
+        auto* qmlController = engine != nullptr ? engine->singletonInstance<CiaynController*>(
+                                  QStringLiteral("CiAYN.Gui"), QStringLiteral("CiaynController")) : nullptr;
+        const bool same = qmlSettings == settings && qmlController == &controller;
+        std::printf("[self-test] QML singletons are the application's instances: %s\n", same ? "yes" : "NO");
+        if (!same)
+            failures << QStringLiteral("QML singleton instances differ from main()'s");
+    }
+    if (!screenshotDir.isEmpty() && !QDir().mkpath(screenshotDir))
+        failures << QStringLiteral("cannot create %1").arg(screenshotDir);
+    const int pages = root->property("pageCount").toInt();
+    if (pages != 6)
+        failures << QStringLiteral("expected 6 pages, found %1").arg(pages);
+    for (int i = 0; i < pages; ++i) {
+        root->setProperty("currentPage", i);
+        QCoreApplication::processEvents();
+        QObject* page = root->findChild<QObject*>(QStringLiteral("page%1").arg(i));
+        const bool visible = page != nullptr && page->property("visible").toBool();
+        std::printf("[self-test] page %d %-28s %s\n", i,
+                    page != nullptr ? qPrintable(page->property("title").toString()) : "(missing)",
+                    visible ? "loaded and visible" : "NOT VISIBLE");
+        if (!visible)
+            failures << QStringLiteral("page %1 not shown").arg(i);
+        if (!screenshotDir.isEmpty() && window != nullptr) {
+            pump(700);   // let the page, its canvases and preset data render
+            const QString file = QDir(screenshotDir).filePath(QStringLiteral("page%1.png").arg(i));
+            if (!window->grabWindow().save(file))
+                failures << QStringLiteral("cannot save %1").arg(file);
+        }
+    }
+    root->setProperty("currentPage", 0);
+
+    if (!controller.helperAvailable()) {
+        // Missing helper: the notice must be shown and nothing may be run.
+        pump(500);
+        const bool noticed = controller.lastError().contains(QStringLiteral("not found"));
+        const bool idle = controller.statusProcess().startCount() == 0
+                          && controller.commandProcess().startCount() == 0;
+        std::printf("[self-test] helper missing: notice %s; processes started: %d\n",
+                    noticed ? "shown" : "NOT shown",
+                    controller.statusProcess().startCount() + controller.commandProcess().startCount());
+        std::printf("[self-test] last error shown: %s\n", qPrintable(controller.lastError()));
+        QStringList missing;
+        if (!noticed)
+            missing << QStringLiteral("missing-helper notice not shown");
+        if (!idle)
+            missing << QStringLiteral("a process was started without a helper");
+        for (const QString& w : warnings)
+            missing << QStringLiteral("QML warning: ") + w;
+        for (const QString& f : missing)
+            std::printf("[self-test] FAIL: %s\n", qPrintable(f));
+        std::printf("[self-test] %s\n", missing.isEmpty() && failures.isEmpty() ? "PASS" : "FAILED");
+        std::fflush(stdout);
+        if (window != nullptr)
+            window->close();
+        return missing.isEmpty() && failures.isEmpty() ? 0 : 1;
+    }
+
+    // Wait (without blocking the event loop) for one status update.
+    bool got = controller.hasStatus();
+    if (!got) {
+        QEventLoop loop;
+        QObject::connect(&controller, &CiaynController::statusReceived, &loop, &QEventLoop::quit);
+        QTimer::singleShot(10000, &loop, &QEventLoop::quit);
+        loop.exec();
+        got = controller.hasStatus();
+    }
+    // Let bindings settle, including the preset-info request.
+    QEventLoop settle;
+    QTimer::singleShot(1500, &settle, &QEventLoop::quit);
+    settle.exec();
+
+    std::printf("[self-test] status received: %s; PipeWire: %s; routing: %s; preset shown: %s; "
+                "output: %s\n",
+                got ? "yes" : "no",
+                controller.pipewireState() == CiaynController::PipeWireConnected ? "connected"
+                : controller.pipewireState() == CiaynController::PipeWireUnavailable ? "unavailable"
+                                                                                     : "unknown",
+                qPrintable(controller.routingStateText()),
+                qPrintable(controller.displayedPreset()),
+                qPrintable(controller.currentOutput().value(QStringLiteral("description")).toString()));
+    if (!controller.lastError().isEmpty())
+        std::printf("[self-test] last error shown: %s\n", qPrintable(controller.lastError()));
+    if (!got)
+        failures << QStringLiteral("no status update within 10 s");
+    for (const QString& w : warnings)
+        failures << QStringLiteral("QML warning: ") + w;
+    for (const QString& f : failures)
+        std::printf("[self-test] FAIL: %s\n", qPrintable(f));
+    std::printf("[self-test] %s\n", failures.isEmpty() ? "PASS" : "FAILED");
+    std::fflush(stdout);
+    Q_UNUSED(app);
+    // Close like a user would: Main.qml's onClosing saves the window state
+    // and leaves routing alone.
+    if (window != nullptr)
+        window->close();
+    return failures.isEmpty() ? 0 : 1;
+}
+
+// Live routing test through the real UI buttons (see the header comment).
+int runRoutingSelfTest(QObject* root, CiaynController& controller, const QStringList& warnings)
+{
+    QStringList failures;
+    QObject::connect(&controller, &CiaynController::commandFinished, &controller,
+                     [&failures, &controller](const QString& command, bool ok) {
+                         std::printf("[live] command %s finished: %s\n", qPrintable(command),
+                                     ok ? "ok" : "FAILED");
+                         std::fflush(stdout);
+                         if (!ok)
+                             failures << QStringLiteral("%1 failed: %2").arg(command, controller.lastError());
+                     });
+    const auto press = [&](const char* name) {
+        QObject* button = root->findChild<QObject*>(QString::fromLatin1(name));
+        if (button == nullptr) {
+            failures << QStringLiteral("button %1 not found").arg(QString::fromLatin1(name));
+            return false;
+        }
+        if (!button->property("enabled").toBool()) {
+            failures << QStringLiteral("button %1 is disabled").arg(QString::fromLatin1(name));
+            return false;
+        }
+        std::printf("[live] press %s (\"%s\")\n", name, qPrintable(button->property("text").toString()));
+        std::fflush(stdout);
+        QMetaObject::invokeMethod(button, "clicked");
+        return true;
+    };
+    const auto step = [&](const char* label, auto pred) {
+        const bool ok = waitUntil([&] { return !controller.busy() && pred(); }, 15000);
+        std::printf("[live] state %s: %s (routing: %s)\n", label, ok ? "reached" : "TIMEOUT",
+                    qPrintable(controller.routingStateText()));
+        std::fflush(stdout);
+        if (!ok)
+            failures << QStringLiteral("state %1 not reached").arg(QString::fromLatin1(label));
+        pump(2000);   // hold, so an external checker can inspect the graph
+        return ok;
+    };
+
+    root->setProperty("currentPage", 0);
+    bool ok = step("initial-off", [&] {
+        return controller.hasStatus() && controller.routingState() == CiaynController::RoutingOff;
+    });
+    ok = ok && press("enableButton")
+         && step("active", [&] { return controller.routingState() == CiaynController::RoutingActive; });
+    ok = ok && press("bypassButton")
+         && step("bypassed", [&] { return controller.routingState() == CiaynController::RoutingBypassed; });
+    ok = ok && press("bypassButton")
+         && step("resumed", [&] { return controller.routingState() == CiaynController::RoutingActive; });
+    ok = ok && press("stopButton")
+         && step("off", [&] { return controller.routingState() == CiaynController::RoutingOff; });
+    Q_UNUSED(ok);
+
+    for (const QString& w : warnings)
+        failures << QStringLiteral("QML warning: ") + w;
+    for (const QString& f : failures)
+        std::printf("[live] FAIL: %s\n", qPrintable(f));
+    std::printf("[live] %s\n", failures.isEmpty() ? "PASS" : "FAILED");
+    std::fflush(stdout);
+    return failures.isEmpty() ? 0 : 1;
+}
+
+} // namespace
+
+int main(int argc, char* argv[])
+{
+    QGuiApplication app(argc, argv);
+    QGuiApplication::setOrganizationName(QStringLiteral("CiAYN"));
+    QGuiApplication::setApplicationName(QStringLiteral("CiAYN Audio"));
+    QGuiApplication::setApplicationDisplayName(QStringLiteral("CiAYN Audio"));
+    QGuiApplication::setApplicationVersion(QStringLiteral(CIAYN_VERSION));
+    QGuiApplication::setDesktopFileName(QStringLiteral("ciayn-audio-gui"));
+    QGuiApplication::setWindowIcon(makeIcon());
+    // Our own controls are styled in QML; the Basic style is fully customisable.
+    QQuickStyle::setStyle(QStringLiteral("Basic"));
+
+    QCommandLineParser parser;
+    parser.setApplicationDescription(QStringLiteral("CiAYN Audio desktop GUI"));
+    parser.addHelpOption();
+    parser.addVersionOption();
+    const QCommandLineOption helperOpt(QStringLiteral("helper"),
+                                       QStringLiteral("ciayn-routing helper to use."),
+                                       QStringLiteral("path"));
+    const QCommandLineOption binaryOpt(QStringLiteral("binary"),
+                                       QStringLiteral("ciayn-audio binary for the helper."),
+                                       QStringLiteral("path"));
+    const QCommandLineOption settingsOpt(QStringLiteral("settings"),
+                                         QStringLiteral("INI file for GUI preferences."),
+                                         QStringLiteral("file"));
+    const QCommandLineOption selfTestOpt(QStringLiteral("self-test"),
+                                         QStringLiteral("Load every page, report and exit."));
+    const QCommandLineOption screenshotsOpt(QStringLiteral("screenshots"),
+                                            QStringLiteral("With --self-test: save page PNGs here."),
+                                            QStringLiteral("dir"));
+    const QCommandLineOption routingTestOpt(
+        QStringLiteral("self-test-routing"),
+        QStringLiteral("Live Enable/Bypass/Stop test (needs CIAYN_GUI_TEST_TARGET_SINK=ciayn-test-*)."));
+    parser.addOptions({helperOpt, binaryOpt, settingsOpt, selfTestOpt, screenshotsOpt, routingTestOpt});
+    parser.process(app);
+
+    const QString appDir = QCoreApplication::applicationDirPath();
+    const QString helper = parser.isSet(helperOpt) ? parser.value(helperOpt)
+                           : !qEnvironmentVariableIsEmpty("CIAYN_ROUTING_HELPER")
+                               ? qEnvironmentVariable("CIAYN_ROUTING_HELPER")
+                               : firstExecutable({appDir + QStringLiteral("/ciayn-routing"),
+                                                  QStringLiteral(CIAYN_SOURCE_DIR)
+                                                      + QStringLiteral("/tools/ciayn-routing")});
+    const QString binary = parser.isSet(binaryOpt) ? parser.value(binaryOpt)
+                           : !qEnvironmentVariableIsEmpty("CIAYN_AUDIO_BINARY")
+                               ? qEnvironmentVariable("CIAYN_AUDIO_BINARY")
+                               : appDir + QStringLiteral("/ciayn-audio");
+
+    // Self-test never writes the user's preferences.
+    QTemporaryDir tempSettings;
+    const bool routingTest = parser.isSet(routingTestOpt);
+    const bool selfTest = parser.isSet(selfTestOpt) || routingTest;
+    if (routingTest
+        && !qEnvironmentVariable("CIAYN_GUI_TEST_TARGET_SINK").startsWith(QStringLiteral("ciayn-test-"))) {
+        std::fprintf(stderr, "--self-test-routing needs CIAYN_GUI_TEST_TARGET_SINK=ciayn-test-<name> "
+                             "(a temporary test sink); refusing to touch real routing.\n");
+        return 2;
+    }
+    const QString settingsFile = parser.isSet(settingsOpt) ? parser.value(settingsOpt)
+                                 : selfTest ? tempSettings.filePath(QStringLiteral("gui.ini"))
+                                            : QString();
+    const auto settingsOwner = settingsFile.isEmpty() ? std::make_unique<AppSettings>(nullptr)
+                                                      : std::make_unique<AppSettings>(settingsFile);
+    AppSettings& settings = *settingsOwner;
+    AppSettings::setInstance(&settings);
+
+    CiaynController::Config config;
+    config.helperPath = helper;
+    config.audioBinaryPath = QFileInfo::exists(binary) ? binary : QString();
+    config.testTargetSink = qEnvironmentVariable("CIAYN_GUI_TEST_TARGET_SINK");
+    CiaynController controller(config, &settings);
+    CiaynController::setInstance(&controller);
+
+    QQmlApplicationEngine engine;
+    QStringList warnings;
+    QObject::connect(&engine, &QQmlApplicationEngine::warnings, &app,
+                     [&warnings](const QList<QQmlError>& list) {
+                         for (const QQmlError& e : list)
+                             warnings << e.toString();
+                     });
+    QObject::connect(
+        &engine, &QQmlApplicationEngine::objectCreationFailed, &app,
+        []() { QCoreApplication::exit(1); }, Qt::QueuedConnection);
+    engine.loadFromModule("CiAYN.Gui", "Main");
+    if (engine.rootObjects().isEmpty())
+        return 1;
+    QObject* root = engine.rootObjects().constFirst();
+
+    if (selfTest) {
+        const int rc = routingTest ? runRoutingSelfTest(root, controller, warnings)
+                                   : runSelfTest(app, root, controller, &settings, warnings,
+                                                 parser.value(screenshotsOpt));
+        settings.sync();
+        return rc;
+    }
+    const int rc = QGuiApplication::exec();
+    settings.sync();
+    // Routing keeps running after the window closes (only "Stop routing" stops it).
+    return rc;
+}

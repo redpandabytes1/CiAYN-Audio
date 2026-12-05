@@ -1,0 +1,411 @@
+pragma ComponentBehavior: Bound
+
+import QtQuick
+import QtQuick.Controls
+import QtQuick.Layouts
+import CiAYN.Gui
+
+ApplicationWindow {
+    id: window
+
+    property int currentPage: 0
+    readonly property int pageCount: 6
+    readonly property var effects: CiaynController.presetInfo.effects
+
+    title: qsTr("CiAYN Audio")
+    width: 1240
+    height: 820
+    minimumWidth: 980
+    minimumHeight: 640
+    visible: true
+    color: Theme.background
+
+    onCurrentPageChanged: AppSettings.currentPage = currentPage
+
+    Component.onCompleted: {
+        const g = AppSettings.windowGeometry
+        if (g.width > 0 && g.height > 0) {
+            x = g.x
+            y = g.y
+            width = Math.max(minimumWidth, g.width)
+            height = Math.max(minimumHeight, g.height)
+        }
+        currentPage = Math.max(0, Math.min(pageCount - 1, AppSettings.currentPage))
+        if (AppSettings.windowMaximized)
+            showMaximized()
+    }
+
+    // Closing the window leaves routing as it is (only "Stop routing" stops it).
+    onClosing: {
+        AppSettings.windowMaximized = window.visibility === Window.Maximized
+        if (window.visibility === Window.Windowed)
+            AppSettings.windowGeometry = Qt.rect(window.x, window.y, window.width, window.height)
+        AppSettings.sync()
+    }
+
+    Shortcut { sequence: "Ctrl+1"; onActivated: window.currentPage = 0 }
+    Shortcut { sequence: "Ctrl+2"; onActivated: window.currentPage = 1 }
+    Shortcut { sequence: "Ctrl+3"; onActivated: window.currentPage = 2 }
+    Shortcut { sequence: "Ctrl+4"; onActivated: window.currentPage = 3 }
+    Shortcut { sequence: "Ctrl+5"; onActivated: window.currentPage = 4 }
+    Shortcut { sequence: "Ctrl+6"; onActivated: window.currentPage = 5 }
+    Shortcut { sequences: [StandardKey.Refresh]; onActivated: CiaynController.refresh() }
+
+    function effectKind(key) {
+        if (!window.effects || !window.effects[key])
+            return ""
+        return window.effects[key].active ? "ok" : "off"
+    }
+
+    Connections {
+        target: CiaynController
+        function onPresetConfirmationRequested(preset) {
+            presetDialog.preset = preset
+            presetDialog.open()
+        }
+    }
+
+    RowLayout {
+        anchors.fill: parent
+        spacing: 0
+
+        // ------------------------------------------------------------ sidebar
+        Rectangle {
+            Layout.fillHeight: true
+            Layout.preferredWidth: 236
+            color: Theme.sidebar
+
+            Rectangle {
+                anchors.right: parent.right
+                width: 1
+                height: parent.height
+                color: Theme.border
+            }
+
+            ColumnLayout {
+                anchors.fill: parent
+                anchors.margins: Theme.s4
+                spacing: Theme.s2
+
+                RowLayout {
+                    spacing: Theme.s3
+                    Layout.bottomMargin: Theme.s4
+                    Rectangle {
+                        Layout.preferredWidth: 34
+                        Layout.preferredHeight: 34
+                        radius: 8
+                        color: Theme.surfaceRaised
+                        border.color: Theme.border
+                        Label {
+                            anchors.centerIn: parent
+                            text: "∿"
+                            color: Theme.accent
+                            font.pixelSize: 20
+                        }
+                    }
+                    ColumnLayout {
+                        spacing: 0
+                        Label {
+                            text: "CiAYN Audio"
+                            color: Theme.text
+                            font.pixelSize: Theme.fontValue
+                            font.weight: Font.DemiBold
+                        }
+                        Label {
+                            text: qsTr("version %1").arg(CiaynController.version)
+                            color: Theme.textFaint
+                            font.pixelSize: Theme.fontSmall
+                        }
+                    }
+                }
+
+                SectionHeader { text: qsTr("Overview") }
+
+                ButtonGroup { id: navGroup }
+
+                NavButton {
+                    objectName: "nav0"
+                    text: qsTr("Dashboard")
+                    glyph: "◎"
+                    shortcutHint: "Ctrl+1"
+                    stateKind: CiaynController.routingState === CiaynController.RoutingActive ? "ok"
+                             : CiaynController.routingState === CiaynController.RoutingBypassed ? "warn" : ""
+                    checked: window.currentPage === 0
+                    ButtonGroup.group: navGroup
+                    Layout.fillWidth: true
+                    onClicked: window.currentPage = 0
+                }
+
+                SectionHeader { text: qsTr("Signal chain") }
+
+                Repeater {
+                    model: [
+                        { title: qsTr("FIR Equalizer"), glyph: "≋", key: "equalizer" },
+                        { title: qsTr("CiAYN Clarity"), glyph: "✧", key: "clarity" },
+                        { title: qsTr("Differential Surround"), glyph: "◐", key: "surround" },
+                        { title: qsTr("Stereo Reverberation"), glyph: "≈", key: "reverb" },
+                        { title: qsTr("Master Limiter"), glyph: "⊓", key: "limiter" }
+                    ]
+                    delegate: NavButton {
+                        required property var modelData
+                        required property int index
+                        objectName: "nav" + (index + 1)
+                        text: modelData.title
+                        glyph: modelData.glyph
+                        shortcutHint: "Ctrl+" + (index + 2)
+                        stateKind: window.effectKind(modelData.key)
+                        checked: window.currentPage === index + 1
+                        ButtonGroup.group: navGroup
+                        Layout.fillWidth: true
+                        onClicked: window.currentPage = index + 1
+                    }
+                }
+
+                Item { Layout.fillHeight: true }
+
+                // Routing state at a glance.
+                Rectangle {
+                    Layout.fillWidth: true
+                    implicitHeight: glance.implicitHeight + 2 * Theme.s3
+                    radius: Theme.radius
+                    color: Theme.surface
+                    border.color: Theme.border
+                    ColumnLayout {
+                        id: glance
+                        anchors.fill: parent
+                        anchors.margins: Theme.s3
+                        spacing: 6
+                        RowLayout {
+                            Label {
+                                text: qsTr("Routing")
+                                color: Theme.textMuted
+                                font.pixelSize: Theme.fontSmall
+                                Layout.fillWidth: true
+                            }
+                            StatusPill {
+                                text: CiaynController.routingStateText
+                                kind: Theme.routingKind(CiaynController.routingState)
+                            }
+                        }
+                        Label {
+                            text: Theme.routedOutputText().length > 0
+                                  ? "→ " + Theme.routedOutputText() : qsTr("No output detected")
+                            color: Theme.textMuted
+                            font.pixelSize: Theme.fontSmall
+                            elide: Text.ElideRight
+                            Layout.fillWidth: true
+                        }
+                    }
+                }
+
+                // Display preferences (stored with QSettings).
+                SectionHeader { text: qsTr("Display") }
+                RowLayout {
+                    spacing: 6
+                    Label {
+                        text: qsTr("Latency")
+                        color: Theme.textMuted
+                        font.pixelSize: Theme.fontSmall
+                        Layout.fillWidth: true
+                    }
+                    Repeater {
+                        model: [{ v: "ms", t: "ms" }, { v: "samples", t: qsTr("samples") }]
+                        delegate: ActionButton {
+                            required property var modelData
+                            text: modelData.t
+                            implicitHeight: 26
+                            leftPadding: 8
+                            rightPadding: 8
+                            variant: AppSettings.latencyUnit === modelData.v ? "primary" : "neutral"
+                            onClicked: AppSettings.latencyUnit = modelData.v
+                        }
+                    }
+                }
+                RowLayout {
+                    spacing: 6
+                    Label {
+                        text: qsTr("Accent")
+                        color: Theme.textMuted
+                        font.pixelSize: Theme.fontSmall
+                        Layout.fillWidth: true
+                    }
+                    Repeater {
+                        model: [{ v: "teal", c: "#2fc8b4" }, { v: "amber", c: "#f2a93b" }, { v: "violet", c: "#a48bf5" }]
+                        delegate: AbstractButton {
+                            id: swatch
+                            required property var modelData
+                            implicitWidth: 22
+                            implicitHeight: 22
+                            focusPolicy: Qt.StrongFocus
+                            Accessible.name: qsTr("Accent %1").arg(modelData.v)
+                            onClicked: AppSettings.accent = modelData.v
+                            background: Rectangle {
+                                radius: 11
+                                color: swatch.modelData.c
+                                border.width: AppSettings.accent === swatch.modelData.v || swatch.visualFocus ? 2 : 0
+                                border.color: Theme.text
+                            }
+                        }
+                    }
+                }
+                RowLayout {
+                    Label {
+                        text: qsTr("Compact spacing")
+                        color: Theme.textMuted
+                        font.pixelSize: Theme.fontSmall
+                        Layout.fillWidth: true
+                    }
+                    ActionButton {
+                        text: AppSettings.compact ? qsTr("On") : qsTr("Off")
+                        implicitHeight: 26
+                        leftPadding: 10
+                        rightPadding: 10
+                        variant: AppSettings.compact ? "primary" : "neutral"
+                        onClicked: AppSettings.compact = !AppSettings.compact
+                    }
+                }
+            }
+        }
+
+        // ------------------------------------------------------------ content
+        ColumnLayout {
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+            spacing: 0
+
+            // Global notices: PipeWire / helper problems and the last error.
+            ColumnLayout {
+                Layout.fillWidth: true
+                Layout.margins: Theme.s4
+                Layout.bottomMargin: 0
+                spacing: Theme.s2
+                visible: notices.count > 0 || CiaynController.lastError.length > 0
+
+                Repeater {
+                    id: notices
+                    model: {
+                        const n = []
+                        if (!CiaynController.helperAvailable)
+                            n.push(qsTr("The routing helper is missing (%1). Routing status and control are unavailable.").arg(CiaynController.helperPath))
+                        else if (CiaynController.pipewireState === CiaynController.PipeWireUnavailable)
+                            n.push(qsTr("PipeWire is not available: %1. Start PipeWire (systemctl --user start pipewire wireplumber); this window updates automatically.").arg(CiaynController.pipewireError))
+                        return n
+                    }
+                    delegate: Rectangle {
+                        id: notice
+                        required property string modelData
+                        Layout.fillWidth: true
+                        implicitHeight: noticeText.implicitHeight + 2 * Theme.s3
+                        radius: Theme.radius
+                        color: Qt.rgba(Theme.error.r, Theme.error.g, Theme.error.b, 0.10)
+                        border.color: Qt.rgba(Theme.error.r, Theme.error.g, Theme.error.b, 0.5)
+                        Label {
+                            id: noticeText
+                            anchors.fill: parent
+                            anchors.margins: Theme.s3
+                            text: notice.modelData
+                            color: Theme.text
+                            wrapMode: Text.WordWrap
+                            font.pixelSize: Theme.fontBody
+                        }
+                    }
+                }
+
+                Rectangle {
+                    Layout.fillWidth: true
+                    visible: CiaynController.lastError.length > 0
+                    implicitHeight: errorRow.implicitHeight + 2 * Theme.s3
+                    radius: Theme.radius
+                    color: Qt.rgba(Theme.warn.r, Theme.warn.g, Theme.warn.b, 0.08)
+                    border.color: Qt.rgba(Theme.warn.r, Theme.warn.g, Theme.warn.b, 0.45)
+                    RowLayout {
+                        id: errorRow
+                        anchors.fill: parent
+                        anchors.margins: Theme.s3
+                        spacing: Theme.s3
+                        Label {
+                            text: "⚠  " + CiaynController.lastError
+                            color: Theme.text
+                            wrapMode: Text.WordWrap
+                            font.pixelSize: Theme.fontBody
+                            Layout.fillWidth: true
+                        }
+                        ActionButton {
+                            text: qsTr("Dismiss")
+                            implicitHeight: 28
+                            onClicked: CiaynController.clearError()
+                        }
+                    }
+                }
+            }
+
+            StackLayout {
+                id: pages
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                currentIndex: window.currentPage
+
+                DashboardPage {
+                    objectName: "page0"
+                    onNavigate: (page) => window.currentPage = page
+                }
+                EqualizerPage { objectName: "page1" }
+                ClarityPage { objectName: "page2" }
+                SurroundPage { objectName: "page3" }
+                ReverbPage { objectName: "page4" }
+                LimiterPage { objectName: "page5" }
+            }
+        }
+    }
+
+    // Preset switch while routing runs: explicit confirmation (restart).
+    Dialog {
+        id: presetDialog
+
+        property string preset
+
+        anchors.centerIn: Overlay.overlay
+        width: Math.min(520, window.width - 80)
+        modal: true
+        focus: true
+        title: qsTr("Switch to the %1 preset?").arg(preset)
+        onAccepted: CiaynController.confirmPresetChange()
+        onRejected: CiaynController.cancelPresetChange()
+
+        background: Rectangle {
+            color: Theme.surfaceRaised
+            radius: Theme.radius
+            border.color: Theme.borderStrong
+        }
+        header: Label {
+            text: presetDialog.title
+            color: Theme.text
+            font.pixelSize: Theme.fontValue
+            font.weight: Font.DemiBold
+            padding: Theme.s5
+            bottomPadding: 0
+        }
+        contentItem: Label {
+            text: qsTr("Presets are applied when CiAYN starts, so switching restarts the routing service "
+                     + "with the %1 preset.\n\nDuring the restart (about 1–2 seconds) applications play "
+                     + "directly to your output without processing. Your default output is not changed. "
+                     + "A routing bypass, if set, is cleared by the restart.").arg(presetDialog.preset)
+            color: Theme.textMuted
+            wrapMode: Text.WordWrap
+            font.pixelSize: Theme.fontBody
+        }
+        footer: DialogButtonBox {
+            background: Item {}
+            padding: Theme.s4
+            ActionButton {
+                text: qsTr("Cancel")
+                DialogButtonBox.buttonRole: DialogButtonBox.RejectRole
+            }
+            ActionButton {
+                text: qsTr("Restart with %1").arg(presetDialog.preset)
+                variant: "primary"
+                DialogButtonBox.buttonRole: DialogButtonBox.AcceptRole
+            }
+        }
+    }
+}

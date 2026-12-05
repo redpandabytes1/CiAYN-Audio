@@ -1,0 +1,30 @@
+#!/bin/sh
+# Fake ciayn-routing for the GUI startup test (deterministic, touches nothing):
+# a canned status report; `preset-info` runs the real ciayn-preset-info
+# ($CIAYN_PRESET_INFO) so the effect pages show real preset values.
+while [ "$1" = "--binary" ]; do shift 2; done
+case "$1" in
+status)
+    cat <<'JSON'
+{"pipewire": "connected", "running": false, "bypassed": false, "healthy": true,
+ "issues": [], "recovery": [], "streams_into_ciayn": [], "ciayn_output_to": [],
+ "default_sink": "fake_output", "current_output": {"id": 40, "name": "fake_output",
+ "description": "Test Output", "is_default": true},
+ "outputs": [{"id": 40, "name": "fake_output", "description": "Test Output", "is_default": true}],
+ "sample_rate": 48000, "sample_rate_source": "graph-clock", "graph_quantum": 1024,
+ "latency_samples": null, "running_preset": null, "installed": false, "transient": "inactive"}
+JSON
+    ;;
+preset-info)
+    shift
+    if [ -z "$CIAYN_PRESET_INFO" ]; then
+        echo "CIAYN_PRESET_INFO not set" >&2
+        exit 2
+    fi
+    exec "$CIAYN_PRESET_INFO" "$@"
+    ;;
+*)
+    echo "fake ciayn-routing: refusing '$*'" >&2
+    exit 2
+    ;;
+esac
