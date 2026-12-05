@@ -226,6 +226,12 @@ def protocol_tests(sim_bin, tool, d):
         check(rc == 0 and "limiter.ceiling_db" in out and "reconfigure" in out, "ciayn-ctl params")
         rc, out, _ = ctl(tool, sock, "hello", "--json")
         check(rc == 0 and json.loads(out)["result"]["protocol"] == 1, "ciayn-ctl hello --json")
+        rc, out, _ = ctl(tool, sock, "params")
+        check(rc == 0 and "step 1, odd" in out and "< 0.45 x rate" in out and "combined gain <= 30 dB" in out,
+              "ciayn-ctl params: structured constraints (step, parity, rate fraction, combined gain) shown")
+        rc, out, _ = ctl(tool, sock, "status")
+        check(rc == 0 and "(modified)" in out and "instance:" in out,
+              "ciayn-ctl status: preset shown as modified after live changes; instance id shown")
         rc, _, err = ctl(tool, sock, "set", "limiter.ceiling_db=abc")
         check(rc == 2, "ciayn-ctl usage error: exit 2")
         rc, _, err = ctl(tool, sock, "set", "limiter.ceiling_db=5")
@@ -316,10 +322,23 @@ def protocol_tests(sim_bin, tool, d):
     check(os.path.exists(sock), "SIGKILL leaves a stale socket")
     rc, _, err = ctl(tool, sock, "status")
     check(rc == 3, "ciayn-ctl against a stale socket: exit 3")
+    first_id = None
     sim = Sim(sim_bin, sock)
     try:
         c = Conn(sock)
-        check(c.req("hello")["ok"], "restart after SIGKILL: stale socket replaced, serving")
+        h = c.req("hello")
+        check(h["ok"], "restart after SIGKILL: stale socket replaced, serving")
+        first_id = h["result"].get("instance_id")
+        c.close()
+    finally:
+        sim.stop()
+    sim = Sim(sim_bin, sock)
+    try:
+        c = Conn(sock)
+        second_id = c.req("hello")["result"].get("instance_id")
+        check(isinstance(first_id, str) and len(first_id) == 32 and isinstance(second_id, str)
+              and second_id != first_id,
+              "two engine processes on the same socket path report different instance_ids")
         c.close()
     finally:
         sim.stop()

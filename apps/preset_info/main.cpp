@@ -5,12 +5,22 @@
 // rate and reports the effects' actual configuration and derived values
 // (latencies, clarity bands, surround break frequencies, reverb pre-delay,
 // limiter ceiling, and the FIR magnitude response computed from the real
-// coefficients). It never talks to a running ciayn-audio process and has no
-// dependencies beyond the DSP core, so it builds in every configuration.
+// coefficients). It never talks to a running ciayn-audio process and uses
+// only the engine libraries (no Qt, no PipeWire), so it builds in every
+// configuration.
 //
-// Usage: ciayn-preset-info [--preset neutral|demo] [--rate HZ]
+// Usage: ciayn-preset-info [--preset neutral|demo] [--rate HZ] [--values JSON]
+//
+// --values (M16): a JSON object {"<parameter id>": value, ...} in the
+// get_parameters format (numbers; equalizer.bands as an array of
+// {frequency_hz, gain_db, bandwidth_octaves}), applied on top of the preset
+// with the runtime-control registry's own validation. The GUI passes the
+// running engine's values in effect, so its derived figures (FIR response,
+// clarity bands, ...) describe the actual configuration, not only presets.
 
 #include <ciayn/backend/stereo_bridge.hpp>
+#include <ciayn/control/json.hpp>
+#include <ciayn/control/parameters.hpp>
 #include <ciayn/dsp/effect_chain.hpp>
 
 #include <algorithm>
@@ -166,8 +176,52 @@ std::string limiter_json(const EffectChain& chain)
 
 int usage(const char* argv0)
 {
-    std::fprintf(stderr, "Usage: %s [--preset neutral|demo] [--rate HZ]\n", argv0);
+    std::fprintf(stderr, "Usage: %s [--preset neutral|demo] [--rate HZ] [--values JSON]\n", argv0);
     return 2;
+}
+
+// Applies --values to the chain's stored configuration. Returns an error
+// text, or an empty string on success.
+std::string apply_values(EffectChain& chain, const std::string& text, std::uint32_t rate)
+{
+    namespace control = ciayn::control;
+    control::json::Value obj;
+    control::json::ParseError perr;
+    if (!control::json::parse(text, obj, perr) || !obj.is_object())
+        return "--values must be a JSON object";
+    control::ChainConfig cfg = control::ChainConfig::from(chain);
+    for (const auto& [name, v] : obj.members()) {
+        const auto id = control::find_parameter(name);
+        if (!id)
+            return "unknown parameter: " + name;
+        const control::ParamInfo& p = control::info(*id);
+        control::ParamValue pv;
+        if (p.type == control::ParamType::bands) {
+            if (!v.is_array())
+                return name + " must be an array of bands";
+            for (const auto& b : v.items()) {
+                const auto* f = b.find("frequency_hz");
+                const auto* g = b.find("gain_db");
+                const auto* w = b.find("bandwidth_octaves");
+                if (f == nullptr || g == nullptr || w == nullptr || !f->is_number() || !g->is_number()
+                    || !w->is_number())
+                    return "a band is {frequency_hz, gain_db, bandwidth_octaves}";
+                pv.bands.push_back({f->as_number(), g->as_number(), w->as_number()});
+            }
+        } else {
+            if (!v.is_number())
+                return name + " must be a number";
+            pv.number = v.as_number();
+        }
+        if (const std::string why = control::check_value(*id, pv); !why.empty())
+            return why;
+        control::set_value(cfg, *id, pv);
+    }
+    if (const std::string why = control::check_config(cfg, rate); !why.empty())
+        return why;
+    if (const char* stage = cfg.store(chain); stage != nullptr)
+        return std::string("rejected by ") + stage;
+    return {};
 }
 
 } // namespace
@@ -176,6 +230,7 @@ int main(int argc, char** argv)
 {
     Preset preset = Preset::neutral;
     unsigned long rate = 48000;
+    const char* values = nullptr;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--preset") == 0 && i + 1 < argc) {
             if (!ciayn::backend::parse_preset(argv[++i], preset))
@@ -185,6 +240,8 @@ int main(int argc, char** argv)
             rate = std::strtoul(argv[++i], &end, 10);
             if (end == nullptr || *end != '\0' || rate < 8000 || rate > 384000)
                 return usage(argv[0]);
+        } else if (std::strcmp(argv[i], "--values") == 0 && i + 1 < argc) {
+            values = argv[++i];
         } else if (std::strcmp(argv[i], "--json") == 0) {
             // JSON is the only output format; accepted for clarity.
         } else {
@@ -198,6 +255,12 @@ int main(int argc, char** argv)
         return 1;
     }
     const auto sample_rate = static_cast<std::uint32_t>(rate);
+    if (values != nullptr) {
+        if (const std::string why = apply_values(chain, values, sample_rate); !why.empty()) {
+            std::fprintf(stderr, "invalid --values: %s\n", why.c_str());
+            return 2;
+        }
+    }
     if (!chain.prepare(sample_rate, kMaxFrames)) {
         std::fprintf(stderr, "cannot prepare the effect chain at %u Hz (%s)\n", sample_rate,
                      ciayn::dsp::to_string(chain.failed_stage()));
@@ -205,10 +268,11 @@ int main(int argc, char** argv)
     }
     const double r = static_cast<double>(sample_rate);
     const std::uint32_t latency = chain.latency_samples();
-    std::printf("{\"preset\": \"%s\", \"sample_rate\": %u, \"latency_samples\": %u, "
+    std::printf("{\"preset\": \"%s\", %s\"sample_rate\": %u, \"latency_samples\": %u, "
                 "\"latency_ms\": %s, \"effects\": {\"equalizer\": %s, \"clarity\": %s, "
                 "\"surround\": %s, \"reverb\": %s, \"limiter\": %s}}\n",
-                ciayn::backend::to_string(preset), sample_rate, latency,
+                ciayn::backend::to_string(preset), values != nullptr ? "\"values_applied\": true, " : "",
+                sample_rate, latency,
                 num(1000.0 * latency / r).c_str(), equalizer_json(chain, r).c_str(),
                 clarity_json(chain).c_str(), surround_json(chain).c_str(),
                 reverb_json(chain).c_str(), limiter_json(chain).c_str());

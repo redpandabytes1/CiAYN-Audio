@@ -85,6 +85,8 @@ public:
     // ---- state for status / parameters ---------------------------------
     [[nodiscard]] const ChainConfig& desired() const noexcept { return desired_; }
     [[nodiscard]] std::string preset_name() const;
+    // True once a request changed values after the last preset load.
+    [[nodiscard]] bool preset_modified() const noexcept { return preset_modified_; }
     [[nodiscard]] bool eq_live() const noexcept { return eq_live_; }
     [[nodiscard]] ParamClass effective_class(ParamId id) const noexcept;
     [[nodiscard]] bool param_pending(ParamId id);

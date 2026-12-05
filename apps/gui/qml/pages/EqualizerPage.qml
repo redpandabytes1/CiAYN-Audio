@@ -5,8 +5,9 @@ import QtQuick.Controls
 import QtQuick.Layouts
 import CiAYN.Gui
 
-// FIR Equalizer: the magnitude response computed from the actual FIR
-// coefficients of the shown preset, its bands and filter figures.
+// FIR Equalizer: band editor and filter controls (live, M16); the
+// magnitude response computed from the actual FIR coefficients of the
+// values in effect (or of the shown preset while routing is off).
 ScrollView {
     id: root
 
@@ -21,6 +22,8 @@ ScrollView {
         return m
     }
     readonly property real range: Math.max(6, Math.ceil((peakDb + 1.5) / 3) * 3)
+    readonly property var eqStatus: EngineControl.status.equalizer !== undefined ? EngineControl.status.equalizer : ({})
+    readonly property bool updating: EngineControl.connected && (!EngineControl.settled || !CiaynController.presetInfoLive)
 
     function actualAt(hz) {
         let best = undefined
@@ -49,14 +52,18 @@ ScrollView {
 
         Card {
             title: qsTr("Magnitude response")
-            subtitle: qsTr("Computed from the %1 actual filter coefficients of the %2 preset at %3 Hz. Dots mark each band's nominal target.")
-                      .arg(root.eq ? root.eq.tap_count : "—").arg(CiaynController.displayedPreset)
+            subtitle: (root.updating ? qsTr("Updating… ") : "")
+                      + qsTr("Computed from the %1 actual filter coefficients of %2 at %3 Hz. Dots mark each band's nominal target.")
+                      .arg(root.eq ? root.eq.tap_count : "—")
+                      .arg(CiaynController.presetInfoLive ? qsTr("the values in effect")
+                                                          : qsTr("the %1 preset").arg(CiaynController.displayedPreset))
                       .arg(root.info.sample_rate !== undefined ? root.info.sample_rate : "—")
             Layout.fillWidth: true
 
             ResponsePlot {
                 Layout.fillWidth: true
                 implicitHeight: 260
+                opacity: root.updating ? 0.45 : 1
                 points: root.response
                 minDb: -root.range
                 maxDb: root.range
@@ -74,6 +81,15 @@ ScrollView {
 
             Card {
                 title: qsTr("Bands")
+                subtitle: EngineControl.connected ? qsTr("Each change sends the whole band list; the filter is redesigned off the audio thread and crossfaded in 20 ms.") : ""
+                visible: EngineControl.connected || (EngineControl.revision >= 0 && EngineControl.param("equalizer.bands").id !== undefined)
+                Layout.fillWidth: true
+                Layout.columnSpan: parent.columns
+                EqBandEditor {}
+            }
+
+            Card {
+                title: qsTr("Response at the band centres")
                 Layout.fillWidth: true
                 Layout.fillHeight: true
 
@@ -133,8 +149,32 @@ ScrollView {
                 title: qsTr("Filter")
                 Layout.fillWidth: true
                 Layout.fillHeight: true
-                ValueRow { label: qsTr("Taps"); value: root.eq ? root.eq.tap_count : "—" }
-                ValueRow { label: qsTr("Kaiser window β"); value: root.eq ? Theme.fmt(root.eq.kaiser_beta, 2) : "—" }
+                ParamControl {
+                    paramId: "equalizer.tap_count"
+                    label: qsTr("Taps")
+                    fallbackText: root.eq ? String(root.eq.tap_count) : "—"
+                }
+                ParamControl {
+                    paramId: "equalizer.kaiser_beta"
+                    label: qsTr("Kaiser window β")
+                    fallbackText: root.eq ? Theme.fmt(root.eq.kaiser_beta, 2) : "—"
+                }
+                ValueRow {
+                    visible: EngineControl.connected
+                    label: qsTr("Design")
+                    value: !EngineControl.eqLive ? qsTr("live EQ unavailable (reconfiguration)")
+                           : root.eqStatus.state === "designing" ? qsTr("designing…")
+                           : root.eqStatus.state === "crossfading" ? qsTr("crossfading…")
+                           : qsTr("idle")
+                    note: root.eqStatus.last_design_ms !== undefined
+                          ? qsTr("last %1 ms").arg(Theme.fmt(root.eqStatus.last_design_ms, 1)) : ""
+                }
+                ValueRow {
+                    visible: EngineControl.connected && root.eqStatus.design_failures > 0
+                    label: qsTr("Design failures")
+                    value: String(root.eqStatus.design_failures)
+                    valueColor: Theme.warn
+                }
                 ValueRow {
                     label: qsTr("Latency (group delay)")
                     value: root.eq ? Theme.fmtLatency(root.eq.latency_samples, root.info.sample_rate) : "—"
@@ -147,6 +187,6 @@ ScrollView {
             }
         }
 
-        ReadOnlyNote {}
+        ControlNote {}
     }
 }

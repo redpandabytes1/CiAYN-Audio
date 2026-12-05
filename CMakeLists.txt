@@ -157,15 +157,16 @@ foreach(_ciayn_engine_lib ciayn_dsp_core ciayn_backend ciayn_control)
     endif()
 endforeach()
 
-# Preset description tool (offline EffectChain -> JSON); no dependencies,
-# used by tools/ciayn-routing `preset-info` and the GUI's effect pages.
+# Preset description tool (offline EffectChain -> JSON); engine libraries
+# only (no Qt, no PipeWire), used by tools/ciayn-routing `preset-info` and
+# the GUI's effect pages. --values uses the runtime-control registry.
 add_executable(ciayn-preset-info
     apps/preset_info/main.cpp
 )
 
 target_link_libraries(ciayn-preset-info
     PRIVATE
-        ciayn_backend
+        ciayn_control
 )
 
 ciayn_enable_warnings(ciayn-preset-info)

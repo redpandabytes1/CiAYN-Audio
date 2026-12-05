@@ -14,7 +14,8 @@ ColumnLayout {
     // Pill text when the effect is inactive (%1 = preset); default: exact bypass.
     property string inactiveText: ""
 
-    readonly property string presetName: CiaynController.displayedPreset
+    readonly property string presetName: EngineControl.connected && EngineControl.presetText.length > 0
+                                         ? EngineControl.presetText : CiaynController.displayedPreset
     readonly property bool running: CiaynController.routingRunning
 
     Layout.fillWidth: true
@@ -49,6 +50,9 @@ ColumnLayout {
             text: root.running ? (CiaynController.bypassed ? qsTr("Routing bypassed") : qsTr("Running"))
                                : qsTr("Not running: next start")
             kind: root.running ? (CiaynController.bypassed ? "warn" : "accent") : "off"
+        }
+        ConnectionPill {
+            visible: root.running
         }
     }
     Label {

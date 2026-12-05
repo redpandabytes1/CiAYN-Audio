@@ -176,7 +176,10 @@ def describe_ticket(t):
 
 
 def print_status(r):
-    print(f"state:      {r['state']}  (mode {r['mode']}, preset {r['preset']})")
+    modified = " (modified)" if r.get("preset_modified") else ""
+    print(f"state:      {r['state']}  (mode {r['mode']}, preset {r['preset']}{modified})")
+    if r.get("instance_id"):
+        print(f"instance:   {r['instance_id']}")
     print(f"rate:       {r['sample_rate']} Hz (observed {r['observed_rate']})")
     print(f"latency:    {r['latency_samples']} samples ({r['latency_ms']:.2f} ms)")
     c = r["counters"]
@@ -196,9 +199,17 @@ def print_status(r):
 
 
 def print_params(r):
-    print(f"preset: {r['preset']}")
+    print(f"preset: {r['preset']}{' (modified)' if r.get('preset_modified') else ''}")
     for p in r["parameters"]:
         rng = f"[{p['min']:g}, {p['max']:g}]" if "min" in p else f"<= {p['max_bands']} bands"
+        if "step" in p:
+            rng += f", step {p['step']:g}"
+        if "parity" in p:
+            rng += f", {p['parity']}"
+        if "max_exclusive_rate_fraction" in p:
+            rng += f", < {p['max_exclusive_rate_fraction']:g} x rate"
+        if "max_combined_gain_db" in p:
+            rng += f", combined gain <= {p['max_combined_gain_db']:g} dB"
         unit = f" {p['unit']}" if p.get("unit") else ""
         ramp = f", ramp {p['ramp_ms']:g} ms" if "ramp_ms" in p else ""
         pend = " (pending)" if p["state"] == "pending" else ""

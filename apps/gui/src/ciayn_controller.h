@@ -25,6 +25,8 @@
 #include <QVariantMap>
 #include <QtQml/qqmlregistration.h>
 
+#include <functional>
+
 class QQmlEngine;
 class QJSEngine;
 
@@ -62,6 +64,7 @@ class CiaynController final : public QObject {
     Q_PROPERTY(int latencySamples READ latencySamples NOTIFY statusChanged)
     Q_PROPERTY(double latencyMs READ latencyMs NOTIFY statusChanged)
     Q_PROPERTY(QString runningPreset READ runningPreset NOTIFY statusChanged)
+    Q_PROPERTY(QString controlSocket READ controlSocket NOTIFY statusChanged)
     Q_PROPERTY(QString lastUpdated READ lastUpdated NOTIFY statusChanged)
 
     Q_PROPERTY(QString selectedPreset READ selectedPreset NOTIFY presetChanged)
@@ -70,6 +73,9 @@ class CiaynController final : public QObject {
 
     Q_PROPERTY(QVariantMap presetInfo READ presetInfo NOTIFY presetInfoChanged)
     Q_PROPERTY(QString presetInfoError READ presetInfoError NOTIFY presetInfoChanged)
+    // True while presetInfo describes the running engine's values in effect
+    // (M16, ciayn-preset-info --values), false for a preset's own values.
+    Q_PROPERTY(bool presetInfoLive READ presetInfoLive NOTIFY presetInfoChanged)
 
     Q_PROPERTY(bool busy READ busy NOTIFY operationChanged)
     Q_PROPERTY(QString operation READ operation NOTIFY operationChanged)
@@ -134,7 +140,30 @@ public:
     int graphQuantum() const noexcept { return status_.graphQuantum; }
     int latencySamples() const noexcept { return status_.latencySamples; }
     double latencyMs() const noexcept;
-    QString runningPreset() const { return status_.runningPreset; }
+    // The engine's live preset when runtime control reports it (it changes
+    // with load_preset), otherwise the preset routing was started with.
+    QString runningPreset() const
+    {
+        return routingRunning() && !runningPresetOverride_.isEmpty() ? runningPresetOverride_
+                                                                       : status_.runningPreset;
+    }
+    QString controlSocket() const { return status_.controlSocket; }
+    bool presetInfoLive() const noexcept { return presetInfoLive_; }
+
+    // M16, called by EngineControl. setLiveState: the connected engine's
+    // preset and its values in effect (compact JSON object of parameter id
+    // -> value); presetInfo then describes them (ciayn-preset-info
+    // --values). Empty preset: not connected (the M14 behaviour).
+    void setLiveState(const QString& preset, const QString& valuesJson);
+    // A live preset load succeeded: it becomes the preferred preset too.
+    void noteLivePreset(const QString& preset);
+    // When set and it returns true, requestPreset() hands a preset change
+    // of the running engine to it (a live load_preset) instead of
+    // restarting routing.
+    void setLivePresetHandler(std::function<bool(const QString&)> handler)
+    {
+        livePresetHandler_ = std::move(handler);
+    }
     QString lastUpdated() const { return lastUpdated_; }
 
     QString selectedPreset() const { return selectedPreset_; }
@@ -195,6 +224,7 @@ private:
     void requestPresetInfo();
     void setError(const QString& error);
     void addActivity(const QString& text, bool error);
+    QString presetInfoPreset() const;
 
     Config config_;
     AppSettings* settings_{nullptr};
@@ -221,6 +251,12 @@ private:
     QString presetInfoError_;
     QString presetInfoKey_;      // "preset@rate" loaded or loading
     bool presetInfoQueued_{false};
+    bool presetInfoLive_{false};
+    bool presetInfoRequestLive_{false};
+    QString liveInfoPreset_;     // M16: the engine's preset and values in
+    QString liveInfoValues_;     // effect (compact JSON), from EngineControl
+    QString runningPresetOverride_;   // the engine's live preset (load_preset)
+    std::function<bool(const QString&)> livePresetHandler_;
 
     QString operation_;
     QString lastError_;

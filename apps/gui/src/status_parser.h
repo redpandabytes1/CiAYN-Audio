@@ -48,6 +48,10 @@ struct RoutingStatus {
     QString transientState;     // systemd ActiveState of the temporary unit
     QString serviceState;       // systemd ActiveState of the installed unit
     bool installed{false};
+
+    // The running engine's runtime control socket (M15/M16); empty when
+    // routing is off or the engine has no control socket.
+    QString controlSocket;
 };
 
 RoutingStatus parseStatus(const QByteArray& json);

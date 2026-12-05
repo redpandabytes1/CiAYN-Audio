@@ -92,17 +92,27 @@ ScrollView {
                 title: qsTr("Space")
                 Layout.fillWidth: true
                 Layout.fillHeight: true
-                ValueRow { label: qsTr("Room size (delay scale)"); value: root.r ? Theme.fmt(root.r.room_size, 2) : "—"; note: "0.5 – 2" }
-                ValueRow { label: qsTr("Decay time (RT60)"); value: root.r ? Theme.fmt(root.r.decay_time_seconds, 2) + " s" : "—" }
-                ValueRow {
-                    label: qsTr("Damping frequency")
-                    value: root.r ? Theme.fmtHz(root.r.damping_frequency_hz) : "—"
-                    note: qsTr("decay halves here")
+                ParamControl {
+                    paramId: "reverb.room_size"
+                    label: qsTr("Room size (delay scale)")
+                    fallbackText: root.r ? Theme.fmt(root.r.room_size, 2) : "—"
                 }
-                ValueRow {
+                ParamControl {
+                    paramId: "reverb.decay_time_seconds"
+                    label: qsTr("Decay time (RT60)")
+                    fallbackText: root.r ? Theme.fmt(root.r.decay_time_seconds, 2) + " s" : "—"
+                }
+                ParamControl {
+                    paramId: "reverb.damping_frequency_hz"
+                    label: qsTr("Damping frequency")
+                    note: qsTr("decay halves here")
+                    fallbackText: root.r ? Theme.fmtHz(root.r.damping_frequency_hz) : "—"
+                }
+                ParamControl {
+                    paramId: "reverb.pre_delay_ms"
                     label: qsTr("Pre-delay")
-                    value: root.r ? Theme.fmt(root.r.pre_delay_ms, 1) + " ms" : "—"
                     note: root.r ? root.r.pre_delay_samples + " samples" : ""
+                    fallbackText: root.r ? Theme.fmt(root.r.pre_delay_ms, 1) + " ms" : "—"
                 }
                 ValueRow {
                     label: qsTr("Delay memory")
@@ -114,31 +124,32 @@ ScrollView {
                 title: qsTr("Mix")
                 Layout.fillWidth: true
                 Layout.fillHeight: true
-                MeterBar {
-                    label: qsTr("Wet")
-                    value: root.r ? root.r.wet : 0
-                    valueText: root.r ? Theme.fmt(root.r.wet, 2) : "—"
-                    rangeText: qsTr("0 – 1 (0 with dry 1 = exact bypass)")
+                ParamControl {
+                    paramId: "reverb.wet"
+                    label: qsTr("Wet (0 with dry 1 = exact bypass)")
+                    fallbackText: root.r ? Theme.fmt(root.r.wet, 2) : "—"
                 }
-                MeterBar {
+                ParamControl {
+                    paramId: "reverb.dry"
                     label: qsTr("Dry")
-                    value: root.r ? root.r.dry : 0
-                    valueText: root.r ? Theme.fmt(root.r.dry, 2) : "—"
-                    rangeText: "0 – 1"
+                    fallbackText: root.r ? Theme.fmt(root.r.dry, 2) : "—"
                 }
-                MeterBar {
-                    label: qsTr("Wet stereo width")
-                    value: root.r ? root.r.stereo_width : 1
-                    from: 0
-                    to: 2
-                    reference: 1
-                    valueText: root.r ? Theme.fmt(root.r.stereo_width, 2) : "—"
-                    rangeText: qsTr("0 (mono wet) – 2")
+                ParamControl {
+                    paramId: "reverb.stereo_width"
+                    label: qsTr("Wet stereo width (0 = mono wet)")
+                    fallbackText: root.r ? Theme.fmt(root.r.stereo_width, 2) : "—"
+                }
+                Label {
+                    Layout.fillWidth: true
+                    wrapMode: Text.WordWrap
+                    color: Theme.textFaint
+                    font.pixelSize: Theme.fontSmall
+                    text: qsTr("Raising wet from 0 starts from a cleared reverb tail (no stale sound from before).")
                 }
                 ValueRow { label: qsTr("Latency (dry path)"); value: root.r ? root.r.latency_samples + " samples" : "—" }
             }
         }
 
-        ReadOnlyNote {}
+        ControlNote {}
     }
 }

@@ -3,13 +3,24 @@ import QtQuick.Controls
 import QtQuick.Layouts
 import CiAYN.Gui
 
-// Master Limiter: ceiling, lookahead and release; static transfer curve.
+// Master Limiter: ceiling, lookahead and release (live controls, M16);
+// static transfer curve; live gain reduction from the engine.
 ScrollView {
     id: root
 
     readonly property string title: qsTr("Master Limiter")
     readonly property var info: CiaynController.presetInfo
     readonly property var l: info.effects ? info.effects.limiter : undefined
+    readonly property var ceilingParam: EngineControl.revision >= 0 ? EngineControl.param("limiter.ceiling_db") : ({})
+    readonly property real ceilingDb: EngineControl.connected && ceilingParam.value !== undefined
+                                      ? ceilingParam.value : (l ? l.ceiling_db : NaN)
+
+    // 10 Hz status (gain reduction) only while this page is shown.
+    Binding {
+        target: EngineControl
+        property: "meterActive"
+        value: root.visible
+    }
 
     contentWidth: availableWidth
     padding: Theme.s6
@@ -42,7 +53,7 @@ ScrollView {
                     id: transfer
                     Layout.fillWidth: true
                     implicitHeight: 240
-                    property real ceiling: root.l ? root.l.ceiling_db : NaN
+                    property real ceiling: root.ceilingDb
                     onCeilingChanged: requestPaint()
                     onWidthChanged: requestPaint()
                     onPaint: {
@@ -88,27 +99,46 @@ ScrollView {
                 title: qsTr("Settings")
                 Layout.fillWidth: true
                 Layout.fillHeight: true
-                ValueRow {
+                ParamControl {
+                    paramId: "limiter.ceiling_db"
                     label: qsTr("Ceiling (sample peak)")
-                    value: root.l ? Theme.fmt(root.l.ceiling_db, 1) + " dBFS" : "—"
+                    decimals: 1
                     note: root.l ? qsTr("×%1").arg(Theme.fmt(root.l.ceiling_linear, 6)) : ""
+                    fallbackText: root.l ? Theme.fmt(root.l.ceiling_db, 1) + " dBFS" : "—"
                 }
-                ValueRow {
+                ParamControl {
+                    paramId: "limiter.lookahead_ms"
                     label: qsTr("Lookahead")
-                    value: root.l ? Theme.fmt(root.l.lookahead_ms, 1) + " ms" : "—"
+                    decimals: 1
                     note: root.l ? qsTr("= %1 samples latency").arg(root.l.latency_samples) : ""
+                    fallbackText: root.l ? Theme.fmt(root.l.lookahead_ms, 1) + " ms" : "—"
                 }
-                ValueRow { label: qsTr("Release time constant"); value: root.l ? Theme.fmt(root.l.release_ms, 0) + " ms" : "—" }
+                ParamControl {
+                    paramId: "limiter.release_ms"
+                    label: qsTr("Release time constant")
+                    fallbackText: root.l ? Theme.fmt(root.l.release_ms, 0) + " ms" : "—"
+                }
                 ValueRow { label: qsTr("Attack"); value: qsTr("immediate (within lookahead)") }
                 ValueRow { label: qsTr("Linking"); value: qsTr("stereo-linked") }
 
                 SectionHeader { text: qsTr("Gain reduction") }
+                MeterBar {
+                    objectName: "grMeter"
+                    visible: EngineControl.connected
+                    label: qsTr("Gain reduction")
+                    value: EngineControl.gainReductionDb
+                    from: 0
+                    to: 12
+                    valueText: Theme.fmt(EngineControl.gainReductionDb, 1) + " dB"
+                    rangeText: qsTr("0 – 12 dB · instantaneous gain reduction, sampled 10×/s")
+                }
                 Label {
+                    visible: !EngineControl.connected
                     Layout.fillWidth: true
                     wrapMode: Text.WordWrap
                     color: Theme.textMuted
                     font.pixelSize: Theme.fontLabel
-                    text: qsTr("Live gain-reduction metering is not available yet: the running CiAYN process does not publish meter data. It will arrive together with the runtime-control API.")
+                    text: qsTr("Gain reduction is shown while connected to the running engine.")
                 }
                 Label {
                     Layout.fillWidth: true
@@ -120,6 +150,6 @@ ScrollView {
             }
         }
 
-        ReadOnlyNote {}
+        ControlNote {}
     }
 }

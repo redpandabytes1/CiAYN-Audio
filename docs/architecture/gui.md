@@ -1,4 +1,4 @@
-# CiAYN Audio - Desktop GUI v1 (Milestone 14)
+# CiAYN Audio - Desktop GUI (v1: Milestone 14, v2 live controls: Milestone 16)
 
 ## Purpose
 
@@ -19,10 +19,13 @@ It controls routing as follows:
 
 Closing the window leaves routing as it is. Only **Stop routing** stops it.
 
-The effect pages are **read-only**. The running `ciayn-audio` process has
-no runtime-control API yet, so the GUI cannot change parameters live. It
-shows no fake sliders; every value displayed comes from the real effect
-chain.
+In v1 the effect pages were **read-only**. Since M16 they control the
+running engine live through the runtime-control API of
+[runtime-control.md](runtime-control.md); see
+[GUI v2: live controls](#gui-v2-live-controls-milestone-16) below. While
+routing is off they still show the selected preset's values, read-only.
+There are no fake sliders: every value shown comes from the engine or from
+the real effect chain.
 
 ## Architecture
 
@@ -246,9 +249,206 @@ for Qt.
 ## Limitations (v1)
 
 - No live parameter control and no live meters (gain reduction, levels).
-  Both need a runtime-control API in `ciayn-audio`.
-- Changing the preset while routing runs means a 1–2 s restart.
+  Both need a runtime-control API in `ciayn-audio`. **Resolved in M16**
+  (below), except level meters.
+- Changing the preset while routing runs means a 1–2 s restart. **Since
+  M16** only when runtime control is unavailable.
 - Only the built-in presets (neutral, demo).
 - Linux / PipeWire only. The installed (persistent) unit is managed by the
   CLI (`ciayn-routing install`, then `enable --persistent`), not by the
   GUI.
+
+## GUI v2: live controls (Milestone 16)
+
+### What changed
+
+- Every parameter of the five effects is a control of the **running**
+  engine: a slider plus a numeric field, and an **Apply…** step for the
+  parameters that need a short reconfiguration.
+- The FIR equalizer has a band editor (add, edit, remove, up to the
+  engine's `max_bands`).
+- Presets are loaded into the running engine (`load_preset`), without a
+  restart. The M14 restart path remains the fallback when runtime control
+  is unavailable.
+- The limiter page shows the engine's live gain reduction, sampled 10×/s.
+- The Dashboard shows the connection, the engine state, its live latency,
+  the last reconfiguration time and the live preset (with "(modified)").
+
+Nothing about ranges, classes, ramps, defaults or descriptions is
+hard-coded in the GUI: all of it comes from `get_parameters`. The GUI only
+chooses each control's scale (logarithmic for Hz / ms / s / taps
+parameters whose range spans ≥ 20×) and display precision, and the initial
+values of a new EQ band (0 dB, 1 octave, at 1 kHz or in the middle of the
+widest free gap: no audible change).
+
+### Architecture
+
+```
+QML pages ──► EngineControl (QML singleton, C++)                         ciayn-audio
+              ├─ parameter store (metadata + engine values + per-parameter UI state)
+              ├─ coalescing queue (latest wins; EQ alone; one mutation in flight)
+              ├─ ticket tracker (get_ticket polling until terminal)
+              ├─ RuntimeClient "control"  ── QLocalSocket ──► set_parameters / load_preset
+              └─ RuntimeClient "monitor"  ── QLocalSocket ──► hello, get_status, get_parameters, get_ticket
+CiaynController (routing via ciayn-routing; socket path from `status.control_socket`)
+```
+
+| File | Role |
+|---|---|
+| `src/line_framer.{h,cpp}` | Newline-delimited JSON framing (≤ 1 MiB per line) |
+| `src/runtime_client.{h,cpp}` | One connection: QLocalSocket (AF_UNIX stream, absolute path), request ids checked in FIFO order, 3 s timeout per request, `hello` handshake (protocol 1 only), reconnection with backoff 0.25 / 0.5 / 1 / 2 / 5 s |
+| `src/param_validation.{h,cpp}` | Local validation from machine-readable metadata only |
+| `src/engine_control.{h,cpp}` | `EngineControl`: values, sending, tickets, engine identity |
+| `qml/components/NumberControl.qml` | Slider + numeric field; emits user edits only |
+| `qml/components/ParamControl.qml` | One parameter: label, class badge, control, Apply… / Discard, state marker |
+| `qml/components/EqBandEditor.qml` | `equalizer.bands` editor |
+| `qml/components/ParamStateMarker.qml`, `ConnectionPill.qml`, `ControlNote.qml` | State texts |
+
+- **Two connections.** The engine holds a mutation's response for up to
+  250 ms (until its ticket is terminal) and answers each connection in
+  order. Status, metering and ticket polls therefore use a second
+  connection and never wait behind a slider drag. This uses 2 of the 8
+  client slots.
+- **Everything is asynchronous on the GUI thread** (`readyRead`, timers).
+  No threads, nothing blocks.
+- **Qt stays out of the engine.** The GUI does not link the engine
+  libraries; it speaks JSON with `QJsonDocument`. `Qt6::Network` (for
+  `QLocalSocket`) is part of qtbase.
+- **Socket path:** `status.control_socket` from `ciayn-routing status`, or
+  `--control-socket PATH` / `$CIAYN_CONTROL_SOCKET`. A new path (for
+  example after a restart) reconnects and re-reads everything.
+- The engine drops clients idle for 60 s; the control connection sends a
+  `get_status` every 30 s while idle so the next edit does not wait for a
+  reconnect.
+
+### Showing values
+
+A control shows the **engine's** configured value (from `get_parameters`),
+except while the user's own change of that parameter is being edited,
+queued, sent or pending: then it shows the requested value with its state.
+Nothing is shown as applied before the engine says so.
+
+| State | Shown | When |
+|---|---|---|
+| queued / sending | "Sending…" | waiting for the response |
+| waiting | "Waiting for the engine…" | `busy` / `reconfigure_in_progress`; retried after 200 ms |
+| pending | "Pending" ("… nothing is playing; applies when audio resumes" while suspended) | ticket `pending` |
+| applied | "Applied" (with the latency change, if any) | ticket `applied`; the control shows the engine value |
+| superseded by our own later ticket | nothing (normal progress) | the newer ticket owns the parameter |
+| superseded by another client | "Changed by another client" | the value is re-read |
+| rejected | the engine's message + "rolled back" | `reconfigure_failed` / `design_failed`; the engine restored the value |
+| cancelled | "Cancelled: reason" (+ whether the value remains configured) | ticket `cancelled` |
+| invalid | "Not sent: …" | refused locally (metadata); nothing sent |
+| unknown | "Unknown — connection lost" | connection lost while a known ticket was pending |
+| uncertain | "Outcome unknown — reconnecting…", then "… engine state refreshed" | connection lost before the response arrived |
+| restarted | "Unknown — the engine restarted" | reconnected to a different engine process |
+| staged | "Not applied — Apply… reconfigures the engine" | a reconfiguration-class value awaiting confirmation |
+
+Markers persist until the next edit of that parameter. Values are re-read
+(`get_parameters`) after every terminal ticket of ours, after a preset
+load, after a reconnect, and when `get_status.tickets.issued` grows more
+than our own requests explain (another client, such as `ciayn-ctl`,
+changed something). There is no periodic parameter polling.
+
+### Sending
+
+- **Live scalars:** latest value wins per parameter; all queued live
+  changes go into one `set_parameters`; **at most one mutation is in
+  flight**, and the next is sent ≥ 30 ms after the previous response.
+  A slider drag therefore produces about 10–30 requests per second
+  (measured: 200 updates of 3 parameters in 2 s → 45–48 requests).
+- **Equalizer** (`equalizer.bands`, `equalizer.kaiser_beta`): always sent
+  alone (the API's rule), at most every 120 ms while dragging; the final
+  value is sent when the drag ends. Every band edit sends the whole list.
+- **Reconfiguration-class parameters** (`equalizer.tap_count`,
+  `reverb.room_size`, `reverb.pre_delay_ms`, `limiter.lookahead_ms`, and
+  the EQ group if the engine reports `eq_live: false`) are never sent while
+  editing: the value is staged, **Apply…** opens a confirmation dialog,
+  and only **Apply** sends it, alone, with `allow_reconfigure: true`.
+  Cancel sends nothing. Afterwards the GUI reports "Reconfigured in X ms;
+  latency A → B samples (C ms)" from the ticket and `status.reconfigure`.
+- **Presets:** `load_preset` without `allow_reconfigure`; if the engine
+  answers `requires_reconfigure`, the same dialog lists the parameters
+  concerned and **Apply** resends with `allow_reconfigure: true`. A
+  successful live load also becomes the preferred preset for the next
+  start.
+
+### Local validation
+
+Before sending, values are checked against the **machine-readable**
+metadata of `get_parameters` only: `type` (finite numbers; integers),
+`min` / `max`, `step` (on the grid from `min`), `parity`
+(`equalizer.tap_count` is odd), `max_exclusive_rate_fraction`
+(`reverb.damping_frequency_hz` < 0.45 × the engine's rate), and for bands
+`max_bands` plus each field's `min` / `max` / `min_exclusive` /
+`max_exclusive` (`"nyquist"` resolved from the engine's rate). Description
+texts are never parsed. Metadata the GUI does not understand disables the
+local check for that parameter: the engine decides. The engine stays
+authoritative: the GUI never clamps, and an engine error is shown as the
+engine words it, also for values the local check accepted (for example the
+combined EQ gain limit, `max_combined_gain_db`, or the reverb memory
+limit, which depend on several parameters).
+
+### Engine identity, lost connections and uncertain outcomes
+
+- `hello` carries the engine process's `instance_id`. Every ticket the GUI
+  tracks is keyed by `(instance_id, ticket id)`.
+- **Same process after a reconnect:** open tickets are recovered with
+  `get_ticket` and resolved normally.
+- **Different process** (a restart; ticket ids start at 1 again): every
+  old association is discarded and never queried, nothing queued is
+  replayed, the affected parameters show "Unknown — the engine
+  restarted", and all values are re-read. An engine without `instance_id`
+  is always treated as a different process.
+- The two connections handshake separately; if they report different
+  instances (a restart between the two connects), the older one
+  reconnects and no ticket is tracked until they agree.
+- **Uncertain outcome:** if the connection is lost after a
+  `set_parameters` / `load_preset` was written but before its response
+  arrived, the engine may have rejected, accepted or applied it. The GUI
+  never resends it, never invents a ticket, never claims it applied or
+  failed; the parameters show "Outcome unknown", and after reconnecting
+  the controls show the engine's actual values. Changes queued but not
+  yet sent at that moment are dropped too, not replayed onto a state the
+  user has not seen.
+- While disconnected every control is disabled and marked stale, and a
+  banner says so; values return automatically after reconnecting.
+
+### Derived figures
+
+The pages' derived figures (the EQ magnitude response from the real FIR
+coefficients, clarity band edges and threshold, surround break
+frequencies, reverb pre-delay samples and memory, the limiter's linear
+ceiling, latencies) come from `ciayn-preset-info`. Since M16 it accepts
+`--values JSON` (`ciayn-routing preset-info --values`): the engine's
+values in effect, applied on top of the preset with the runtime-control
+registry's own validation. The GUI requests it when the engine's values
+have settled (no change queued, in flight or pending), so the figures
+describe the actual configuration ("computed from the values in effect");
+while a change is in progress the EQ plot is dimmed and marked
+"Updating…". The GUI never designs filters itself.
+
+### Tests
+
+| Test | What it covers |
+|---|---|
+| `ciayn_gui_runtime_client_test` | Framing; validation from metadata; QLocalSocket against the real simulator's socket path; responses split byte by byte and 5 in one chunk; oversize line, invalid JSON, id mismatch → reconnect; 3 s timeout; server close with outstanding requests; protocol 2 → "unsupported", no retry; idle drop |
+| `ciayn_gui_engine_control_test` | Against `ciayn-control-sim`: discovery (21 parameters verbatim), live set (never "applied" before the response), coalescing (≤ 70 requests, 1 in flight, measured by a relay), EQ request shape, own / foreign supersession, rejection and rollback, pending while suspended (1 Hz ticket polls), reconfiguration confirmation (cancel sends nothing), live presets without a helper restart, disconnect / restart, stale tickets across an engine restart (10a), uncertain outcomes through a dropping relay (10b: response lost, dropped before forwarding, engine restarted meanwhile, preset), local validation and verbatim engine errors (11), 184 generated probes where the metadata verdict equals the engine's (11a), unknown metadata left to the engine, polling budget (≤ 12 `get_status` per idle 10 s, 0 `get_parameters`; 10 Hz with the limiter page shown) |
+| `ciayn_gui_qml_controls_test` | `ciayn-audio-gui --self-test-controls` with `tests/gui/fake-ciayn-routing-running` and the simulator: every one of the 20 scalar controls set through keyboard input on the real UI, each waiting for "Applied" and verified with `ciayn-ctl`; a slider moved with the arrow keys; an EQ band added, edited and removed; the reconfiguration dialog cancelled, then accepted; the demo preset loaded live; the disconnect banner when the engine stops; no routing command run by the helper; no QML warning |
+| `ciayn_gui_controller_test`, startup, missing helper, qmllint | as in v1 |
+| `tests/gui/live_gui_controls.py` (manual, PipeWire) | Through the GUI on a temporary `ciayn-test-gui-ctl` sink: ceiling −10 dB → output peak −10.00 dBFS; EQ +6 dB at 1 kHz measured +5.96 dB; width 0 → L/R correlation 1.0; reverb tail with wet 0.3, silent gaps with wet 0; lookahead 5 → 2 ms and the demo preset change the output delay by exactly the reported −144 / +144 samples; no dropouts outside the reconfigurations; 0 xruns; same engine process and instance throughout; routing and its socket survive the GUI; default output unchanged |
+
+### Limitations (v2)
+
+- Live values are not saved: a routing restart, logout or crash returns
+  to the startup preset (the pages say so). Saving custom settings needs
+  engine support.
+- Intermediate slider values are skipped by design (latest wins); the
+  engine's ramps keep the audio smooth.
+- The gain-reduction meter is a 10 Hz sample of the engine's instantaneous
+  meter, not a peak hold. No level meters.
+- The derived figures lag the audio slightly (one `ciayn-preset-info` run
+  after the values settle, about 10–50 ms plus FIR design time).
+- Stage bypass and global DSP bypass are not part of the runtime API v1;
+  the routing bypass (WirePlumber) stays on the Dashboard.
+- Only the built-in presets.

@@ -1,0 +1,37 @@
+#!/bin/sh
+# Fake ciayn-routing for the M16 live-control tests (deterministic, touches
+# nothing): routing "running" with the runtime control socket
+# $CIAYN_TEST_SOCKET (a ciayn-control-sim started by the test). `preset-info`
+# runs the real ciayn-preset-info ($CIAYN_PRESET_INFO), --values included.
+# Every invocation is appended to $CIAYN_FAKE_LOG (if set), so a test can
+# check that no routing command (enable / restart / ...) was run.
+[ -n "$CIAYN_FAKE_LOG" ] && echo "$*" >> "$CIAYN_FAKE_LOG"
+while [ "$1" = "--binary" ]; do shift 2; done
+case "$1" in
+status)
+    sock=null
+    [ -n "$CIAYN_TEST_SOCKET" ] && [ -S "$CIAYN_TEST_SOCKET" ] && sock="\"$CIAYN_TEST_SOCKET\""
+    cat <<JSON
+{"pipewire": "connected", "running": true, "bypassed": false, "healthy": true,
+ "issues": [], "recovery": [], "streams_into_ciayn": [], "ciayn_output_to": ["fake_output"],
+ "default_sink": "fake_output", "current_output": {"id": 40, "name": "fake_output",
+ "description": "Test Output", "is_default": true},
+ "outputs": [{"id": 40, "name": "fake_output", "description": "Test Output", "is_default": true}],
+ "sample_rate": 48000, "sample_rate_source": "ciayn-output-format", "graph_quantum": 256,
+ "latency_samples": 751, "running_preset": "neutral", "installed": false, "transient": "active",
+ "control_socket": $sock}
+JSON
+    ;;
+preset-info)
+    shift
+    if [ -z "$CIAYN_PRESET_INFO" ]; then
+        echo "CIAYN_PRESET_INFO not set" >&2
+        exit 2
+    fi
+    exec "$CIAYN_PRESET_INFO" "$@"
+    ;;
+*)
+    echo "fake ciayn-routing: refusing '$*'" >&2
+    exit 2
+    ;;
+esac

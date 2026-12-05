@@ -22,10 +22,12 @@ Commands
   restart --preset P        Restart the transient routing unit with preset P
                             (presets are fixed at start-up). Applications are
                             routed directly to the output meanwhile.
-  preset-info [--preset P] [--rate HZ]
+  preset-info [--preset P] [--rate HZ] [--values JSON]
                             The preset's actual effect values as JSON (from an
                             offline effect chain; the running process is not
-                            touched).
+                            touched). --values applies parameter values on top
+                            (get_parameters format; used by the GUI to describe
+                            the values in effect).
   install [--preset P]      Install the binary and a systemd user unit
                             (does NOT start or enable anything).
   uninstall                 Stop, remove installed files, restore backups.
@@ -688,7 +690,10 @@ def cmd_preset_info(args, paths):
     if not os.access(tool, os.X_OK):
         print(f"ciayn-preset-info not found: {tool}", file=sys.stderr)
         return 2
-    r = run([tool, "--preset", args.preset, "--rate", str(args.rate)])
+    cmd = [tool, "--preset", args.preset, "--rate", str(args.rate)]
+    if getattr(args, "values", None):
+        cmd += ["--values", args.values]
+    r = run(cmd)
     if r.returncode != 0:
         print(r.stderr.strip() or "ciayn-preset-info failed", file=sys.stderr)
         return 1
@@ -737,6 +742,7 @@ def main(argv=None):
     p = sub.add_parser("preset-info")
     p.add_argument("--preset", default="neutral", choices=["neutral", "demo"])
     p.add_argument("--rate", type=int, default=48000)
+    p.add_argument("--values", help="JSON object of parameter values applied on top of the preset")
     p = sub.add_parser("bypass")
     p.add_argument("state", choices=["on", "off"])
     p = sub.add_parser("install")

@@ -75,6 +75,7 @@ RoutingStatus parseStatus(const QByteArray& json)
     s.outputTo = strings(o.value(QStringLiteral("ciayn_output_to")));
     s.runningPreset = s.running ? o.value(QStringLiteral("running_preset")).toString() : QString();
     s.defaultSink = o.value(QStringLiteral("default_sink")).toString();
+    s.controlSocket = s.running ? o.value(QStringLiteral("control_socket")).toString() : QString();
 
     const QJsonValue current = o.value(QStringLiteral("current_output"));
     if (current.isObject()) {

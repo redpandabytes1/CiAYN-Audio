@@ -1,7 +1,7 @@
-# CiAYN Audio - Qt6/QML desktop GUI (Milestone 14). Only built with
+# CiAYN Audio - Qt6/QML desktop GUI (Milestones 14, 16). Only built with
 # -DCIAYN_BUILD_GUI=ON; DSP-only builds never look for Qt.
 
-find_package(Qt6 6.5 REQUIRED COMPONENTS Core Gui Qml Quick QuickControls2)
+find_package(Qt6 6.5 REQUIRED COMPONENTS Core Gui Network Qml Quick QuickControls2)
 
 qt_standard_project_setup(REQUIRES 6.5)
 
@@ -25,6 +25,10 @@ qt_add_qml_module(ciayn_gui_module
         src/status_parser.h src/status_parser.cpp
         src/app_settings.h src/app_settings.cpp
         src/ciayn_controller.h src/ciayn_controller.cpp
+        src/line_framer.h src/line_framer.cpp
+        src/param_validation.h src/param_validation.cpp
+        src/runtime_client.h src/runtime_client.cpp
+        src/engine_control.h src/engine_control.cpp
     QML_FILES
         qml/Main.qml
         qml/Theme.qml
@@ -35,9 +39,14 @@ qt_add_qml_module(ciayn_gui_module
         qml/components/NavButton.qml
         qml/components/ActionButton.qml
         qml/components/ResponsePlot.qml
-        qml/components/ReadOnlyNote.qml
         qml/components/EffectPageHeader.qml
         qml/components/MeterBar.qml
+        qml/components/NumberControl.qml
+        qml/components/ParamControl.qml
+        qml/components/ParamStateMarker.qml
+        qml/components/EqBandEditor.qml
+        qml/components/ConnectionPill.qml
+        qml/components/ControlNote.qml
         qml/pages/DashboardPage.qml
         qml/pages/EqualizerPage.qml
         qml/pages/ClarityPage.qml
@@ -56,6 +65,7 @@ target_link_libraries(ciayn_gui_module
     PUBLIC
         Qt6::Core
         Qt6::Gui
+        Qt6::Network
         Qt6::Qml
         Qt6::Quick
 )
@@ -69,6 +79,7 @@ ciayn_enable_warnings(ciayn_gui_module)
 
 qt_add_executable(ciayn-audio-gui
     main.cpp
+    controls_self_test.h controls_self_test.cpp
 )
 
 target_link_libraries(ciayn-audio-gui
@@ -119,6 +130,48 @@ if(BUILD_TESTING)
         ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
     )
 
+    # Runtime control client (M16): framing, validation, QLocalSocket against
+    # a fake server and the real ciayn-control-sim.
+    qt_add_executable(ciayn_gui_runtime_client_test
+        ${PROJECT_SOURCE_DIR}/tests/gui/runtime_client_test.cpp
+    )
+    target_include_directories(ciayn_gui_runtime_client_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(ciayn_gui_runtime_client_test PRIVATE ciayn_gui_module Qt6::Test)
+    target_compile_definitions(ciayn_gui_runtime_client_test PRIVATE
+        CIAYN_CONTROL_SIM="$<TARGET_FILE:ciayn-control-sim>"
+    )
+    ciayn_enable_warnings(ciayn_gui_runtime_client_test)
+    set_target_properties(ciayn_gui_runtime_client_test PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
+    )
+    add_dependencies(ciayn_gui_runtime_client_test ciayn-control-sim)
+
+    # EngineControl (M16) against the real simulator.
+    qt_add_executable(ciayn_gui_engine_control_test
+        ${PROJECT_SOURCE_DIR}/tests/gui/engine_control_test.cpp
+    )
+    target_include_directories(ciayn_gui_engine_control_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(ciayn_gui_engine_control_test PRIVATE ciayn_gui_module Qt6::Test)
+    target_compile_definitions(ciayn_gui_engine_control_test PRIVATE
+        CIAYN_CONTROL_SIM="$<TARGET_FILE:ciayn-control-sim>"
+        CIAYN_PRESET_INFO_TOOL="$<TARGET_FILE:ciayn-preset-info>"
+        CIAYN_FAKE_HELPER_RUNNING="${PROJECT_SOURCE_DIR}/tests/gui/fake-ciayn-routing-running"
+    )
+    ciayn_enable_warnings(ciayn_gui_engine_control_test)
+    set_target_properties(ciayn_gui_engine_control_test PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
+    )
+    add_dependencies(ciayn_gui_engine_control_test ciayn-control-sim ciayn-preset-info)
+    add_test(NAME ciayn_gui_engine_control_test COMMAND ciayn_gui_engine_control_test)
+    set_tests_properties(ciayn_gui_engine_control_test PROPERTIES
+        ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
+        TIMEOUT 300
+    )
+    add_test(NAME ciayn_gui_runtime_client_test COMMAND ciayn_gui_runtime_client_test)
+    set_tests_properties(ciayn_gui_runtime_client_test PROPERTIES
+        ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
+    )
+
     # QML startup: load the real UI offscreen with a fake routing helper,
     # visit all six pages, fail on any QML warning.
     add_test(NAME ciayn_gui_qml_startup_test
@@ -136,6 +189,19 @@ if(BUILD_TESTING)
     set_tests_properties(ciayn_gui_missing_helper_test PROPERTIES
         ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
     )
+
+    # Every live control through the real UI against the simulator (M16).
+    find_package(Python3 COMPONENTS Interpreter)
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME ciayn_gui_qml_controls_test
+            COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/gui/qml_controls_test.py
+                $<TARGET_FILE:ciayn-audio-gui> $<TARGET_FILE:ciayn-control-sim>
+                $<TARGET_FILE:ciayn-preset-info>
+                ${PROJECT_SOURCE_DIR}/tests/gui/fake-ciayn-routing-running
+                ${PROJECT_SOURCE_DIR}/tools/ciayn-ctl
+        )
+        set_tests_properties(ciayn_gui_qml_controls_test PROPERTIES TIMEOUT 300)
+    endif()
 
     # QML lint over every QML file (when qmllint is available).
     if(TARGET Qt6::qmllint)

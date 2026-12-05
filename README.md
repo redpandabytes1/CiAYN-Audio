@@ -23,7 +23,7 @@ An independent, cross-platform audio enhancement application.
 
 ## Current status
 
-**Milestone 15: Runtime Control API v1.**
+**Milestone 16: GUI Live Controls v2.**
 
 | Milestone | Result |
 |---|---|
@@ -33,9 +33,7 @@ An independent, cross-platform audio enhancement application.
 | M13 | Opt-in system-wide routing as a WirePlumber smart filter, driven by `tools/ciayn-routing`. It never changes the default output. See [docs/architecture/system-routing.md](docs/architecture/system-routing.md). |
 | M14 | `ciayn-audio-gui`: routing control (enable, stop, global bypass, preset) and read-only views of the five effects with their real values. See [docs/architecture/gui.md](docs/architecture/gui.md). |
 | M15 | Runtime control: a local, user-only socket on the running `ciayn-audio` to query it and change DSP parameters and presets live, without restarting. It uses lock-free hand-over to the audio thread and honest `applied` / `superseded` acknowledgements. CLI: `tools/ciayn-ctl`. See [docs/architecture/runtime-control.md](docs/architecture/runtime-control.md). |
-
-The GUI's effect pages are still read-only. M16 will connect them to the
-runtime-control API.
+| M16 | The GUI's effect pages control the running engine live through the runtime-control API: every parameter, the EQ band editor, presets without a restart, a confirmation for changes that need a short reconfiguration, and the limiter's live gain reduction. Each change shows only what the engine reported (pending, applied, rejected, …). See [docs/architecture/gui.md](docs/architecture/gui.md#gui-v2-live-controls-milestone-16). |
 
 ## Build instructions
 
@@ -43,7 +41,7 @@ runtime-control API.
 |---|---|---|---|
 | DSP only | (default) | A C++20 compiler | DSP library and tests, `ciayn-preset-info` |
 | PipeWire backend | `-DCIAYN_BUILD_PIPEWIRE=ON` | `libpipewire-0.3` | Adds `ciayn-audio` and the probes |
-| Desktop GUI | `-DCIAYN_BUILD_GUI=ON` | Qt ≥ 6.5 (Core, Gui, Qml, Quick, QuickControls2, Test) | Adds `ciayn-audio-gui` |
+| Desktop GUI | `-DCIAYN_BUILD_GUI=ON` | Qt ≥ 6.5 (Core, Gui, Network, Qml, Quick, QuickControls2, Test) | Adds `ciayn-audio-gui` |
 
 ```bash
 # DSP only (no PipeWire, no Qt)
@@ -66,6 +64,7 @@ qmllint, which fails on any warning.
 
 ```bash
 # Desktop GUI. Starts nothing by itself; closing it leaves routing as it is.
+# While routing runs, its effect pages control the engine live (M16).
 ./build/bin/ciayn-audio-gui
 
 # Command line
@@ -104,4 +103,11 @@ These use temporary PipeWire test sinks only:
 
 ```bash
 python3 -I tests/gui/live_gui_routing.py build/bin/ciayn-audio-gui build/bin/ciayn-audio
+```
+
+- `tests/gui/live_gui_controls.py` (M16, needs numpy): live changes through
+  the GUI, measured in the audio:
+
+```bash
+python3 -I tests/gui/live_gui_controls.py build/bin/ciayn-audio-gui build/bin/ciayn-audio /tmp/ciayn-m16
 ```

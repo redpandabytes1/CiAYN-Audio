@@ -28,6 +28,16 @@ const char* to_string(ParamType t) noexcept
     return "unknown";
 }
 
+const char* to_string(ParamParity p) noexcept
+{
+    switch (p) {
+    case ParamParity::none: return "none";
+    case ParamParity::odd:  return "odd";
+    case ParamParity::even: return "even";
+    }
+    return "unknown";
+}
+
 namespace {
 
 using FC = FirEqualizerConfig;
@@ -45,7 +55,7 @@ constexpr std::array<ParamInfo, param_count> table{{
      ParamClass::live_ramped, eq_crossfade_ms, "equalizer.design", "Kaiser window beta"},
     {ParamId::eq_tap_count, "equalizer.tap_count", ParamType::integer, "taps",
      double(FC::min_tap_count), double(FC::max_tap_count), ParamClass::reconfigure, 0, "",
-     "FIR length (odd); latency = (taps - 1) / 2 samples"},
+     "FIR length (odd); latency = (taps - 1) / 2 samples", 1.0, ParamParity::odd},
     {ParamId::clarity_intensity, "clarity.intensity", ParamType::number, "", CC::min_intensity,
      CC::max_intensity, ParamClass::live_ramped, clarity_boost_ramp_ms, "", "0 = exact bypass"},
     {ParamId::clarity_presence_boost, "clarity.presence_boost_db", ParamType::number, "dB",
@@ -71,7 +81,7 @@ constexpr std::array<ParamInfo, param_count> table{{
      "RT60 design target"},
     {ParamId::reverb_damping, "reverb.damping_frequency_hz", ParamType::number, "Hz",
      RC::min_damping_hz, RC::max_damping_hz, ParamClass::live_ramped, reverb_decay_ramp_ms, "",
-     "high-frequency damping (< 0.45 x sample rate)"},
+     "high-frequency damping (< 0.45 x sample rate)", 0.0, ParamParity::none, RC::max_damping_fraction},
     {ParamId::reverb_pre_delay, "reverb.pre_delay_ms", ParamType::number, "ms", RC::min_pre_delay_ms,
      RC::max_pre_delay_ms, ParamClass::reconfigure, 0, "", "pre-delay (buffer size)"},
     {ParamId::reverb_wet, "reverb.wet", ParamType::number, "", RC::min_level, RC::max_level,
@@ -247,11 +257,21 @@ std::string check_value(ParamId id, const ParamValue& v)
     }
     if (!finite_in(v.number, p.min, p.max))
         return std::string(p.name) + " must be in [" + num(p.min) + ", " + num(p.max) + "]";
-    if (p.type == ParamType::integer) {
-        if (v.number != std::floor(v.number))
-            return std::string(p.name) + " must be an integer";
-        if (id == ParamId::eq_tap_count && static_cast<std::uint32_t>(v.number) % 2U == 0U)
-            return "equalizer.tap_count must be odd";
+    // Only the structured constraints of the registry (also published to
+    // clients by get_parameters): type, step, parity.
+    if (p.type == ParamType::integer && v.number != std::floor(v.number))
+        return std::string(p.name) + " must be an integer";
+    if (p.step > 0.0) {
+        const double k = (v.number - p.min) / p.step;
+        if (std::fabs(k - std::round(k)) > 1e-9)
+            return std::string(p.name) + " must be " + num(p.min) + " plus a multiple of " + num(p.step);
+    }
+    if (p.parity != ParamParity::none) {
+        const bool odd = std::fmod(std::fabs(v.number), 2.0) == 1.0;
+        if (p.parity == ParamParity::odd && !odd)
+            return std::string(p.name) + " must be odd";
+        if (p.parity == ParamParity::even && odd)
+            return std::string(p.name) + " must be even";
     }
     return {};
 }
@@ -271,7 +291,7 @@ std::string check_config(const ChainConfig& c, std::uint32_t sample_rate)
     if (const LimiterError e = validate_config(c.limiter); e != LimiterError::none)
         return std::string("limiter: ") + to_string(e);
     if (sample_rate != 0) {
-        if (!(c.reverb.damping_frequency_hz < RC::max_damping_fraction * sample_rate))
+        if (!(c.reverb.damping_frequency_hz < info(ParamId::reverb_damping).max_rate_fraction * sample_rate))
             return std::string("reverb: ") + to_string(ReverbError::damping_above_limit);
         // Memory limit: a scratch reverb prepared with the candidate
         // configuration (control thread; allocates at most 4 MiB briefly).

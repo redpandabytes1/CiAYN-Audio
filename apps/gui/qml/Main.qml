@@ -9,6 +9,11 @@ ApplicationWindow {
     id: window
 
     property int currentPage: 0
+    // Runtime control (M16): an engine was connected and is gone (its socket
+    // may have disappeared with it). "No control socket at all" is explained
+    // on the pages instead.
+    readonly property bool engineLost: CiaynController.routingRunning && !EngineControl.connected
+                                       && (EngineControl.available || EngineControl.instanceId.length > 0)
     readonly property int pageCount: 6
     readonly property var effects: CiaynController.presetInfo.effects
 
@@ -62,6 +67,15 @@ ApplicationWindow {
         function onPresetConfirmationRequested(preset) {
             presetDialog.preset = preset
             presetDialog.open()
+        }
+    }
+
+    // Reconfiguration (parameter or preset) through runtime control (M16).
+    Connections {
+        target: EngineControl
+        function onConfirmationRequested(details) {
+            reconfigureDialog.details = details
+            reconfigureDialog.open()
         }
     }
 
@@ -279,7 +293,8 @@ ApplicationWindow {
                 Layout.margins: Theme.s4
                 Layout.bottomMargin: 0
                 spacing: Theme.s2
-                visible: notices.count > 0 || CiaynController.lastError.length > 0
+                visible: notices.count > 0 || CiaynController.lastError.length > 0 || window.engineLost
+                         || EngineControl.notice.length > 0
 
                 Repeater {
                     id: notices
@@ -337,6 +352,54 @@ ApplicationWindow {
                         }
                     }
                 }
+
+                // Runtime control (M16): lost connection and results.
+                Rectangle {
+                    objectName: "engineBanner"
+                    Layout.fillWidth: true
+                    visible: window.engineLost
+                    implicitHeight: bannerText.implicitHeight + 2 * Theme.s3
+                    radius: Theme.radius
+                    color: Qt.rgba(Theme.warn.r, Theme.warn.g, Theme.warn.b, 0.08)
+                    border.color: Qt.rgba(Theme.warn.r, Theme.warn.g, Theme.warn.b, 0.45)
+                    Label {
+                        id: bannerText
+                        anchors.fill: parent
+                        anchors.margins: Theme.s3
+                        text: "⚠  " + qsTr("Not connected to the audio engine: %1. Controls are disabled and show the last known values; they update automatically after reconnecting.").arg(EngineControl.connectionText)
+                        color: Theme.text
+                        wrapMode: Text.WordWrap
+                        font.pixelSize: Theme.fontBody
+                    }
+                }
+                Rectangle {
+                    objectName: "engineNotice"
+                    Layout.fillWidth: true
+                    visible: EngineControl.notice.length > 0
+                    readonly property color tone: EngineControl.noticeIsError ? Theme.error : Theme.info
+                    implicitHeight: noticeRow.implicitHeight + 2 * Theme.s3
+                    radius: Theme.radius
+                    color: Qt.rgba(tone.r, tone.g, tone.b, 0.08)
+                    border.color: Qt.rgba(tone.r, tone.g, tone.b, 0.45)
+                    RowLayout {
+                        id: noticeRow
+                        anchors.fill: parent
+                        anchors.margins: Theme.s3
+                        spacing: Theme.s3
+                        Label {
+                            text: EngineControl.notice
+                            color: Theme.text
+                            wrapMode: Text.WordWrap
+                            font.pixelSize: Theme.fontBody
+                            Layout.fillWidth: true
+                        }
+                        ActionButton {
+                            text: qsTr("Dismiss")
+                            implicitHeight: 28
+                            onClicked: EngineControl.clearNotice()
+                        }
+                    }
+                }
             }
 
             StackLayout {
@@ -386,7 +449,7 @@ ApplicationWindow {
             bottomPadding: 0
         }
         contentItem: Label {
-            text: qsTr("Presets are applied when CiAYN starts, so switching restarts the routing service "
+            text: qsTr("Live runtime control is not available, so switching restarts the routing service "
                      + "with the %1 preset.\n\nDuring the restart (about 1–2 seconds) applications play "
                      + "directly to your output without processing. Your default output is not changed. "
                      + "A routing bypass, if set, is cleared by the restart.").arg(presetDialog.preset)
@@ -403,6 +466,77 @@ ApplicationWindow {
             }
             ActionButton {
                 text: qsTr("Restart with %1").arg(presetDialog.preset)
+                variant: "primary"
+                DialogButtonBox.buttonRole: DialogButtonBox.AcceptRole
+            }
+        }
+    }
+
+    // A change that needs a short reconfiguration of the running engine.
+    Dialog {
+        id: reconfigureDialog
+        objectName: "reconfigureDialog"
+
+        property var details: ({})
+        readonly property bool isPreset: details.kind === "preset"
+
+        function valueText(v, unit) {
+            if (v === undefined || v === null)
+                return "—"
+            return (typeof v === "number" ? String(Math.round(v * 1000) / 1000) : JSON.stringify(v))
+                   + (unit && unit.length > 0 ? " " + unit : "")
+        }
+
+        anchors.centerIn: Overlay.overlay
+        width: Math.min(560, window.width - 80)
+        modal: true
+        focus: true
+        title: isPreset ? qsTr("Load the %1 preset?").arg(details.preset)
+                        : qsTr("Apply %1?").arg(details.param)
+        onAccepted: EngineControl.confirm()
+        onRejected: EngineControl.cancelConfirmation()
+
+        background: Rectangle {
+            color: Theme.surfaceRaised
+            radius: Theme.radius
+            border.color: Theme.borderStrong
+        }
+        header: Label {
+            text: reconfigureDialog.title
+            color: Theme.text
+            font.pixelSize: Theme.fontValue
+            font.weight: Font.DemiBold
+            padding: Theme.s5
+            bottomPadding: 0
+        }
+        contentItem: Label {
+            text: (reconfigureDialog.isPreset
+                   ? qsTr("The %1 preset changes parameters that need a short reconfiguration: %2.")
+                         .arg(reconfigureDialog.details.preset)
+                         .arg((reconfigureDialog.details.params || []).join(", "))
+                   : qsTr("%1: %2 → %3.").arg(reconfigureDialog.details.param)
+                         .arg(reconfigureDialog.valueText(reconfigureDialog.details.from, reconfigureDialog.details.unit))
+                         .arg(reconfigureDialog.valueText(reconfigureDialog.details.to, reconfigureDialog.details.unit)))
+                  + "\n\n"
+                  + qsTr("Applying this briefly interrupts audio: the effect chain is rebuilt in the same process "
+                       + "(typically one audio cycle of silence, plus the new processing delay). The engine is not "
+                       + "restarted and routing is unchanged. The processing delay (latency) may change; the new "
+                       + "value is reported when it has been applied.")
+            color: Theme.textMuted
+            wrapMode: Text.WordWrap
+            font.pixelSize: Theme.fontBody
+        }
+        footer: DialogButtonBox {
+            background: Item {}
+            padding: Theme.s4
+            ActionButton {
+                objectName: "reconfigureCancel"
+                text: qsTr("Cancel")
+                DialogButtonBox.buttonRole: DialogButtonBox.RejectRole
+            }
+            ActionButton {
+                objectName: "reconfigureApply"
+                text: qsTr("Apply")
                 variant: "primary"
                 DialogButtonBox.buttonRole: DialogButtonBox.AcceptRole
             }

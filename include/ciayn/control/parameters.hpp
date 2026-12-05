@@ -26,9 +26,13 @@ namespace ciayn::control {
 
 enum class ParamClass { live, live_ramped, reconfigure, read_only };
 enum class ParamType { number, integer, bands };
+// Machine-readable value constraint beyond the range (protocol metadata
+// "parity"); clients validate from this, never from description text.
+enum class ParamParity : std::uint8_t { none, odd, even };
 
 [[nodiscard]] const char* to_string(ParamClass c) noexcept;
 [[nodiscard]] const char* to_string(ParamType t) noexcept;
+[[nodiscard]] const char* to_string(ParamParity p) noexcept;
 
 enum class ParamId : std::uint8_t {
     eq_bands,
@@ -73,7 +77,13 @@ struct ParamInfo {
     ParamClass cls;
     double ramp_ms;          // 0 if none
     const char* group;       // "equalizer.design" for the EQ design pair, else ""
-    const char* description;
+    const char* description; // human-readable only: never a source of constraints
+    // Structured constraints, published by get_parameters. check_value()
+    // enforces exactly type, range, step and parity; check_config()
+    // enforces max_rate_fraction at the prepared rate.
+    double step{0.0};                     // > 0: value = min + k * step (integers: 1)
+    ParamParity parity{ParamParity::none};
+    double max_rate_fraction{0.0};        // > 0: value < fraction * sample rate
 };
 
 [[nodiscard]] const std::array<ParamInfo, param_count>& parameter_table() noexcept;

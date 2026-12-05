@@ -46,6 +46,11 @@ class Protocol final : public RequestHandler {
 public:
     Protocol(LiveController& controller, ProtocolOptions options = {});
 
+    // Unique per process (128 random bits as 32 hex characters): lets a
+    // client tell a restarted engine from the same one - ticket ids start
+    // at 1 again in a new process.
+    [[nodiscard]] const std::string& instance_id() const noexcept { return instance_id_; }
+
     // Where deferred answers go (ControlServer::complete).
     void set_completer(std::function<void(ClientId, const std::string&)> completer)
     {
@@ -84,6 +89,7 @@ private:
     ProtocolOptions options_;
     std::function<void(ClientId, const std::string&)> completer_;
     std::vector<Waiter> waiters_;
+    std::string instance_id_;
 };
 
 // Response helpers.

@@ -1,7 +1,10 @@
-// ciayn-audio-gui - CiAYN Audio desktop GUI (Milestone 14).
+// ciayn-audio-gui - CiAYN Audio desktop GUI (Milestone 14; live controls
+// since Milestone 16).
 //
-// Qt6/QML front end. All audio control goes through tools/ciayn-routing via
-// CiaynController; the GUI never touches DSP objects or the audio callback.
+// Qt6/QML front end. Routing goes through tools/ciayn-routing via
+// CiaynController; DSP parameters and presets of the running engine go
+// through its runtime control socket via EngineControl. The GUI never
+// touches DSP objects or the audio callback.
 //
 // Options:
 //   --helper PATH     ciayn-routing to use ($CIAYN_ROUTING_HELPER; default:
@@ -13,6 +16,11 @@
 //                     update (or check the missing-helper notice), report
 //                     QML warnings, close the window and exit (0 = success)
 //   --screenshots DIR with --self-test: save a PNG of every page
+//   --control-socket PATH
+//                     the engine's runtime control socket ($CIAYN_CONTROL_SOCKET;
+//                     default: the one `ciayn-routing status` reports) (M16)
+//   --self-test-controls, --self-test-live-controls
+//                     live-control self-tests (see controls_self_test.h)
 //   --self-test-routing
 //                     live test: press Enable, Bypass, Resume and Stop in the
 //                     real UI, waiting for each state. Refuses to run unless
@@ -21,6 +29,8 @@
 
 #include "src/app_settings.h"
 #include "src/ciayn_controller.h"
+#include "src/engine_control.h"
+#include "controls_self_test.h"
 
 #include <QCommandLineParser>
 #include <QElapsedTimer>
@@ -58,6 +68,7 @@ namespace {
 
 using ciayn::gui::AppSettings;
 using ciayn::gui::CiaynController;
+using ciayn::gui::EngineControl;
 
 QString firstExecutable(const QStringList& candidates)
 {
@@ -139,7 +150,10 @@ int runSelfTest(QGuiApplication& app, QObject* root, CiaynController& controller
                                 QStringLiteral("CiAYN.Gui"), QStringLiteral("AppSettings")) : nullptr;
         auto* qmlController = engine != nullptr ? engine->singletonInstance<CiaynController*>(
                                   QStringLiteral("CiAYN.Gui"), QStringLiteral("CiaynController")) : nullptr;
-        const bool same = qmlSettings == settings && qmlController == &controller;
+        auto* qmlEngineControl = engine != nullptr ? engine->singletonInstance<EngineControl*>(
+                                     QStringLiteral("CiAYN.Gui"), QStringLiteral("EngineControl")) : nullptr;
+        const bool same = qmlSettings == settings && qmlController == &controller
+                          && qmlEngineControl == EngineControl::instance();
         std::printf("[self-test] QML singletons are the application's instances: %s\n", same ? "yes" : "NO");
         if (!same)
             failures << QStringLiteral("QML singleton instances differ from main()'s");
@@ -328,10 +342,21 @@ int main(int argc, char* argv[])
     const QCommandLineOption screenshotsOpt(QStringLiteral("screenshots"),
                                             QStringLiteral("With --self-test: save page PNGs here."),
                                             QStringLiteral("dir"));
+    const QCommandLineOption controlSocketOpt(
+        QStringLiteral("control-socket"),
+        QStringLiteral("Runtime control socket of the engine (default: the one ciayn-routing reports)."),
+        QStringLiteral("path"));
+    const QCommandLineOption controlsTestOpt(
+        QStringLiteral("self-test-controls"),
+        QStringLiteral("Drive every live control against ciayn-control-sim (needs --control-socket or a helper reporting one)."));
+    const QCommandLineOption liveControlsTestOpt(
+        QStringLiteral("self-test-live-controls"),
+        QStringLiteral("Scripted live-control sequence on the real engine (needs CIAYN_GUI_TEST_TARGET_SINK=ciayn-test-*)."));
     const QCommandLineOption routingTestOpt(
         QStringLiteral("self-test-routing"),
         QStringLiteral("Live Enable/Bypass/Stop test (needs CIAYN_GUI_TEST_TARGET_SINK=ciayn-test-*)."));
-    parser.addOptions({helperOpt, binaryOpt, settingsOpt, selfTestOpt, screenshotsOpt, routingTestOpt});
+    parser.addOptions({helperOpt, binaryOpt, settingsOpt, selfTestOpt, screenshotsOpt, controlSocketOpt,
+                       controlsTestOpt, liveControlsTestOpt, routingTestOpt});
     parser.process(app);
 
     const QString appDir = QCoreApplication::applicationDirPath();
@@ -349,11 +374,14 @@ int main(int argc, char* argv[])
     // Self-test never writes the user's preferences.
     QTemporaryDir tempSettings;
     const bool routingTest = parser.isSet(routingTestOpt);
-    const bool selfTest = parser.isSet(selfTestOpt) || routingTest;
-    if (routingTest
+    const bool controlsTest = parser.isSet(controlsTestOpt);
+    const bool liveControlsTest = parser.isSet(liveControlsTestOpt);
+    const bool selfTest = parser.isSet(selfTestOpt) || routingTest || controlsTest || liveControlsTest;
+    if ((routingTest || liveControlsTest)
         && !qEnvironmentVariable("CIAYN_GUI_TEST_TARGET_SINK").startsWith(QStringLiteral("ciayn-test-"))) {
-        std::fprintf(stderr, "--self-test-routing needs CIAYN_GUI_TEST_TARGET_SINK=ciayn-test-<name> "
-                             "(a temporary test sink); refusing to touch real routing.\n");
+        std::fprintf(stderr, "--self-test-routing / --self-test-live-controls need "
+                             "CIAYN_GUI_TEST_TARGET_SINK=ciayn-test-<name> (a temporary test sink); "
+                             "refusing to touch real routing.\n");
         return 2;
     }
     const QString settingsFile = parser.isSet(settingsOpt) ? parser.value(settingsOpt)
@@ -370,6 +398,15 @@ int main(int argc, char* argv[])
     config.testTargetSink = qEnvironmentVariable("CIAYN_GUI_TEST_TARGET_SINK");
     CiaynController controller(config, &settings);
     CiaynController::setInstance(&controller);
+
+    // Runtime control (M16): the running engine's socket as ciayn-routing
+    // reports it, unless given explicitly.
+    EngineControl engineControl{EngineControl::Options{}};
+    EngineControl::setInstance(&engineControl);
+    const QString controlSocket = parser.isSet(controlSocketOpt) ? parser.value(controlSocketOpt)
+                                                                 : qEnvironmentVariable("CIAYN_CONTROL_SOCKET");
+    engineControl.setSocketOverride(controlSocket);
+    engineControl.attachController(&controller);
 
     QQmlApplicationEngine engine;
     QStringList warnings;
@@ -388,8 +425,10 @@ int main(int argc, char* argv[])
 
     if (selfTest) {
         const int rc = routingTest ? runRoutingSelfTest(root, controller, warnings)
-                                   : runSelfTest(app, root, controller, &settings, warnings,
-                                                 parser.value(screenshotsOpt));
+                       : controlsTest ? ciayn::gui::runControlsSelfTest(root, controller, engineControl, warnings)
+                       : liveControlsTest
+                           ? ciayn::gui::runLiveControlsSelfTest(root, controller, engineControl, warnings)
+                           : runSelfTest(app, root, controller, &settings, warnings, parser.value(screenshotsOpt));
         settings.sync();
         return rc;
     }

@@ -128,8 +128,8 @@ double CiaynController::latencyMs() const noexcept
 QString CiaynController::displayedPreset() const
 {
     // The effect pages show what actually runs; otherwise the next preset.
-    if (routingRunning() && validPreset(status_.runningPreset))
-        return status_.runningPreset;
+    if (routingRunning() && validPreset(runningPreset()))
+        return runningPreset();
     return selectedPreset_;
 }
 
@@ -298,7 +298,9 @@ void CiaynController::requestPreset(const QString& preset)
         setError(tr("Unknown preset: %1").arg(preset));
         return;
     }
-    if (routingRunning() && preset != status_.runningPreset) {
+    if (routingRunning() && preset != runningPreset()) {
+        if (livePresetHandler_ && livePresetHandler_(preset))
+            return;   // loaded live through the runtime control API
         pendingPreset_ = preset;
         emit presetChanged();
         emit presetConfirmationRequested(preset);
@@ -366,11 +368,45 @@ void CiaynController::onCommandFinished(const HelperResult& result)
 
 // ---------------------------------------------------------------- preset info
 
+void CiaynController::setLiveState(const QString& preset, const QString& valuesJson)
+{
+    const QString p = validPreset(preset) ? preset : QString();
+    if (p == runningPresetOverride_ && valuesJson == liveInfoValues_ && p == liveInfoPreset_)
+        return;
+    const bool presetChangedNow = p != runningPresetOverride_;
+    runningPresetOverride_ = p;
+    liveInfoPreset_ = p;
+    liveInfoValues_ = p.isEmpty() ? QString() : valuesJson;
+    if (presetChangedNow) {
+        emit statusChanged();
+        emit presetChanged();
+    }
+    requestPresetInfo();
+}
+
+void CiaynController::noteLivePreset(const QString& preset)
+{
+    if (!validPreset(preset))
+        return;
+    if (preset != selectedPreset_) {
+        selectedPreset_ = preset;
+        if (settings_ != nullptr)
+            settings_->setPreferredPreset(preset);
+    }
+    if (pendingPreset_ == preset)
+        pendingPreset_.clear();
+    addActivity(tr("Preset %1 loaded into the running engine").arg(preset), false);
+    emit presetChanged();
+}
+
 void CiaynController::requestPresetInfo()
 {
     const QString preset = displayedPreset();
     const int rate = status_.sampleRate > 0 ? status_.sampleRate : 48000;
-    const QString key = preset + QLatin1Char('@') + QString::number(rate);
+    // With runtime control, the values in effect (not only the preset's).
+    const bool live = routingRunning() && !liveInfoValues_.isEmpty() && preset == liveInfoPreset_;
+    const QString values = live ? liveInfoValues_ : QString();
+    const QString key = preset + QLatin1Char('@') + QString::number(rate) + QLatin1Char('|') + values;
     if (key == presetInfoKey_ || !helperAvailable_)
         return;
     if (infoProc_.isRunning()) {
@@ -379,7 +415,11 @@ void CiaynController::requestPresetInfo()
     }
     presetInfoQueued_ = false;
     presetInfoKey_ = key;
-    infoProc_.start(config_.helperPath, presetInfoArguments(preset, rate), config_.statusTimeoutMs);
+    presetInfoRequestLive_ = live;
+    QStringList args = presetInfoArguments(preset, rate);
+    if (live)
+        args << QStringLiteral("--values") << values;
+    infoProc_.start(config_.helperPath, args, config_.statusTimeoutMs);
 }
 
 void CiaynController::onPresetInfoFinished(const HelperResult& result)
@@ -389,12 +429,15 @@ void CiaynController::onPresetInfoFinished(const HelperResult& result)
         if (doc.isObject()) {
             presetInfo_ = doc.object().toVariantMap();
             presetInfoError_.clear();
+            presetInfoLive_ = presetInfoRequestLive_;
         } else {
             presetInfo_.clear();
+            presetInfoLive_ = false;
             presetInfoError_ = tr("Preset information is not valid JSON.");
         }
     } else {
         presetInfo_.clear();
+        presetInfoLive_ = false;
         presetInfoError_ = result.describeFailure(tr("Preset information"));
         presetInfoKey_.clear();   // retry at the next status update
     }

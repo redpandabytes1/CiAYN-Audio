@@ -134,20 +134,15 @@ ScrollView {
                         font.pixelSize: Theme.fontSmall
                     }
                 }
-                MeterBar {
-                    label: qsTr("Width (side gain)")
-                    value: root.s ? root.s.width : 1
-                    from: 0
-                    to: 2
-                    reference: 1
-                    valueText: root.s ? Theme.fmt(root.s.width, 2) : "—"
-                    rangeText: qsTr("0 (mono) – 2; 1 = unchanged")
+                ParamControl {
+                    paramId: "surround.width"
+                    label: qsTr("Width (side gain: 0 mono, 1 unchanged)")
+                    fallbackText: root.s ? Theme.fmt(root.s.width, 2) : "—"
                 }
-                MeterBar {
-                    label: qsTr("Depth (phase dispersion)")
-                    value: root.s ? root.s.depth : 0
-                    valueText: root.s ? Theme.fmt(root.s.depth, 2) : "—"
-                    rangeText: qsTr("0 (off) – 1")
+                ParamControl {
+                    paramId: "surround.depth"
+                    label: qsTr("Depth (phase dispersion, 0 = off)")
+                    fallbackText: root.s ? Theme.fmt(root.s.depth, 2) : "—"
                 }
             }
 
@@ -204,6 +199,6 @@ ScrollView {
             }
         }
 
-        ReadOnlyNote {}
+        ControlNote {}
     }
 }

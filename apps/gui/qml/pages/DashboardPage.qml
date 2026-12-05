@@ -7,7 +7,8 @@ import CiAYN.Gui
 
 // Overview: routing state and controls, output, engine figures, preset,
 // the five effects of the shown preset, problems and recent activity.
-// Every value comes from `ciayn-routing status --json` or `preset-info`.
+// Every value comes from `ciayn-routing status --json`, `preset-info` or,
+// while connected, the engine's runtime control API (M16).
 ScrollView {
     id: root
 
@@ -229,7 +230,43 @@ ScrollView {
                 }
                 ValueRow {
                     label: qsTr("Preset")
-                    value: root.running ? CiaynController.runningPreset : qsTr("%1 (next start)").arg(CiaynController.selectedPreset)
+                    value: EngineControl.connected ? EngineControl.presetText
+                           : root.running ? CiaynController.runningPreset : qsTr("%1 (next start)").arg(CiaynController.selectedPreset)
+                }
+
+                SectionHeader { text: qsTr("Live control") }
+                RowLayout {
+                    Layout.fillWidth: true
+                    ConnectionPill { objectName: "connectionPill" }
+                    Item { Layout.fillWidth: true }
+                    StatusPill {
+                        visible: EngineControl.connected
+                        text: EngineControl.engineStateText
+                        kind: EngineControl.engineState === "processing" ? "ok"
+                              : EngineControl.engineState === "engine_failed" ? "error"
+                              : EngineControl.engineState === "reconfiguring" ? "info" : "warn"
+                    }
+                }
+                ValueRow {
+                    visible: EngineControl.connected
+                    label: qsTr("Engine latency")
+                    value: Theme.fmtLatency(EngineControl.latencySamples, EngineControl.sampleRate)
+                    note: qsTr("live")
+                }
+                ValueRow {
+                    visible: EngineControl.connected && EngineControl.status.reconfigure !== undefined
+                             && EngineControl.status.reconfigure.last_ms !== undefined
+                    label: qsTr("Last reconfiguration")
+                    value: EngineControl.status.reconfigure !== undefined && EngineControl.status.reconfigure.last_ms !== undefined
+                           ? Theme.fmt(EngineControl.status.reconfigure.last_ms, 1) + " ms" : "—"
+                }
+                Label {
+                    visible: !EngineControl.connected
+                    Layout.fillWidth: true
+                    wrapMode: Text.WordWrap
+                    color: Theme.textFaint
+                    font.pixelSize: Theme.fontSmall
+                    text: EngineControl.connectionText
                 }
             }
         }
@@ -237,7 +274,9 @@ ScrollView {
         // ------------------------------------------------------------ presets
         Card {
             title: qsTr("Preset")
-            subtitle: qsTr("Presets are applied when CiAYN starts. Changing it while routing runs restarts routing after you confirm.")
+            subtitle: EngineControl.connected
+                      ? qsTr("Loaded into the running engine without a restart (a confirmation is asked if it needs a short reconfiguration). Live changes are not saved.")
+                      : qsTr("Presets are applied when CiAYN starts. Changing it while routing runs restarts routing after you confirm.")
             Layout.fillWidth: true
 
             RowLayout {
@@ -282,7 +321,8 @@ ScrollView {
                                 StatusPill {
                                     visible: tile.isRunning || (!root.running && tile.isShown)
                                              || CiaynController.pendingPreset === tile.modelData.name
-                                    text: tile.isRunning ? qsTr("running")
+                                    text: tile.isRunning ? (EngineControl.connected && EngineControl.presetModified
+                                                            ? qsTr("running (modified)") : qsTr("running"))
                                         : CiaynController.pendingPreset === tile.modelData.name ? qsTr("confirm…")
                                         : qsTr("next start")
                                     kind: tile.isRunning ? "ok" : "info"

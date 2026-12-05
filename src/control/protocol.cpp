@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <initializer_list>
+#include <random>
 
 #ifndef CIAYN_ENGINE_VERSION
 #define CIAYN_ENGINE_VERSION "unknown"
@@ -133,6 +134,17 @@ Protocol::Protocol(LiveController& controller, ProtocolOptions options)
     : ctl_(controller)
     , options_(std::move(options))
 {
+    // std::random_device reads getrandom()/urandom on Linux (control
+    // thread, at startup).
+    std::random_device rd;
+    static constexpr char hex[] = "0123456789abcdef";
+    for (int i = 0; i < 4; ++i) {
+        std::uint32_t w = rd();
+        for (int k = 0; k < 8; ++k) {
+            instance_id_ += hex[w & 0xFU];
+            w >>= 4U;
+        }
+    }
 }
 
 json::Value Protocol::ticket_object(std::uint64_t id)
@@ -202,6 +214,7 @@ json::Value Protocol::hello() const
     r.set("engine", "ciayn-audio");
     r.set("version", CIAYN_ENGINE_VERSION);
     r.set("mode", ctl_.mode());
+    r.set("instance_id", instance_id_);
     json::Value caps = json::Value::object();
     caps.set("eq_live", ctl_.eq_live());
     caps.set("max_batch", static_cast<std::uint64_t>(backend::max_batch));
@@ -239,7 +252,9 @@ json::Value Protocol::status()
         state = "suspended";
     r.set("state", state);
     r.set("mode", ctl_.mode());
+    r.set("instance_id", instance_id_);
     r.set("preset", ctl_.preset_name());
+    r.set("preset_modified", ctl_.preset_modified());
     r.set("sample_rate", b.prepared_rate());
     r.set("observed_rate", b.observed_rate());
     const std::uint32_t lat = b.prepared_rate() != 0 ? b.latency_samples() : 0;
@@ -325,9 +340,18 @@ json::Value Protocol::parameters()
             w.set("max", dsp::FirEqualizerConfig::max_bandwidth_octaves);
             band.set("bandwidth_octaves", std::move(w));
             o.set("band", std::move(band));
+            // Cross-band limit on the summed bell responses: enforced by the
+            // engine only (clients cannot evaluate the design's bell shape).
+            o.set("max_combined_gain_db", dsp::FirEqualizerConfig::max_combined_gain_db);
         } else {
             o.set("min", p.min);
             o.set("max", p.max);
+            if (p.step > 0.0)
+                o.set("step", p.step);
+            if (p.parity != ParamParity::none)
+                o.set("parity", to_string(p.parity));
+            if (p.max_rate_fraction > 0.0)
+                o.set("max_exclusive_rate_fraction", p.max_rate_fraction);
         }
         o.set("default", value_json(p.id, default_value(p.id)));
         o.set("class", to_string(ctl_.effective_class(p.id)));
@@ -342,6 +366,7 @@ json::Value Protocol::parameters()
     }
     json::Value r = json::Value::object();
     r.set("preset", ctl_.preset_name());
+    r.set("preset_modified", ctl_.preset_modified());
     r.set("parameters", std::move(list));
     return r;
 }

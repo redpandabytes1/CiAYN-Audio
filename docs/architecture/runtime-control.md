@@ -118,9 +118,9 @@ One JSON object per line.
 
 | cmd | Arguments | Result |
 |---|---|---|
-| `hello` | - | `protocol`, `engine`, `version`, `mode` (`manual` / `smart`), `capabilities` (`eq_live`, `max_batch`, `response_wait_ms`, `ticket_history`, `commands`, `presets`) |
-| `get_status` | - | `state` (`processing` / `not_ready` / `suspended` / `reconfiguring` / `engine_failed` / `stopping`), `mode`, `preset`, `sample_rate`, `observed_rate`, `latency_samples`, `latency_ms`, `max_cycle_frames`, `applied_seq`, `queued_commands`, bridge `counters`, `reconfigure{…}`, `equalizer{…}`, `tickets{open, issued}`, `limiter_gain_reduction_db`, `control_socket` |
-| `get_parameters` | - | Every parameter: id, type, unit, range, default, class, ramp, group, current desired value and `pending` |
+| `hello` | - | `protocol`, `engine`, `version`, `mode` (`manual` / `smart`), `instance_id`, `capabilities` (`eq_live`, `max_batch`, `response_wait_ms`, `ticket_history`, `commands`, `presets`) |
+| `get_status` | - | `state` (`processing` / `not_ready` / `suspended` / `reconfiguring` / `engine_failed` / `stopping`), `mode`, `instance_id`, `preset`, `preset_modified`, `sample_rate`, `observed_rate`, `latency_samples`, `latency_ms`, `max_cycle_frames`, `applied_seq`, `queued_commands`, bridge `counters`, `reconfigure{…}`, `equalizer{…}`, `tickets{open, issued}`, `limiter_gain_reduction_db`, `control_socket` |
+| `get_parameters` | - | `preset`, `preset_modified`, and every parameter: id, type, unit, range, machine-readable constraints (below), default, class, ramp, group, current desired value and `pending` |
 | `set_parameters` | `changes: [{"param":…, "value":…}]`, `allow_reconfigure` | A ticket object |
 | `load_preset` | `preset`, `allow_reconfigure` | A ticket object |
 | `get_ticket` | `ticket` | A ticket object |
@@ -153,6 +153,48 @@ One JSON object per line.
 - 60 s idle timeout;
 - JSON depth ≤ 16, ≤ 256 members, UTF-8 validated;
 - each client's requests are answered in order.
+
+### Additions in M16 (protocol still v1)
+
+All additive; existing clients are unaffected.
+
+- **`instance_id`** (`hello`, `get_status`): 32 lowercase hex characters,
+  128 random bits generated once per engine process (`std::random_device`,
+  on the control thread). Version, mode and socket path cannot tell two
+  processes apart, and a restarted engine issues ticket ids from 1 again:
+  a client that reconnects must only resume tickets of the **same**
+  instance. `ciayn-ctl status` prints it.
+- **`preset_modified`** (`get_status`, `get_parameters`): true once a
+  parameter was changed after the last preset load. `ciayn-ctl status`
+  prints "demo (modified)".
+- **Machine-readable constraints** in each `get_parameters` entry, so a
+  client never has to parse the description text:
+
+  | Member | Meaning | Present for |
+  |---|---|---|
+  | `step` | values lie on `min + k·step` | every integer (`1`) |
+  | `parity` | `"odd"` / `"even"` | `equalizer.tap_count` (`"odd"`) |
+  | `max_exclusive_rate_fraction` | value < fraction × the prepared sample rate | `reverb.damping_frequency_hz` (`0.45`) |
+  | `max_combined_gain_db` | the summed gain of all bands at any frequency stays ≤ this (checked by the engine) | `equalizer.bands` (`30`) |
+
+  `check_value()` uses these same registry fields (instead of id-specific
+  checks); messages and error codes are unchanged. One constraint stays
+  engine-only because it involves several parameters and the rate: the
+  reverb's 4 MiB delay memory (`room_size`, `pre_delay_ms`); a test shows
+  that no single-parameter value reaches it at 44.1, 48 or 96 kHz.
+  `protocol_test` probes every parameter at those rates and checks that a
+  validator built only from the emitted metadata agrees with the engine
+  (600 probes, 0 mismatches); the GUI test repeats this end to end against
+  the simulator.
+- **`ciayn-preset-info --values JSON`** (and `ciayn-routing preset-info
+  --values`): parameter values in the `get_parameters` format applied on
+  top of `--preset`, through the same registry validation (exit 2 with the
+  reason if invalid). The GUI uses it to compute its derived figures from
+  the engine's values in effect. Without `--values` the output is byte for
+  byte as before.
+
+The desktop GUI is a client of this API since M16; see
+[gui.md](gui.md#gui-v2-live-controls-milestone-16).
 
 ## Parameters
 

@@ -39,8 +39,9 @@ ScrollView {
 
         Card {
             title: qsTr("Bands")
-            subtitle: qsTr("Edges of the band-pass filters at %1 Hz. Heights mark the largest boost at full masking.")
+            subtitle: qsTr("Edges of the band-pass filters at %1 Hz, computed from %2. Heights mark the largest boost at full masking.")
                       .arg(root.info.sample_rate !== undefined ? root.info.sample_rate : "—")
+                      .arg(CiaynController.presetInfoLive ? qsTr("the values in effect") : qsTr("the preset's values"))
             Layout.fillWidth: true
 
             ResponsePlot {
@@ -68,23 +69,26 @@ ScrollView {
                 title: qsTr("Enhancement")
                 Layout.fillWidth: true
                 Layout.fillHeight: true
-                MeterBar {
-                    label: qsTr("Intensity")
-                    value: root.c ? root.c.intensity : 0
-                    valueText: root.c ? Theme.fmt(root.c.intensity, 2) : "—"
-                    rangeText: "0 – 1 (0 = exact bypass)"
+                ParamControl {
+                    paramId: "clarity.intensity"
+                    label: qsTr("Intensity (0 = exact bypass)")
+                    fallbackText: root.c ? Theme.fmt(root.c.intensity, 2) : "—"
                 }
-                ValueRow {
+                ParamControl {
+                    paramId: "clarity.presence_boost_db"
                     label: qsTr("Presence %1 – %2").arg(Theme.fmtHz(root.presence ? root.presence.lower_hz : undefined))
                                                   .arg(Theme.fmtHz(root.presence ? root.presence.upper_hz : undefined))
-                    value: root.presence ? Theme.fmt(root.presence.boost_db, 1) + " dB" : "—"
+                    decimals: 1
                     note: root.presence ? qsTr("effective ≤ %1 dB").arg(Theme.fmt(root.presence.max_effective_boost_db, 2)) : ""
+                    fallbackText: root.presence ? Theme.fmt(root.presence.boost_db, 1) + " dB" : "—"
                 }
-                ValueRow {
+                ParamControl {
+                    paramId: "clarity.detail_boost_db"
                     label: qsTr("Detail %1 – %2").arg(Theme.fmtHz(root.detail ? root.detail.lower_hz : undefined))
                                                 .arg(Theme.fmtHz(root.detail ? root.detail.upper_hz : undefined))
-                    value: root.detail ? Theme.fmt(root.detail.boost_db, 1) + " dB" : "—"
+                    decimals: 1
                     note: root.detail ? qsTr("effective ≤ %1 dB").arg(Theme.fmt(root.detail.max_effective_boost_db, 2)) : ""
+                    fallbackText: root.detail ? Theme.fmt(root.detail.boost_db, 1) + " dB" : "—"
                 }
                 ValueRow { label: qsTr("Latency"); value: root.c ? root.c.latency_samples + " samples" : "—" }
             }
@@ -93,10 +97,24 @@ ScrollView {
                 title: qsTr("Adaptive control")
                 Layout.fillWidth: true
                 Layout.fillHeight: true
-                ValueRow { label: qsTr("Masking sensitivity"); value: root.c ? Theme.fmt(root.c.masking_sensitivity, 2) : "—" }
-                ValueRow { label: qsTr("Masking threshold"); value: root.c ? Theme.fmtSigned(root.c.threshold_db, 1) + " dB" : "—" }
-                ValueRow { label: qsTr("Attack"); value: root.c ? Theme.fmt(root.c.attack_ms, 0) + " ms" : "—" }
-                ValueRow { label: qsTr("Release"); value: root.c ? Theme.fmt(root.c.release_ms, 0) + " ms" : "—" }
+                ParamControl {
+                    paramId: "clarity.masking_sensitivity"
+                    label: qsTr("Masking sensitivity")
+                    note: root.c ? qsTr("threshold %1 dB").arg(Theme.fmtSigned(root.c.threshold_db, 1)) : ""
+                    fallbackText: root.c ? Theme.fmt(root.c.masking_sensitivity, 2) : "—"
+                }
+                ParamControl {
+                    paramId: "clarity.attack_ms"
+                    label: qsTr("Attack")
+                    decimals: 0
+                    fallbackText: root.c ? Theme.fmt(root.c.attack_ms, 0) + " ms" : "—"
+                }
+                ParamControl {
+                    paramId: "clarity.release_ms"
+                    label: qsTr("Release")
+                    decimals: 0
+                    fallbackText: root.c ? Theme.fmt(root.c.release_ms, 0) + " ms" : "—"
+                }
                 Label {
                     Layout.fillWidth: true
                     wrapMode: Text.WordWrap
@@ -110,6 +128,6 @@ ScrollView {
             }
         }
 
-        ReadOnlyNote {}
+        ControlNote {}
     }
 }

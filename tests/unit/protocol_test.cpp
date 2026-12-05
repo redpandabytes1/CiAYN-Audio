@@ -11,6 +11,8 @@
 
 #include "test_check.hpp"
 
+#include <cmath>
+#include <limits>
 #include <map>
 #include <optional>
 #include <random>
@@ -196,6 +198,236 @@ void deferred()
     check(is_ok(r.call(R"({"v":1,"cmd":"get_status"})")), "read-only commands still answer during shutdown");
 }
 
+// ---------------------------------------------------------------------------
+// M16: engine identity and structured validation metadata.
+
+const json::Value& result_of(const json::Value& r)
+{
+    static const json::Value none;
+    const json::Value* res = r.find("result");
+    return res != nullptr ? *res : none;
+}
+
+double num_or(const json::Value& o, const char* key, double dflt)
+{
+    const json::Value* v = o.find(key);
+    return v != nullptr && v->is_number() ? v->as_number() : dflt;
+}
+
+void identity()
+{
+    Rig a;
+    Rig b;
+    const json::Value h = a.call(R"({"v":1,"id":1,"cmd":"hello"})");
+    const json::Value s = a.call(R"({"v":1,"id":2,"cmd":"get_status"})");
+    const json::Value* hid = result_of(h).find("instance_id");
+    const json::Value* sid = result_of(s).find("instance_id");
+    bool hex = hid != nullptr && hid->is_string() && hid->as_string().size() == 32;
+    for (const char ch : hex ? hid->as_string() : std::string())
+        hex = hex && ((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f'));
+    check(hex, "hello: instance_id is 32 lowercase hex characters");
+    check(sid != nullptr && sid->is_string() && sid->as_string() == hid->as_string(),
+          "get_status reports the same instance_id as hello");
+    check(a.proto.instance_id() != b.proto.instance_id(), "two Protocol instances have different instance_ids");
+
+    // preset_modified follows the preset state.
+    const json::Value* pm = result_of(s).find("preset_modified");
+    check(pm != nullptr && pm->is_bool() && !pm->as_bool(), "fresh engine: preset_modified false");
+    static_cast<void>(a.call(R"({"v":1,"id":3,"cmd":"set_parameters","changes":[{"param":"limiter.ceiling_db","value":-3}]})"));
+    a.block();
+    a.ctl.tick();
+    const json::Value s2 = a.call(R"({"v":1,"id":4,"cmd":"get_status"})");
+    const json::Value p2 = a.call(R"({"v":1,"id":5,"cmd":"get_parameters"})");
+    check(result_of(s2).find("preset_modified")->as_bool() && result_of(p2).find("preset_modified")->as_bool(),
+          "after a live change: preset_modified true in get_status and get_parameters");
+}
+
+// Reference validator built ONLY from the get_parameters metadata.
+struct Meta {
+    std::string type;
+    double min{0}, max{0}, step{0}, rate_fraction{0};
+    std::string parity;
+    // bands
+    double max_bands{0}, gain_min{0}, gain_max{0}, bw_min{0}, bw_max{0};
+    bool freq_below_nyquist{false};
+    bool known{true};   // false: metadata this validator does not understand
+};
+
+Meta meta_of(const json::Value& o)
+{
+    Meta m;
+    m.type = o.find("type")->as_string();
+    for (const auto& [k, v] : o.members()) {
+        static const char* known_keys[] = {"id", "type", "unit", "min", "max", "step", "parity",
+                                           "max_exclusive_rate_fraction", "max_bands", "band",
+                                           "max_combined_gain_db", "default", "class", "ramp_ms",
+                                           "group", "description", "value", "state"};
+        bool ok = false;
+        for (const char* kk : known_keys)
+            ok = ok || k == kk;
+        m.known = m.known && ok;
+    }
+    m.min = num_or(o, "min", 0);
+    m.max = num_or(o, "max", 0);
+    m.step = num_or(o, "step", 0);
+    m.rate_fraction = num_or(o, "max_exclusive_rate_fraction", 0);
+    if (const json::Value* p = o.find("parity"))
+        m.parity = p->as_string();
+    if (m.type == "bands") {
+        m.max_bands = num_or(o, "max_bands", 0);
+        const json::Value& band = *o.find("band");
+        m.gain_min = num_or(*band.find("gain_db"), "min", 0);
+        m.gain_max = num_or(*band.find("gain_db"), "max", 0);
+        m.bw_min = num_or(*band.find("bandwidth_octaves"), "min", 0);
+        m.bw_max = num_or(*band.find("bandwidth_octaves"), "max", 0);
+        const json::Value* fx = band.find("frequency_hz")->find("max_exclusive");
+        m.freq_below_nyquist = fx != nullptr && fx->is_string() && fx->as_string() == "nyquist";
+    }
+    return m;
+}
+
+bool reference_ok(const Meta& m, const ParamValue& v, double rate)
+{
+    if (m.type == "bands") {
+        if (static_cast<double>(v.bands.size()) > m.max_bands)
+            return false;
+        for (const auto& b : v.bands) {
+            if (!std::isfinite(b.frequency_hz) || b.frequency_hz <= 0.0)
+                return false;
+            if (m.freq_below_nyquist && b.frequency_hz >= 0.5 * rate)
+                return false;
+            if (!std::isfinite(b.gain_db) || b.gain_db < m.gain_min || b.gain_db > m.gain_max)
+                return false;
+            if (!std::isfinite(b.bandwidth_octaves) || b.bandwidth_octaves < m.bw_min || b.bandwidth_octaves > m.bw_max)
+                return false;
+        }
+        return true;
+    }
+    const double x = v.number;
+    if (!std::isfinite(x) || x < m.min || x > m.max)
+        return false;
+    if (m.type == "integer" && x != std::floor(x))
+        return false;
+    if (m.step > 0) {
+        const double k = (x - m.min) / m.step;
+        if (std::fabs(k - std::round(k)) > 1e-9)
+            return false;
+    }
+    if (m.parity == "odd" && std::fmod(std::fabs(x), 2.0) != 1.0)
+        return false;
+    if (m.parity == "even" && std::fmod(std::fabs(x), 2.0) == 1.0)
+        return false;
+    if (m.rate_fraction > 0 && !(x < m.rate_fraction * rate))
+        return false;
+    return true;
+}
+
+void metadata_matches_validation()
+{
+    Rig r;
+    const json::Value params = r.call(R"({"v":1,"id":1,"cmd":"get_parameters"})");
+    const json::Value* list = result_of(params).find("parameters");
+    check(list != nullptr && list->items().size() == param_count, "get_parameters lists every parameter");
+    const ChainConfig base = ChainConfig::from(r.bridge.chain());
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const double inf = std::numeric_limits<double>::infinity();
+
+    bool emitted_exactly = true;
+    bool all_known = true;
+    int probes = 0, mismatches = 0;
+    for (const json::Value& o : list->items()) {
+        const ParamId id = *find_parameter(o.find("id")->as_string());
+        const ParamInfo& p = info(id);
+        emitted_exactly = emitted_exactly && (o.find("step") != nullptr) == (p.step > 0.0)
+                          && (o.find("parity") != nullptr) == (p.parity != ParamParity::none)
+                          && (o.find("max_exclusive_rate_fraction") != nullptr) == (p.max_rate_fraction > 0.0)
+                          && (p.type != ParamType::integer || p.step == 1.0);
+        const Meta m = meta_of(o);
+        all_known = all_known && m.known;
+
+        std::vector<ParamValue> values;
+        if (m.type == "bands") {
+            auto one = [&](double f, double g, double w) {
+                ParamValue v;
+                v.bands = {{f, g, w}};
+                values.push_back(v);
+            };
+            values.push_back(ParamValue{});
+            for (const double g : {m.gain_min, m.gain_max, m.gain_min - 0.01, m.gain_max + 0.01, 0.0, nan, inf})
+                one(1000.0, g, 1.0);
+            for (const double w : {m.bw_min, m.bw_max, m.bw_min - 0.001, m.bw_max + 0.01, nan})
+                one(1000.0, 0.0, w);
+            for (const double f : {1e-3, 0.0, -1.0, 22049.0, 22050.0, 23999.0, 24000.0, 47999.0, 48000.0, nan, inf})
+                one(f, 0.0, 1.0);
+            for (const double count : {m.max_bands, m.max_bands + 1}) {
+                ParamValue v;
+                for (int i = 0; i < static_cast<int>(count); ++i)
+                    v.bands.push_back({50.0 * (i + 1), 0.0, 1.0});
+                values.push_back(v);
+            }
+        } else {
+            const double span = m.max - m.min;
+            const double d = std::max(1e-6 * span, 1e-9);
+            for (const double x : {m.min, m.max, m.min - d, m.max + d, m.min + 0.5 * span, nan, inf, -inf})
+                values.push_back(ParamValue{x, {}});
+            if (m.type == "integer" || m.step > 0)
+                for (const double x : {m.min + 0.5, m.min + 1.0, m.min + 2.0, m.max - 1.0, m.min + 0.5 * m.step})
+                    values.push_back(ParamValue{x, {}});
+            if (m.rate_fraction > 0)
+                for (const double rate : {44100.0, 48000.0, 96000.0})
+                    for (const double x : {m.rate_fraction * rate - 1.0, m.rate_fraction * rate, m.rate_fraction * rate + 1.0})
+                        values.push_back(ParamValue{x, {}});
+        }
+        for (const std::uint32_t rate : {44100U, 48000U, 96000U}) {
+            for (const ParamValue& v : values) {
+                bool server = check_value(id, v).empty();
+                if (server) {
+                    ChainConfig c = base;
+                    set_value(c, id, v);
+                    server = check_config(c, rate).empty();
+                }
+                const bool ref = reference_ok(m, v, rate);
+                ++probes;
+                if (server != ref) {
+                    ++mismatches;
+                    std::cout << "    mismatch " << p.name << " @" << rate << ": server " << server << ", metadata "
+                              << ref << " (value " << (p.type == ParamType::bands ? -1.0 : v.number) << ")\n";
+                }
+            }
+        }
+    }
+    check(emitted_exactly, "step / parity / max_exclusive_rate_fraction emitted exactly for the parameters that "
+                           "declare them; every integer has step 1");
+    check(all_known, "every metadata member is one the reference validator understands");
+    std::cout << "    " << probes << " validation probes at 44.1/48/96 kHz, " << mismatches << " mismatches\n";
+    check(mismatches == 0, "metadata-only reference validator agrees with engine validation on every probe");
+
+    // Cross-parameter constraints are published but engine-only.
+    const json::Value* eq = nullptr;
+    for (const json::Value& o : list->items())
+        if (o.find("id")->as_string() == "equalizer.bands")
+            eq = &o;
+    check(eq != nullptr && num_or(*eq, "max_combined_gain_db", 0) == ciayn::dsp::FirEqualizerConfig::max_combined_gain_db,
+          "equalizer.bands publishes max_combined_gain_db (cross-band limit, engine-enforced)");
+    ChainConfig two = base;
+    two.equalizer.bands = {{1000.0, 24.0, 1.0}, {1000.0, 24.0, 1.0}};
+    check(!check_config(two, 48000).empty(), "combined band gain beyond the published limit: rejected by the engine");
+    // Reverb memory limit: not reached by any single-parameter probe at the
+    // tested rates (room size / pre-delay extremes).
+    bool memory_ok = true;
+    for (const std::uint32_t rate : {44100U, 48000U, 96000U}) {
+        ChainConfig c = base;
+        c.reverb.room_size = info(ParamId::reverb_room_size).max;
+        memory_ok = memory_ok && check_config(c, rate).empty();
+        ChainConfig d2 = base;
+        d2.reverb.pre_delay_ms = info(ParamId::reverb_pre_delay).max;
+        memory_ok = memory_ok && check_config(d2, rate).empty();
+    }
+    check(memory_ok, "reverb memory limit (cross-parameter, engine-only) not reached by single-parameter extremes");
+    check(check_value(ParamId::eq_tap_count, ParamValue{1024.0, {}}) == "equalizer.tap_count must be odd",
+          "even tap count: same message as M15");
+}
+
 void fuzz()
 {
     Rig r;
@@ -266,6 +498,8 @@ int main()
 {
     commands();
     deferred();
+    identity();
+    metadata_matches_validation();
     fuzz();
     return ciayn::test::finish("protocol");
 }

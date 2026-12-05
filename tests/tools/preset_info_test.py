@@ -82,6 +82,25 @@ def main():
     rc2, _, _ = info(tool, "--rate", "12x")
     check(rc == 2 and rc2 == 2, "invalid preset or rate: exit 2")
 
+    # --values (M16): parameter values applied on top of the preset, with the
+    # runtime-control registry's validation.
+    vals = {"limiter.ceiling_db": -6, "surround.width": 0.5,
+            "equalizer.bands": [{"frequency_hz": 1000, "gain_db": 6, "bandwidth_octaves": 1}]}
+    rc, v, _ = info(tool, "--preset", "neutral", "--values", json.dumps(vals))
+    e = v["effects"] if v else {}
+    near = lambda hz: min(e["equalizer"]["response"], key=lambda p: abs(p[0] - hz))[1]
+    check(rc == 0 and v["values_applied"] is True and e["limiter"]["ceiling_db"] == -6
+          and abs(e["limiter"]["ceiling_linear"] - 0.501187) < 1e-5 and e["surround"]["width"] == 0.5
+          and e["equalizer"]["active"] and 5.5 < near(1000) < 6.5,
+          f"--values: ceiling -6 dB, width 0.5, EQ +6 dB at 1 kHz from the real coefficients ({near(1000):.2f} dB)")
+    rc, plain, _ = info(tool, "--preset", "demo")
+    check(rc == 0 and "values_applied" not in plain, "without --values: output unchanged (no values_applied)")
+    bad = [("limiter.ceiling_db", 3), ("equalizer.tap_count", 1024), ("nope", 1), ("surround.width", "x")]
+    rcs = [info(tool, "--values", json.dumps({k: x}))[0] for k, x in bad]
+    rc44, _, err = info(tool, "--rate", "44100", "--values", json.dumps({"reverb.damping_frequency_hz": 20000}))
+    check(rcs == [2, 2, 2, 2] and rc44 == 2 and "damping" in err,
+          "--values: out-of-range, even taps, unknown parameter, wrong type, damping >= 0.45 fs: exit 2")
+
     if FAILURES:
         print(f"\n{len(FAILURES)} preset-info test(s) failed.")
         return 1

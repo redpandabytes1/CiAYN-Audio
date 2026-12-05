@@ -488,6 +488,28 @@ def test_restart_and_preset_info(cr):
         check(rc == 2 and "not found" in err.getvalue(),
               "preset-info with a missing ciayn-preset-info: exit 2 with a clear message")
 
+        # --values is passed through unchanged as one argument (M16).
+        calls = []
+        R = type("R", (), {"returncode": 0, "stdout": "{}", "stderr": ""})
+        saved_run = cr.run
+        saved_env = os.environ.get("CIAYN_PRESET_INFO")
+        os.environ["CIAYN_PRESET_INFO"] = sys.executable   # any executable path
+        try:
+            cr.run = lambda cmd, check=False: (calls.append(cmd), R())[1]
+            vals = '{"limiter.ceiling_db": -3}'
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc = cr.main(["preset-info", "--preset", "demo", "--rate", "44100", "--values", vals])
+                rc2 = cr.main(["preset-info", "--preset", "neutral"])
+        finally:
+            cr.run = saved_run
+            if saved_env is None:
+                os.environ.pop("CIAYN_PRESET_INFO", None)
+            else:
+                os.environ["CIAYN_PRESET_INFO"] = saved_env
+        check(rc == 0 and rc2 == 0 and calls[0][1:] == ["--preset", "demo", "--rate", "44100", "--values", vals]
+              and "--values" not in calls[1],
+              "preset-info --values: passed through as one argument; absent when not given")
+
 
 def test_cli(cr):
     with tempfile.TemporaryDirectory() as tmp:
