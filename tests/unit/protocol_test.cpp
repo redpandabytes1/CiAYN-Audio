@@ -84,6 +84,46 @@ std::string state_of(const json::Value& r)
     return s != nullptr && s->is_string() ? s->as_string() : "";
 }
 
+// M19: readiness R1-R4 in get_status; "processing" only with the latch open.
+void readiness_status()
+{
+    Rig r;
+    auto status = [&r] { return r.call(R"({"v":1,"cmd":"get_status"})"); };
+    auto flag = [](const json::Value& s, const char* k) {
+        const json::Value* v = s.find("result")->find("readiness")->find(k);
+        return v != nullptr && v->is_bool() && v->as_bool();
+    };
+    json::Value s = status();
+    check(state_of(s) == "processing" && !flag(s, "latch_engaged"),
+          "readiness: latch not engaged (manual mode) -> processing as before");
+
+    r.bridge.engage_output_latch();
+    r.block();
+    r.ctl.tick();
+    s = status();
+    check(state_of(s) == "not_ready" && flag(s, "latch_engaged") && flag(s, "r3_prepared") && !flag(s, "r1_capture_linked")
+              && !flag(s, "r4_latch_open"),
+          "readiness: engaged, no routes -> not_ready, R3 only");
+    r.bridge.set_route(true, true);
+    r.block();
+    r.ctl.tick();
+    s = status();
+    check(state_of(s) == "not_ready" && flag(s, "r1_capture_linked") && flag(s, "r2_output_linked")
+              && !flag(s, "r4_latch_open"),
+          "readiness: R1-R3, R4 confirming -> still not_ready");
+    for (int i = 0; i < 3; ++i)
+        r.block();
+    r.ctl.tick();
+    s = status();
+    check(state_of(s) == "processing" && flag(s, "r4_latch_open")
+              && s.find("result")->find("counters")->find("latch_muted")->as_number() >= 2,
+          "readiness: R4 -> processing; muted cycles counted");
+    r.bridge.set_route(true, false);
+    r.block();
+    r.ctl.tick();
+    check(state_of(status()) == "not_ready", "readiness: output route lost -> not_ready");
+}
+
 void commands()
 {
     Rig r;
@@ -672,6 +712,7 @@ void fuzz()
 int main()
 {
     commands();
+    readiness_status();
     deferred();
     identity();
     metadata_matches_validation();

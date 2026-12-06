@@ -107,6 +107,8 @@ set_target_properties(ciayn-audio-gui PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
 )
 
+install(TARGETS ciayn-audio-gui RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+
 if(BUILD_TESTING)
     find_package(Qt6 6.5 REQUIRED COMPONENTS Test)
 
@@ -203,6 +205,16 @@ if(BUILD_TESTING)
             --helper ${PROJECT_SOURCE_DIR}/tests/gui/fake-ciayn-routing
     )
     set_tests_properties(ciayn_gui_qml_startup_test PROPERTIES
+        ENVIRONMENT "QT_QPA_PLATFORM=offscreen;CIAYN_PRESET_INFO=$<TARGET_FILE:ciayn-preset-info>"
+    )
+
+    # M19 routing states, Retry / Stop and the guard / first-start dialogs
+    # through the real UI against a stateful fake helper.
+    add_test(NAME ciayn_gui_qml_states_test
+        COMMAND ciayn-audio-gui --self-test-states
+            --helper ${PROJECT_SOURCE_DIR}/tests/gui/fake-ciayn-routing-m19
+    )
+    set_tests_properties(ciayn_gui_qml_states_test PROPERTIES
         ENVIRONMENT "QT_QPA_PLATFORM=offscreen;CIAYN_PRESET_INFO=$<TARGET_FILE:ciayn-preset-info>"
     )
 

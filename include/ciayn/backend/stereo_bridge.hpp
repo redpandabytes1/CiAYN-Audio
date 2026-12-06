@@ -106,6 +106,17 @@ struct BridgeCounters {
     std::atomic<std::uint64_t> missing_output{0};   // output port without buffer
     std::atomic<std::uint64_t> small_output{0};     // output buffer smaller than the cycle
     std::atomic<std::uint64_t> chunked{0};          // cycles longer than max_frames
+    std::atomic<std::uint64_t> latch_muted{0};      // processed cycles muted by the output latch (M19)
+    std::atomic<std::uint64_t> nonfinite{0};        // processed cycles with NaN/Inf output (muted, M19)
+};
+
+// Snapshot of the output latch (M19), for status reports (main loop).
+struct LatchState {
+    bool engaged{false};        // the latch is in use (smart mode)
+    bool route_capture{false};  // R1, as last reported by set_route()
+    bool route_output{false};   // R2, as last reported by set_route()
+    bool open{false};           // R4: audio passes
+    std::uint32_t generation{0};
 };
 
 // Bridges PipeWire-style port buffers to the planar stereo EffectChain.
@@ -136,6 +147,21 @@ struct BridgeCounters {
 // processed callback, which acquires ready_, raises applied_seq_ to it.
 // So applied_seq_ never covers a command before audio was processed with
 // it: if the graph is suspended, applied_seq_ simply does not move.
+//
+// Output latch (M19, smart mode only; engage_output_latch())
+// ----------------------------------------------------------
+// While engaged, processed audio reaches the outputs only when the latch is
+// open; otherwise the outputs receive zeros (the chain still runs, so its
+// state stays continuous). The main loop reports the routing with
+// set_route(R1 capture linked to the gate monitor, R2 output linked to a
+// real sink); the output is enabled only while both hold. The audio thread
+// opens the latch after latch_confirm_cycles consecutive processed cycles
+// with finite output at the current prepare generation while enabled
+// (R4), and closes it on: a new generation (every successful prepare or
+// reconfiguration, published before ready_), the output being disabled,
+// or any non-finite output sample. The cycles that confirm R4 are muted.
+// The latch state is written only by the audio thread (atomics, relaxed /
+// release); the main loop only reads it. No allocation, lock or I/O.
 //
 // All four operations on ready/in_flight in the stop path are sequentially
 // consistent, so they have a single total order S. A callback that read
@@ -271,6 +297,40 @@ public:
 
     [[nodiscard]] const BridgeCounters& counters() const noexcept { return counters_; }
 
+    // ---- output latch (M19) -------------------------------------------------
+
+    static constexpr std::uint32_t latch_confirm_cycles = 2;
+
+    // Engages the latch (before audio starts; it cannot be disengaged).
+    void engage_output_latch() noexcept { latch_engaged_.store(true, std::memory_order_release); }
+
+    // Main loop: R1 (capture linked to the gate monitor) and R2 (output
+    // linked to a real sink). The output is enabled only while both hold.
+    void set_route(bool capture_linked, bool output_linked) noexcept
+    {
+        route_capture_.store(capture_linked, std::memory_order_relaxed);
+        route_output_.store(output_linked, std::memory_order_relaxed);
+        output_enabled_.store(capture_linked && output_linked, std::memory_order_release);
+    }
+
+    [[nodiscard]] LatchState latch_state() const noexcept
+    {
+        return {latch_engaged_.load(std::memory_order_acquire), route_capture_.load(std::memory_order_relaxed),
+                route_output_.load(std::memory_order_relaxed), latch_open_.load(std::memory_order_acquire),
+                generation_.load(std::memory_order_relaxed)};
+    }
+
+    // R3: prepared at the rate the graph runs at.
+    [[nodiscard]] bool prepared_for_graph() const noexcept
+    {
+        return is_ready() && prepared_rate_ != 0 && prepared_rate_ == observed_rate();
+    }
+
+    // Test hook: the next `n` processed cycles produce a NaN output sample
+    // (exercises the non-finite path; wired to CIAYN_TEST_FAULT only in
+    // CIAYN_TEST_HOOKS builds of the engine).
+    void inject_nonfinite_output(std::uint32_t n) noexcept { injected_nonfinite_.store(n, std::memory_order_relaxed); }
+
     // RAII marker of an in-flight callback. Used by process(); public so
     // tests can deterministically simulate a callback that is running.
     class CallbackScope {
@@ -303,6 +363,10 @@ private:
     // Control thread, quiescent: pops everything; returns the last seq.
     std::uint64_t discard_commands() noexcept;
     bool prepare_chain(std::uint32_t rate);
+    // Audio thread, after a processed cycle: applies the output latch.
+    void apply_latch(PortBuffer out_left, PortBuffer out_right, std::uint32_t n) noexcept;
+    // Main loop: a new prepare generation (before ready_ is set).
+    void next_generation() noexcept { generation_.fetch_add(1, std::memory_order_release); }
 
     dsp::EffectChain chain_;
     std::vector<float> scratch_left_;
@@ -326,6 +390,17 @@ private:
     bool stopped_{false};
 
     BridgeCounters counters_;
+
+    // Output latch (M19).
+    std::atomic<bool> latch_engaged_{false};
+    std::atomic<bool> output_enabled_{false};       // main loop: R1 && R2
+    std::atomic<bool> route_capture_{false};
+    std::atomic<bool> route_output_{false};
+    std::atomic<std::uint32_t> generation_{0};      // main loop: bumped by every prepare
+    std::atomic<bool> latch_open_{false};           // audio thread only
+    std::atomic<std::uint32_t> injected_nonfinite_{0};
+    std::uint32_t latch_generation_{0};             // audio thread only
+    std::uint32_t latch_confirmed_{0};              // audio thread only
 };
 
 } // namespace ciayn::backend

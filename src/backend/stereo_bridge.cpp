@@ -182,6 +182,7 @@ CallbackStatus StereoBridge::process(PortBuffer in_left, PortBuffer in_right,
     if (status != CallbackStatus::processed) {
         relaxed_increment(status == CallbackStatus::not_ready ? counters_.not_ready
                                                               : counters_.rate_mismatch);
+        latch_confirmed_ = 0;   // R4 needs consecutive processed cycles
         zero(out_left.data, std::min(n, out_left.frames));
         zero(out_right.data, std::min(n, out_right.frames));
         return status;
@@ -197,6 +198,8 @@ CallbackStatus StereoBridge::process(PortBuffer in_left, PortBuffer in_right,
     const std::uint64_t confirmed = std::max({applied, prepared_through, last});
 
     process_frames(in_left, in_right, out_left, out_right, n, rate);
+    if (latch_engaged_.load(std::memory_order_relaxed))
+        apply_latch(out_left, out_right, n);
 
     if (confirmed != applied)
         applied_seq_.store(confirmed, std::memory_order_release);
@@ -279,6 +282,7 @@ ReconfigureResult StereoBridge::reconfigure(const std::function<void()>& restore
     static_cast<void>(discard_commands());
     if (prepare_chain(rate)) {
         prepared_through_seq_ = accepted_seq_;
+        next_generation();
         ready_.store(true, std::memory_order_release);
         return ReconfigureResult::prepared;
     }
@@ -286,6 +290,7 @@ ReconfigureResult StereoBridge::reconfigure(const std::function<void()>& restore
         restore();
     if (prepare_chain(rate)) {
         prepared_through_seq_ = accepted_seq_;
+        next_generation();
         ready_.store(true, std::memory_order_release);
         return ReconfigureResult::restored;
     }
@@ -386,8 +391,64 @@ ServiceResult StereoBridge::service()
     prepared_rate_ = rate;
     failed_rate_ = 0;
     prepared_through_seq_ = accepted_seq_;
+    next_generation();
     ready_.store(true, std::memory_order_release);
     return ServiceResult::prepared;
+}
+
+namespace {
+
+bool all_finite(PortBuffer out, std::uint32_t n) noexcept
+{
+    if (out.data == nullptr || out.frames < n)
+        return true;   // nothing of the chain's output reaches this port (zeros)
+    for (std::uint32_t i = 0; i < n; ++i) {
+        if (!std::isfinite(out.data[i]))
+            return false;
+    }
+    return true;
+}
+
+} // namespace
+
+void StereoBridge::apply_latch(PortBuffer out_left, PortBuffer out_right, std::uint32_t n) noexcept
+{
+    if (std::uint32_t k = injected_nonfinite_.load(std::memory_order_relaxed);
+        k > 0 && out_left.data != nullptr && out_left.frames >= n) {
+        out_left.data[0] = std::numeric_limits<float>::quiet_NaN();
+        injected_nonfinite_.store(k - 1, std::memory_order_relaxed);
+    }
+
+    const std::uint32_t generation = generation_.load(std::memory_order_acquire);
+    const bool enabled = output_enabled_.load(std::memory_order_acquire);
+    const bool finite = all_finite(out_left, n) && all_finite(out_right, n);
+    bool open = latch_open_.load(std::memory_order_relaxed);
+
+    if (generation != latch_generation_) {   // re-prepared: confirm again
+        latch_generation_ = generation;
+        open = false;
+        latch_confirmed_ = 0;
+    }
+    if (!finite) {
+        relaxed_increment(counters_.nonfinite);
+        open = false;
+        latch_confirmed_ = 0;
+    } else if (!enabled) {
+        open = false;
+        latch_confirmed_ = 0;
+    } else if (!open) {
+        if (latch_confirmed_ >= latch_confirm_cycles)
+            open = true;          // R4: confirmed by the previous cycles
+        else
+            ++latch_confirmed_;   // a confirming cycle, still muted
+    }
+    latch_open_.store(open, std::memory_order_release);
+
+    if (!open) {
+        relaxed_increment(counters_.latch_muted);
+        zero(out_left.data, std::min(n, out_left.frames));
+        zero(out_right.data, std::min(n, out_right.frames));
+    }
 }
 
 bool StereoBridge::stop() noexcept

@@ -1,82 +1,109 @@
-# CiAYN Audio - System-Wide Audio Routing (v1)
+# CiAYN Audio - System-Wide Audio Routing (v2, fail-closed, M19)
 
 ## Purpose
 
-CiAYN can be enabled as an **opt-in, system-wide** enhancement filter.
-Ordinary application playback then passes through the five-effect
-`EffectChain` automatically, on its way to whichever physical output the
-user has selected.
+CiAYN Audio processes every application that plays without a fixed output
+device, system-wide, through the WirePlumber smart-filter mechanism. The
+default output device stays your choice: CiAYN follows it and never changes
+it.
 
-- CiAYN **never becomes the default output device.**
-- When it stops, crashes or is disabled, applications return to direct
-  routing on their own.
+Milestone 19 makes routing **fail-closed**. While routing is turned on, an
+application is either processed by CiAYN or silent. It is never played around
+CiAYN unprocessed, unless you choose that explicitly ("Bypass" or "Stop
+routing").
 
-Verified on Fedora 45, PipeWire 1.6.12 and WirePlumber 0.5.19.
+Milestones 13–18 were fail-open. When CiAYN's nodes were absent (not started
+yet, crashed, restarting) WirePlumber linked applications straight to the
+output. M19 also found a WirePlumber startup race that defeats a gate by
+itself; see *Gate guard* below.
 
-## Architecture decision
+## Known limitations (read first)
 
-| Option | Result |
-|---|---|
-| **A. WirePlumber smart filter, implemented natively in `ciayn-audio --smart`** | **Selected** |
-| A′. `module-filter-chain` hosting CiAYN as a LADSPA plugin | Rejected: needs a plugin ABI wrapper, and gives up the M12 bridge (quiescence, counters, rate handling) |
-| A″. The M12 `pw_filter` between two loopback modules | Rejected: extra nodes, copies and buffering |
-| B. Virtual sink (null sink / loopback) made the default device | Rejected: changes the user's default, and leaves applications routed into a dead or silent sink when CiAYN fails |
-| C. CiAYN's own graph-link manager | Rejected: fights WirePlumber's policy and duplicates it |
+- **Links made by hand bypass CiAYN.** `pw-link`, qpwgraph, Helvum, or any
+  tool that creates PipeWire links directly can connect an application to an
+  output around CiAYN. Such links do not go through WirePlumber's
+  `select-target` policy, so the gate guard never sees them. CiAYN neither
+  removes nor reports them. Moving a stream with `pactl move-sink-input` or a
+  sound-settings panel goes through WirePlumber and *is* covered.
+- **Removing CiAYN's WirePlumber drop-in behind its back.** If you delete
+  `wireplumber.service.d/50-ciayn-gate-guard.conf` by hand while routing is
+  on and then restart WirePlumber, WirePlumber runs without the guard. Status
+  reports `guard-lost` (detected within one poll, about 20 ms in the tests)
+  and the engine is not reported as processing, but links made by that
+  unguarded WirePlumber are not prevented.
+- **WirePlumber version.** The guard depends on WirePlumber internals and is
+  tested with **0.5.19** only. With any other version `enable` refuses to
+  turn routing on. If WirePlumber is upgraded while routing is on, the
+  guard's self-check fails and audio stays muted (fail-closed) until you run
+  `ciayn-routing disable` or install a CiAYN release tested with the new
+  version. `ciayn-doctor` reports the version.
+- **Explicit-target streams are held while CiAYN is on.** An application set
+  to play to one specific other output is held silent and listed, see
+  *Explicit targets*.
+- **Every enable restarts WirePlumber once.** Applications are muted for a
+  moment; WirePlumber-owned devices are recreated, so Bluetooth audio devices
+  may reconnect. WirePlumber 0.5.19 cannot load the guard at runtime.
+- **A broken guard or gate silences all audio** while routing is on,
+  including streams that would not pass through CiAYN. This is fail-closed
+  by design; `ciayn-routing disable` (or "Stop routing") recovers.
+- **Only the user-level session is covered.** Nothing is installed
+  system-wide, and only the user's own WirePlumber is guarded.
 
-**Why the smart filter.** WirePlumber 0.5 already provides each property
-we need, and we verified each one in its installed scripts
-(`/usr/share/wireplumber/scripts/lib/filter-utils.lua`,
-`linking/find-filter-target.lua`, `linking/get-filter-from-target.lua`,
-`default-nodes/find-best-default-node.lua`):
-
-- **Insertion:** streams without an explicit target are linked into the
-  filter.
-- **Following the output:** the filter's output follows the default sink
-  (`linking.follow-default-target`, on by default).
-- **Not the default:** a smart filter is never chosen as the default node.
-- **No feedback:** the filter's own stream is excluded from filter
-  redirection.
-- **Runtime control:** `filter.smart.*` can be overridden at runtime in
-  the `filters` metadata.
-- **Fail-safe:** when the filter nodes disappear, a rescan links streams
-  directly to the sink again.
-
-Smart filters are active by default in 0.5.19. **No WirePlumber or
-PipeWire configuration is needed or installed.**
-
-**Why the M12 node could not be reused.** WirePlumber recognises a smart
-filter only as a *pair* of nodes sharing `node.link-group`: a main node
-with `media.class = Audio/Sink`, and a stream node with
-`media.class = Stream/Output/Audio`. The M12 `pw_filter` is a single node,
-has no `media.class` and no link group, so it is invisible to this logic.
-The M12 mode is kept unchanged for manual routing and diagnostics
-(`ciayn-audio` without `--smart`; see
-[pipewire-backend.md](pipewire-backend.md)).
-
-## Smart filter topology
+## Topology
 
 ```
- application stream ──► ciayn-audio-sink ┄┄ EffectChain ┄┄► ciayn-audio-output ──► default sink
- (no explicit target)   main node                           stream node            (speakers,
-                        Audio/Sink                          Stream/Output/Audio     headphones,
-                        capture pw_stream                   playback pw_stream      Bluetooth …)
-                        └──────────── node.link-group = node.group = ciayn-audio ───────────┘
+ applications (no fixed output)
+        │  linked only into the gate while routing is on
+        ▼
+ ┌────────────────────────────┐      lingering null sink, owned by PipeWire:
+ │ ciayn-audio-sink  (gate)   │      outlives the engine; filter.smart,
+ │ Audio/Sink, ciayn.gate=1   │      node.link-group = ciayn-audio,
+ └─────────────┬──────────────┘      ciayn.gate.instance = <32 hex>
+               │ monitor ports
+               ▼
+ ┌────────────────────────────┐
+ │ ciayn-audio-capture        │  Stream/Input/Audio, target = the gate,
+ │   ciayn-audio --smart      │  stream.capture.sink, node.dont-fallback,
+ │   EffectChain + latch      │  node.passive, no link group
+ │ ciayn-audio-output         │  Stream/Output/Audio, link group ciayn-audio
+ └─────────────┬──────────────┘
+               ▼
+        the default output (your choice; CiAYN never changes it)
 ```
 
-| Property | `ciayn-audio-sink` (main) | `ciayn-audio-output` (stream) |
-|---|---|---|
-| `media.class` | `Audio/Sink` | `Stream/Output/Audio` |
-| `node.description` | `CiAYN Audio Enhancer` | `CiAYN Audio Enhancer Output` |
-| `node.link-group`, `node.group` | `ciayn-audio` | `ciayn-audio` |
-| `filter.smart`, `filter.smart.name` | `true`, `ciayn-audio` | `true`, `ciayn-audio` |
-| `filter.smart.target` | unset: follow the default output (tests: `--smart-target`) | same |
-| format | F32 planar, FL/FR, graph rate; `resample.disable = true` | same; channel mixing allowed (no `stream.dont-remix`), see below |
-| other | `node.virtual = true`, `state.restore-target = false` | `node.passive = true`, `state.restore-target = false`, `state.restore-props = false` |
+- **The gate** is created by `ciayn-audio --gate ensure` with
+  `object.linger=true`, so PipeWire, not CiAYN, owns it. If the engine
+  stops, crashes or restarts, the gate stays, so applications stay linked to
+  a sink nobody reads and are **silent**. `--gate ensure` runs under a lock
+  (`$XDG_RUNTIME_DIR/ciayn-audio-gate.lock`). It keeps exactly one valid
+  gate (the oldest one with the requested target) and removes the others.
+  `--gate remove` and `--gate status` (JSON) complete it. The engine also
+  runs `ensure` at start, so it is idempotent with or without units.
+- **Gate start after a PipeWire (re)start.** systemd starts the gate unit as
+  soon as PipeWire's process has started, which can be before its socket
+  accepts connections (a restart without socket activation). `ensure`
+  therefore retries the *connection* with a bounded backoff (50 ms doubling
+  to 1 s, at most ~10 s, about 14 attempts), logging each retry, and holds
+  no lock and changes nothing meanwhile. Only "PipeWire not reachable" is
+  retried; libpipewire reports every socket-level failure as `EHOSTDOWN`,
+  plus a disconnect before any change. Everything else fails at once and is
+  never hidden: a server that accepts but does not answer within 5 s, any
+  error after a create or remove was sent, the lock, and the final
+  verification. When the budget is spent, the unit fails with
+  `PipeWire not available after N attempts in X s`. Fail-closed is
+  unchanged: the unit succeeds only after the gate is verified, and the
+  WirePlumber drop-in and the engine have `Requires=`/`After=` on it, so
+  nothing is routed before that. `TimeoutStartSec=40` covers the budget,
+  the lock and the answers.
+- **The engine** (`ciayn-audio --smart`) captures the gate's monitor and
+  plays to the default output. Its output stream is in the gate's link
+  group, so WirePlumber treats gate and engine as one smart filter.
 
-- **`node.passive`:** an idle CiAYN output doesn't keep the device awake.
-- **`state.restore-*`:** WirePlumber can never pin CiAYN's output to a
-  remembered device or volume. It always follows the default output at
-  unity gain.
+Because the engine creates the gate, starting `ciayn-audio --smart` by hand
+on a session leaves a gate behind after it exits. Applications are then
+silent although routing is "off". `ciayn-routing status` reports this as
+`failed` (step `gate`), and `ciayn-routing disable` (or "Stop routing")
+removes it.
 
 ### Processing and scheduling (same scheme as PipeWire's `module-loopback`)
 
@@ -91,7 +118,7 @@ The M12 mode is kept unchanged for manual routing and diagnostics
 2. The playback `process()` dequeues the newest capture buffer (planar
    `datas[0]` = FL, `datas[1]` = FR, valid samples from the chunk) and a
    playback buffer (capacity from `maxsize`).
-3. It calls the **unchanged M12 `StereoBridge::process()`**: one copy in
+3. It calls the M12 `StereoBridge::process()`: one copy in
    to out, then the EffectChain in place, plus the missing-buffer,
    capacity, chunking and rate rules.
 4. The cycle length and rate come from `SPA_IO_Position`.
@@ -133,395 +160,337 @@ A comparison with `pw-loopback` and PipeWire 1.6.0's `module-loopback.c`
 identified the missing flag and connect order. After the fix, the output
 is bit-exact.
 
-## Routing behaviour
 
-**Which streams are processed.** Streams with **no explicit target** are
-processed: the normal case, where the application plays "to the default
-output".
+M19 adds the **output latch** behind `process_frames` (see *Readiness*).
+Nothing else in the real-time path changed.
 
-Streams the user has **pinned to a specific device** (e.g. moved in
-pavucontrol or GNOME settings to "Speakers") are not redirected through
-CiAYN. This is WirePlumber's smart-filter semantics for a targetless
-filter, and it lets users exclude an application deliberately.
+## Gate guard (WirePlumber hook)
 
-**Following the selected output.**
-- When the default output changes, WirePlumber moves CiAYN's output
-  stream to the new device. Applications stay connected to CiAYN.
-- The adapter on CiAYN's output converts its FL/FR to the device's
-  channel layout with PipeWire's channel mixer. Measured with temporary
-  test sinks:
-  - **stereo:** identity, bit-exact;
-  - **mono:** 0.5·L + 0.5·R;
-  - **5.1:** processed L/R unchanged on FL/FR, with FC, LFE, RL and RR
-    silent (no upmix with the default PipeWire settings).
-- The first version set `stream.dont-remix = true`. A mono device then
-  received **only the left channel**, so that property was removed.
-- An application playing more than two channels is mixed down to stereo
-  at `ciayn-audio-sink`, because CiAYN processes stereo.
-- On the built-in card, plugging in headphones is a port switch on the
-  same ALSA sink, so routing doesn't change.
+**Why it is needed.** WirePlumber 0.5.19 handles every stream that exists
+when it starts *immediately* (`linking/linkable-added-immediate`), before
+its filter list has been filled. Measured in step 0 of M19: in 25 of 25
+WirePlumber restarts, pre-existing streams were linked **directly to the
+device** for a few milliseconds before being moved into the gate, with raw
+audio in 9 of 25, *although the gate already existed*. Ordering systemd
+units cannot close that window; a hook in WirePlumber's own policy can.
 
-**Device disconnection and reconnection.**
-- When the selected output disappears, WirePlumber chooses the next-best
-  default and CiAYN follows.
-- When it returns and is the configured default again, CiAYN follows
-  back.
+**What it is.** It consists of two user-level files, installed only on
+request (`ciayn-routing guard install`, or the GUI's prompt). Nothing under
+`/usr/share` is touched, and the stock `main` profile is not changed.
+- `~/.local/share/wireplumber/scripts/ciayn/gate-guard.lua`
+- `~/.config/wireplumber/wireplumber.conf.d/90-ciayn-gate-guard.conf`,
+  which defines the component and a profile
+  `ciayn-guarded = { inherits = [ main ], hooks.ciayn.gate-guard = required }`.
 
-**No doubled playback, no feedback.**
-- WirePlumber links each stream to exactly one target: the filter, or the
-  device when CiAYN is absent or bypassed.
-- The filter's own stream is never redirected into a filter.
-- `ciayn-routing status` checks the live graph for duplicate paths,
-  feedback links, multiple outputs and CiAYN-as-default. It only detects
-  *direct* CiAYN → CiAYN links; longer loops through other tools (e.g. a
-  user-made loopback from a monitor) aren't analysed.
-- Only one CiAYN instance can run: the lock in `ciayn-audio --smart`,
-  plus the refusal in `ciayn-routing enable` described below.
+While routing is off, WirePlumber runs the stock profile and the guard is
+not loaded. Even if it were loaded, it would be inert without its start
+token.
 
-### Warning: "CiAYN Audio Enhancer" selected as the default output
+**Arming.** While routing is on, CiAYN's drop-in
+`wireplumber.service.d/50-ciayn-gate-guard.conf` does three things:
+- starts WirePlumber with `-p ciayn-guarded`;
+- passes `CIAYN_GATE_GUARD=1` and a fresh `CIAYN_GATE_GUARD_NONCE`;
+- adds `Requires=`/`After=` on the gate unit.
 
-CiAYN's sink is visible in sound settings (GNOME, pavucontrol) like any
-output. WirePlumber never *chooses* a smart filter as the default, but it
-honours an explicit **user** selection (`default.configured.audio.sink`).
-If the user picks "CiAYN Audio Enhancer":
-- CiAYN's output follows the default, i.e. itself.
-- WirePlumber refuses to link a node into its own link group, so
-  **audio is silent while CiAYN runs**.
-- WirePlumber persists the choice.
+The hook is armed from the moment it loads. It creates its own `ciayn-guard`
+metadata, owned by WirePlumber, and publishes three keys:
+- `state = armed`;
+- `active = "<nonce> <version>"`, the activation echo;
+- `held`, the streams it currently holds.
 
-Neither `ciayn-audio` nor `ciayn-routing` ever changes the default, so
-they don't "fix" this automatically. Instead:
-- `ciayn-routing status` reports it as a problem and prints a **WARNING**
-  with recovery commands naming the real outputs;
-- `ciayn-routing enable` prints the same warning;
-- stopping CiAYN restores sound (WirePlumber falls back to a real
-  device).
+`ciayn-routing` considers the guard **effective** only if all of these hold:
+- `state` is `armed`;
+- the nonce matches the drop-in;
+- the metadata's owner process is the current `wireplumber.service` MainPID.
 
-Recovery:
+**Three `select-target` hooks.** Each acts on playback streams outside the
+`ciayn-audio` link group; capture streams and the engine are exempt.
 
-```sh
-wpctl status                                    # find your real output's id
-wpctl set-default <id>                          # select it again
-# or forget the selection and let WirePlumber choose the best output:
-pw-metadata 0 -d default.configured.audio.sink
+| Hook | Position | While armed |
+|---|---|---|
+| `hold` | before `find-defined-target` | gate not registered as a smart filter yet: stop the event (the stream stays unlinked) |
+| `confine` | after `get-filter-from-target`, before `prepare-link` | the resolved target is not the gate: remove any existing direct link and hold the stream (see *Explicit targets*) |
+| `veto` | after `prepare-link`, before `link-target` | second layer: clear any target that is not the gate |
+
+The hooks only ever block or unlink; they never re-route. On load, the
+script checks that the `filter-utils` functions it relies on exist. It is
+`required` in the profile, so a failed load stops the guarded WirePlumber:
+nothing links, which is fail-closed.
+
+**Disarm.** On an explicit disable, CiAYN writes `disarm=1` to `ciayn-guard`.
+The hook then passes everything through at once, so a running guarded
+WirePlumber does not need a restart. It returns to the stock profile at its
+next start, because the drop-in is gone.
+
+**Compatibility check** (`ciayn-routing guard check`, step E0 of enable). It
+refuses when any of these holds:
+- WirePlumber is not 0.5.19;
+- the guard files are missing or modified;
+- another user drop-in overrides WirePlumber's `ExecStart`;
+- a user fragment defines its own `ciayn-guarded` profile.
+
+The check only reads the user's own WirePlumber configuration.
+
+## Explicit targets
+
+While routing is on (armed, gate registered, not bypassed), a playback
+stream may be linked **only to the gate**. A stream whose requested target
+is another output is **held silent**. This covers ALSA and Bluetooth
+devices, null, loopback and filter-chain sinks, and the AirPlay/RAOP sink.
+- Its requested target is never replaced, and any direct link it already
+  had is removed.
+- It is listed in status (`held_streams`) and in the GUI: "N streams held
+  silent: they target …".
+
+A held stream plays again in any of these cases:
+- it is moved to the default output (or to no specific output);
+- you bypass CiAYN;
+- you stop routing.
+
+A requested target that **is** the gate's destination (the current default
+output) is resolved to the gate. Such a stream is processed and still ends
+up on the device it asked for. This is the common case of PulseAudio clients
+that remember the default device. If the default output changes, streams
+that requested the old default are held.
+
+## Safety states
+
+`ciayn-routing status --json` reports `safety`:
+
+| safety | meaning | audio |
+|---|---|---|
+| `off` | routing off | direct, unprocessed (your choice) |
+| `arming` | enable in progress (E1–E3) | muted |
+| `starting` | engine not ready yet (readiness R1–R4 not met) | muted |
+| `ready-idle` | ready, nothing playing | (nothing to play) |
+| `processing` | guard effective, engine latch open | **processed** |
+| `bypassed` | explicit bypass | direct, unprocessed (your choice) |
+| `failed` | a step or the engine failed (`failure {step, detail}`) | muted |
+| `guard-lost` | the guard is not effective in the running WirePlumber | muted |
+| `stopping` | an explicit disable in progress | muted, then direct |
+| `unavailable` | PipeWire is not reachable | — |
+
+`processing` requires all of these:
+- the guard is effective;
+- there is exactly one gate;
+- the engine's control socket reports `processing` with
+  `readiness.r4_latch_open`.
+
+Held streams never change `processing`.
+
+## Readiness and the output latch
+
+The engine evaluates readiness on its main loop from its own registry view:
+- **R1**: the capture stream is linked from the gate;
+- **R2**: the output is linked to a real `Audio/Sink`, not the gate;
+- **R3**: the bridge is prepared for the graph's rate;
+- **R4**: the **output latch** is open.
+
+The latch is RT-safe (atomics only) and sits after `process_frames`. It
+outputs zeros until K = 2 consecutive processed, finite cycles at the
+current preparation *generation* have been confirmed. It closes again in
+three cases:
+- a re-prepare (rate change) starts a new generation;
+- a non-finite sample appears (counter `nonfinite`);
+- the main loop clears R1 or R2.
+
+Muted cycles are counted in `latch_muted`. `get_status` reports
+`readiness {latch_engaged, r1_capture_linked, r2_output_linked, r3_prepared,
+r4_latch_open, generation}`, and its `state` is `not_ready` while the latch
+is engaged and closed (see `runtime-control.md`).
+
+**systemd notification.** The engine unit is `Type=notify`. The engine:
+- sends `READY=1` once R1 ∧ R2 ∧ (R3 or no audio yet) hold;
+- sends `STATUS=` lines on changes;
+- sends `WATCHDOG=1` every `WatchdogSec/4` from the main loop (a stopped or
+  hung engine is killed and restarted);
+- sends `STOPPING=1` on shutdown.
+
+It speaks the plain datagram protocol and does not link libsystemd.
+
+## systemd units
+
+`ciayn-routing enable` writes the units below. Session mode puts them in
+`$XDG_RUNTIME_DIR/systemd/user` (gone at logout). Persistent mode
+(`--persistent`) puts them in `~/.config/systemd/user` and enables them.
+
+| Unit | Role |
+|---|---|
+| `ciayn-gate.service` | oneshot `ciayn-audio --gate ensure` (bounded connection retry, see above), `RemainAfterExit`, `TimeoutStartSec=40`; `BindsTo`/`After=pipewire.service`, `Before=wireplumber.service`; start limit 10 per 60 s; `OnFailure` notifier |
+| `ciayn-audio.service` | the engine: `Type=notify`, `WatchdogSec=3`, `Requires`/`After` gate and WirePlumber, `PartOf=pipewire.service`, `Restart=always`, `RestartSec=1`, start limit 8 per 120 s, `RestartPreventExitStatus=3`, `TimeoutStartSec=30`, `OnFailure` notifier; after E4 it is wanted by `pipewire.service` (`--runtime` in session mode) so it returns after a PipeWire restart |
+| `ciayn-audio-failed@.service` | the notifier: `notify-send` (critical: "audio muted"), else `logger` |
+| `wireplumber.service.d/50-ciayn-gate-guard.conf` | the guarded profile, token and nonce; `Requires`/`After` the gate |
+
+An isolated engine crash mutes audio for about 1.5 s; a hung engine
+(`SIGSTOP`) for about 4.5 s, through the watchdog.
+
+### Crash-loop limit and recovery
+
+The engine unit allows **8 starts per 120 s** (`StartLimitIntervalSec=120`,
+`StartLimitBurst=8`). This is intentional fail-closed protection: an engine
+that keeps crashing is stopped instead of being restarted forever, and it is
+not raised to make stress tests pass.
+
+- **What counts.** Every engine start counts, including those caused by
+  PipeWire. A PipeWire restart or crash costs the engine up to **two** starts:
+  the engine exits with status 1 when it loses the server (`Restart=always`),
+  and it is restarted with PipeWire (`PartOf=`). So more than about **4
+  PipeWire restarts within 2 minutes** reach the limit, even if the engine
+  itself is healthy.
+- **What happens.** Routing becomes `failed`. Applications stay in the gate
+  and are **muted**: they are never routed unprocessed. A critical desktop
+  notification is shown, and `ciayn-routing status` shows `safety: failed`
+  with `failure.step = engine` (`start-limit-hit`).
+- **Measured** (`routing_safety.py` R5, private stack, persistent mode):
+  20 PipeWire restarts about 3.5 s apart ended in `failed` after about 8,
+  with 0 unprocessed blocks. The same 20 restarts 30 s apart
+  (`RS_R5_GAP=30`) all recovered, each within 0.5 s.
+
+**Recovery:**
+
+1. Let PipeWire settle: no more restarts, `systemctl --user status
+   pipewire.service` active.
+2. Press **Retry** in the GUI, or run `ciayn-routing retry`. This resets the
+   failed gate, engine and WirePlumber units (`reset-failed`) and re-arms
+   routing through the same verified steps (gate, guard, engine readiness);
+   audio stays muted until the engine is ready.
+3. Or run `ciayn-routing disable` to turn CiAYN off and return to normal,
+   unprocessed audio.
+4. Check the result with `ciayn-routing status` or `ciayn-doctor`.
+
+The gate unit has its own start limit (10 per 60 s) and a bounded connection
+retry for a PipeWire that is not ready yet (see the gate above).
+
+## Turning routing on and off
+
+**Enable (E0–E4).** Each step is verified before the next. Any failure from
+E2 on leaves applications **muted**, and the state becomes `failed` with the
+step.
+
+| Step | Action | On failure |
+|---|---|---|
+| E0 | `guard check` (and the guard is installed) | refused, nothing changed (`off`) |
+| E1 | write the gate and engine units and the drop-in with a fresh nonce; `daemon-reload`; verify `ExecStart` and `Environment` | units removed, still `off` |
+| E2 | one controlled `systemctl --user restart wireplumber.service`: the stock WirePlumber stops (its links go, so silence), the gate unit creates the gate while no WirePlumber runs, the guarded WirePlumber starts | `failed` (gate / guard activation), muted |
+| E3 | exactly one valid gate; `ciayn-guard` armed with the matching nonce and owner PID; no stream linked anywhere but the gate | `failed`, muted |
+| E4 | start the engine (`Type=notify`, up to 30 s) and enable it for PipeWire restarts | engine stopped, `failed`, muted |
+
+From the start of E2 until you disable routing, no application is linked to
+anything but the gate. Audio before E2 is the explicit `off` state.
+
+**Disable.** The steps run in this order:
+1. record `stopping`;
+2. stop the engine (silence);
+3. `disarm=1`, so applications are routed directly at once;
+4. remove the WirePlumber drop-in and `daemon-reload`, so WirePlumber no
+   longer requires the gate unit;
+5. stop the gate unit and remove the gate;
+6. remove the units and the state; `daemon-reload`.
+
+A guarded WirePlumber that confirmed disarming keeps running (same process,
+no second dropout). One that is not running, for example after a failure, is
+started with the stock profile. One that did not confirm disarming is
+restarted with the stock profile; it would otherwise hold every stream.
+
+Step 4 must come before step 5. The drop-in's `Requires=` on the gate unit
+would otherwise make systemd stop WirePlumber together with the gate unit.
+Until the M19 follow-up, every disable restarted WirePlumber that way. The
+ported M14 GUI live test found this. FakeWorld now models the stop
+propagation, and `routing_safety` R1 checks that WirePlumber keeps its PID
+across disable.
+
+**Retry** resets the units' failure state and runs E1–E4 again, with the
+same mode and preset and a fresh nonce.
+
+**Restart** (`restart --preset P`) restarts the engine only. Applications
+are muted meanwhile, never unprocessed.
+
+**Bypass** (`bypass on|off`) is the explicit choice to play unprocessed
+while the engine keeps running. It uses the `filters` metadata;
+`filter.smart.disabled` on the gate.
+
+## `tools/ciayn-routing`
+
+```
+ciayn-routing status [--json]
+ciayn-routing guard check|install [--replace]|uninstall|status [--json]
+ciayn-routing enable [--persistent] [--preset P] [--preset-dir DIR]
+ciayn-routing retry | disable | restart [--preset P] | bypass on|off
+ciayn-routing preset-info [--preset P] [--rate HZ] [--values JSON]
 ```
 
-**Channel mapping.** Application FL/FR map to `ciayn-audio-sink`
-playback FL/FR, then to EffectChain L/R, then to `ciayn-audio-output`
-FL/FR. This was verified bit-exactly per channel (see Validation).
-
-## Fail-safe behaviour
-
-| Event | What happens | Measured |
-|---|---|---|
-| `ciayn-routing disable` / clean stop (SIGINT, SIGTERM) | Nodes removed; WirePlumber links streams directly to the current output | ~84–92 ms to relink |
-| Crash (SIGKILL) | Same: the nodes vanish with the process | ~87–93 ms |
-| `bypass on` | CiAYN keeps running, unlinked; streams go directly to the output | ~22–30 ms |
-| Restart after stop or crash | Already-playing streams are moved back into CiAYN | ~18–29 ms |
-| Service process crashes (transient unit, live-tested) | Direct routing at once; systemd `Restart=on-failure` restarts it after 2 s, and streams go back through CiAYN | direct in ~63–69 ms, through CiAYN again ~2.1–2.2 s after the crash |
-| PipeWire server lost (live-tested on a private daemon) | `ciayn-audio` exits with status 1 (not a zombie), so `Restart=on-failure` applies | exit ~1 ms after the server died |
-| Selected output removed (targeted test) | Output stream unlinked; same process and nodes stay alive and relink when it returns | relink ~16–19 ms |
-| Second instance | Refused: `ciayn-audio --smart` exits 3; `enable` refuses | — |
-
-**Bypass metadata never goes stale.** PipeWire removes `filters`
-metadata entries together with their node. This was verified live: a
-bypass set before stop or crash is gone afterwards. `ciayn-routing
-disable` also clears an entry left for the old node id, *after*
-stopping. Clearing it before would briefly re-route applications
-through CiAYN.
-
-No silent dead sink is ever left behind. CiAYN's sink exists only while
-its process runs, and it is never the default. The physical default is
-never changed by CiAYN or by `ciayn-routing`.
-
-## User control: `tools/ciayn-routing`
-
-A stdlib-only Python script.
-
-| Command | Effect |
-|---|---|
-| `ciayn-routing status [--json]` | Routing on/off/bypassed, service state, default output, which streams go through CiAYN and where its output goes, graph health check (exit 1 on problems) |
-| `ciayn-routing enable [--preset P] [--preset-dir DIR]` | Starts routing until disabled or logout. The preset defaults to `startup` (the user's startup preset, M17); the absolute preset directory is always passed to the engine. Uses the installed unit if present, otherwise a **transient** `systemd-run --user` unit `ciayn-audio-routing` (no files). Clears a runtime bypass. **Refuses** if the other unit is running or a CiAYN filter already exists outside systemd; reports "already running" for its own unit. |
-| `ciayn-routing enable --persistent` | (after `install`) `systemctl --user enable --now ciayn-audio`: also starts with PipeWire at every login |
-| `ciayn-routing disable` | Stops routing, removes autostart; applications go direct |
-| `ciayn-routing bypass on\|off` | Runtime bypass through the `filters` metadata (`filter.smart.disabled`); not persistent |
-| `ciayn-routing install [--preset P] [--preset-dir DIR]` | Copies the binary and writes the user unit (`ExecStart=… --smart --preset startup --preset-dir DIR` by default). **Starts nothing.** |
-| `ciayn-routing restart [--preset P] [--preset-dir DIR]` | Restarts the transient unit (used by the GUI when live control is unavailable) |
-| `ciayn-routing uninstall` | Stops and disables, removes exactly the installed files, restores any backup |
-
-`status` also reports `control_socket`: the runtime-control socket (M15) of
-the running instance, taken from its `--control-socket` argument or the
-default `$XDG_RUNTIME_DIR/ciayn-audio/control.sock`. It is `null` when
-control is disabled or the socket is absent. Live parameter changes go
-through `tools/ciayn-ctl`. See [runtime-control.md](runtime-control.md).
-
-**Presets (M17).** `P` is `neutral`, `demo`, `startup` or `custom:<id>`;
-the default is `startup`. The engine resolves it at each start, before the
-first audio cycle, so a crash restart (`Restart=on-failure`, same argv), a
-re-enable and a reboot with the installed unit all run the current startup
-preset. If it cannot be loaded, the engine runs neutral and reports why in
-`get_status.startup`; it does not crash-loop. `status.running_preset`
-shows the argv value (`startup`, `custom:<id>`); the engine's real
-identity is in `ciayn-ctl status`. The preset directory is resolved by the
-tool (`$XDG_CONFIG_HOME/CiAYN/presets`) and passed as an absolute path,
-because the systemd user manager may not share the shell's environment.
-Values with `%` or `$` are escaped for the unit file. See
-[presets.md](presets.md).
-
-`enable --preset demo` selects the preset for a transient run.
-`--binary PATH` selects the `ciayn-audio` to use. The default is the
-installed copy, else `build/bin/ciayn-audio`.
-
-### Installation (user level, no root)
-
-| File | Purpose |
-|---|---|
-| `~/.local/lib/ciayn-audio/ciayn-audio` | copy of the binary (so the service doesn't depend on the build tree) |
-| `~/.config/systemd/user/ciayn-audio.service` | user unit (`$XDG_CONFIG_HOME` respected) |
-| `~/.local/share/ciayn-audio/manifest.json` | what was installed, SHA-256 of each file, backups |
-
-The unit runs `ciayn-audio --smart --preset <preset>`. It has:
-- `After=pipewire.service wireplumber.service` and
-  `Requires=pipewire.service`;
-- `PartOf=pipewire.service`;
-- `Restart=on-failure`, `RestartSec=2`;
-- `RestartPreventExitStatus=3`, so an instance conflict never loops;
-- `StartLimitIntervalSec=60`, `StartLimitBurst=5`;
-- `WantedBy=pipewire.service`, which takes effect only after
-  `enable --persistent`.
-
-The transient unit gets the same `Restart*` and `StartLimit*`
-properties. `systemd-analyze --user verify` accepts the generated unit,
-checked on a copy in a temporary fake HOME.
-
-**Service lifecycle.**
-
-| Situation | Expected behaviour | Tested |
-|---|---|---|
-| CiAYN process crashes | Restarted after 2 s; direct routing meanwhile | **Live**, transient unit (SIGKILL of the main PID: NRestarts 1, new PID, routed again) |
-| PipeWire server crashes or is killed | `ciayn-audio` exits 1 at once, then `Restart=on-failure` starts it again; `Requires=` and `After=` order it after PipeWire's own restart | The exit: **live** on a private PipeWire daemon. The systemd restart cycle against the real PipeWire: **not tested** (it would interrupt your audio) |
-| `systemctl --user restart pipewire` | `PartOf=` propagates the restart to CiAYN | **Not tested** (systemd semantics) |
-| `systemctl --user stop pipewire`, later started again (incl. socket activation) | CiAYN stops with it. With `enable --persistent`, `WantedBy=pipewire.service` starts it again with PipeWire. With plain `enable`, it stays **off** until enabled again: a documented limitation that fails safe (direct routing) | **Not tested** |
-| 5 failures within 60 s | Unit stays failed; applications on direct routing; `ciayn-routing enable` (or `systemctl --user reset-failed`) to retry | **Not tested** |
-| Another instance holds the lock | Exit 3, no restart | **Live**: direct start gives exit 3; `enable` gives "already running" |
-| Login autostart (`enable --persistent`) | Starts with PipeWire at login | **Not tested** (no persistent install on this machine, by instruction) |
-
-**Safety rules:**
-- Never root.
-- No WirePlumber or PipeWire configuration.
-- A foreign file in the way is renamed to `*.ciayn-backup-<timestamp>`,
-  and restored on uninstall.
-- **Transactional manifest:** the backup is recorded in the manifest
-  *before* the foreign file is moved. Every step updates it, and it is
-  marked `complete` at the end. An install that fails midway can be fully
-  undone by `uninstall`; tested by fault injection.
-- **The earliest backup wins:** a re-install never replaces the recorded
-  backup of the user's original file.
-- Re-install overwrites only files whose hash matches the manifest.
-- A file the user edited after installation is kept as
-  `*.ciayn-modified` (on re-install and on uninstall) rather than deleted,
-  and never becomes the "original".
-- **Lost manifest:** a unit file starting with the `# Installed by
-  ciayn-routing` header, or a byte-identical binary, is recognised as
-  CiAYN's own and is not backed up as if it were foreign.
-- `uninstall` also removes a leftover `pipewire.service.wants/` autostart
-  link pointing to the CiAYN unit.
-- Unrelated files are never touched (tested byte-for-byte).
-
-**Status during development:** nothing was installed on the development
-machine. Install and uninstall were tested only in temporary fake HOME
-directories (`--home DIR`, which also disables systemctl).
+Testing only: `--test-units ciayn-test-…` and `--test-runtime DIR` drive a
+private PipeWire + WirePlumber; units are named `ciayn-test-*`. `--home DIR`
+gives an isolated HOME, with no systemctl and no PipeWire at all. The M13
+`install` command is retired (`tools/ciayn-install`); `uninstall` still
+removes a Milestone 13 installation.
 
 ## Manual recovery
 
-If audio ever seems stuck:
+If CiAYN cannot be reached or something is left behind:
 
 ```sh
-tools/ciayn-routing disable                            # stop routing (transient or installed)
-systemctl --user stop ciayn-audio ciayn-audio-routing  # same, directly
-pkill -f 'ciayn-audio --smart'                         # last resort: WirePlumber relinks on its own
-tools/ciayn-routing bypass off                         # remove a runtime bypass
-pw-metadata -n filters <ciayn-audio-sink id> filter.smart.disabled true Spa:String:JSON  # manual bypass
-wpctl status                                           # check the default output
-wpctl set-default <id>                                 # select your output (only if you changed it)
-pw-metadata 0 -d default.configured.audio.sink         # forget a manual default selection (e.g. CiAYN)
-tools/ciayn-routing uninstall                          # remove everything installed
-systemctl --user restart wireplumber                   # last resort: re-run the routing policy
+ciayn-routing disable                       # the normal way back to direct audio
+# by hand, if the tool is gone:
+rm -f "$XDG_RUNTIME_DIR"/systemd/user/wireplumber.service.d/50-ciayn-gate-guard.conf \
+      ~/.config/systemd/user/wireplumber.service.d/50-ciayn-gate-guard.conf
+systemctl --user daemon-reload
+systemctl --user restart wireplumber.service   # back to the stock profile
+~/.local/lib/ciayn/current/bin/ciayn-audio --gate remove   # a gate left behind, if any
 ```
+
+The guard files are inert while the drop-in is absent. To remove them, run
+`ciayn-routing guard uninstall`; it restores any file it set aside.
 
 ## Validation
 
-**Unit tests (CTest), deterministic:**
-- `ciayn_routing_tool_test`, 38 checks:
-  - install and uninstall in a fake HOME: manifest, backup and restore,
-    unrelated files, idempotence, modified files, missing binary;
-  - the earliest backup kept across re-install of an edited file;
-  - a failed install undone byte-for-byte;
-  - lost manifest;
-  - autostart link removal;
-  - unit hardening lines;
-  - single-instance `enable` logic with mocked systemctl and graph;
-  - graph analysis on synthetic pw-dump graphs: healthy, duplicate path,
-    feedback, two sinks, non-sink output, CiAYN as effective or
-    user-selected default with recovery hints, dangling output, bypass,
-    not running, two instances.
-- `tests/tools/routing_validation_selftest.py` (not in CTest; it needs
-  numpy), 4 checks, using throw-away `sleep` processes:
-  - a child dies when the validation script is SIGKILLed;
-  - the parent-death race: a child whose parent is already gone when the
-    death signal is armed kills itself before exec;
-  - the guardian runs its cleanup on a hard kill;
-  - a dismissed guardian doesn't.
-- The M12 `ciayn_stereo_bridge_test` covers the processing the smart mode
-  reuses.
+All live tests run on a **private** PipeWire + WirePlumber:
+- their own runtime, config and state directories;
+- `ciayn-test-*` user units in the runtime unit directory.
 
-**Live: `tools/routing_validation.py <ciayn-audio> <work dir>`.** Only
-temporary objects are used:
-- null test sinks owned by a `pw-cli` child;
-- test clients with `state.restore-* = false`;
-- child processes or a transient unit.
+They use self-recording sinks and a link monitor. The real session, the real
+`~/.config/wireplumber` and the default output are never used. Every run
+checks that the real `wireplumber.service` MainPID is unchanged and that no
+`ciayn-test-*` unit is left.
 
-Players target only test sinks, so nothing reaches the speakers.
+The evidence is three-way:
+- `pw-link -m` link creations;
+- WirePlumber's own link log;
+- 10 ms blocks recorded on the default *and* an alternative output.
 
-**Hard-kill safety:**
-- SIGTERM and SIGHUP run every `finally`: default restore, sinks,
-  children, `disable`.
-- Every child (`pw-cli` test sinks, `pw-play`, `pw-record`,
-  `ciayn-audio`, the private daemon) gets `PR_SET_PDEATHSIG(SIGKILL)`,
-  and checks its parent PID right after arming it, to close the race
-  with a parent that died first.
-- A guardian child (PDEATHSIG SIGTERM, which stays blocked until its
-  handler is installed) restores the default selection and the
-  WirePlumber state file (Phase B), or stops the transient unit
-  (Phase C), if the script is SIGKILLed.
-- A start-up guard refuses to run on leftovers of an earlier run, and
-  prints the recovery commands.
-- **Verified live:** SIGTERM and SIGKILL in the middle of Phase A (exit
-  143 / 137) left no node and no test process; the default was
-  unchanged.
+The test signal is L ≠ R, and the engine runs a mono test preset, so any
+non-mono block is unprocessed. pw-cat writes its file in 8 KiB chunks, so
+windows that start in the explicit `off` state allow raw blocks only as a
+prefix of at most one chunk (5 blocks), and none after it.
 
-- **Phase A**, targeted filter; the default is untouched:
-  - automatic insertion, with no direct link and a healthy graph;
-  - neutral: **bit-exact** per channel, delayed by 751 DSP + 2048
-    (one graph cycle, as with `pw-loopback`);
-  - ProcessLatency 751;
-  - peak = ceiling with 0 dBFS input;
-  - demo processed;
-  - bypass on/off, exact processed → direct → processed;
-  - clean shutdown;
-  - 0 xruns.
-- **Phase B**, targetless, following the default output (temporary
-  default switch, approved by the user and restored in `finally`):
-  - The test sink A outranks the built-in output, so every fallback lands
-    on a test sink.
-  - Sequence: follow default A → B; B disconnected (to A); B reconnected
-    (back to B); SIGINT; restart; SIGKILL; restart; bypass on/off — all
-    while one untargeted player keeps playing.
-  - A single 4-channel recorder captures both test sinks on one timeline.
-  - The same CiAYN process and nodes survive the default switch, removal
-    and reconnection.
-- **Phase A** also covers:
-  - a second instance is refused (exit 3);
-  - a removed and returning target sink: CiAYN stays alive and relinks;
-  - bypass metadata is gone after shutdown.
-- **Phase M:** mono and 5.1 test sinks; the per-channel least-squares fit
-  of output against the dry L/R is shown above.
-- **Phase C:** the real `ciayn-routing` CLI (`enable` as a transient
-  systemd unit restricted with `--target-sink`, `status --json`). It
-  also checks:
-  - "already running" and exit 3 for a second instance;
-  - SIGKILL of the unit's main PID, then automatic restart;
-  - `bypass on/off`;
-  - `disable` while bypassed leaves no metadata.
-- **Phase D:** a private, throw-away PipeWire daemon (minimal config, own
-  socket, no devices). `ciayn-audio --smart` connects to it; killing the
-  daemon must make CiAYN exit with status 1. The real PipeWire is never
-  touched.
-
-**Results** (hardening run, Release build, i5-13450HX, 48 kHz, quantum
-2048): **62/62** checks passed over phases A, M, B, C and D.
-
-The Debug build passed A, M, C and D before the mono fix, except two
-checks:
-- mono failed while `dont-remix` was still set;
-- Phase D failed until its private config got `core.daemon = true`.
-
-Both then passed.
-
-| Measurement | Result |
+| Suite | What it covers |
 |---|---|
-| End-to-end, neutral | exact input delayed by 2799 = 751 DSP + 2048 graph, both channels, error 0 |
-| Peak with 0 dBFS input | 0.891251 = −1 dBFS ceiling |
-| Follow default / device removed / returned | ~21 / ~20 / ~21 ms to relink (earlier runs: up to 98 ms) |
-| Clean stop / crash → direct routing | ~70 / ~70 ms (earlier runs: up to 93 ms) |
-| Longest silence over 16 s with 9 routing events | 85 ms (earlier runs: 101 ms) |
-| Service crash → restarted and routed again | ~2.1 s (`RestartSec=2`) |
-| PipeWire server lost → `ciayn-audio` exit | ~1 ms, status 1 |
-| Mono / 5.1 outputs | 0.5·L + 0.5·R / FL = L, FR = R exactly, rest silent |
-| Audio on two outputs at once | 0 ms (no doubled playback) |
-| Bypass switch gaps | ≤ 42.7 ms (one cycle) |
-| xruns (`pw-top` ERR) on CiAYN and test sinks | 0 |
-| `pw-top` BUSY, ciayn-audio-output (Release) | ~0.7–0.9 ms per 2048-frame cycle (B/Q 0.02); earlier runs 0.9–2.5 ms |
-| Default output after the tests | Built-in Audio Analog Stereo; configured default unset, as before |
+| `tests/live/guard_safety.py` (G0–G14) | the guard itself, with a stand-in engine: load, hook order, 50 WirePlumber and 25+25 PipeWire restarts, first start, gate/hook failures, CiAYN off identical to stock, bypass/disarm, explicit targets (initial, moved, `dont-reconnect`, default change, after bypass), negative controls |
+| `tests/live/gate_topology.py` (L1–L12) | the gate with the real engine: identity, dedupe, engine SIGKILL ×10, guarded restarts; L12: `--gate ensure` before PipeWire is up waits (bounded retry) and creates one valid gate, never-starting PipeWire fails within the ~10 s budget, a genuine failure (`--hooks-engine`) fails after one attempt |
+| `tests/live/routing_safety.py` (R1–R12) | the product (`ciayn-routing` + real engine), both modes: enable ×5/×3 from a running stock WirePlumber, SIGKILL ×5, SIGTERM ×3, SIGSTOP ×2 (watchdog), crash loop → failed → retry, WirePlumber and PipeWire restarts (R5 also checks that WirePlumber and the engine become active only after the gate unit; `RS_R5_RUNS` / `RS_R5_GAP` for longer, paced series), output removed and re-added, rate change, second instance, bypass, readiness faults (NaN output, blocked output, prepare failure, no READY), held explicit stream, status never `processing` early |
+| `tests/gui/live_gui_lifecycle.py` | the GUI on the private stack: guard dialog, first-start confirmation, Enable, Bypass, Resume, Stop |
+| `tests/live/validation_private.py` (A, M, B, C, D) | phases A, M, B, C and D of `tools/routing_validation.py` (M13), ported: bit-exact neutral (delay 751 + k·quantum), demo, ceiling, ProcessLatency, second instance, bypass P→D→P with no gap ≥ 100 ms, relink, mono / 5.1 channel mapping, default following, device removed / returned, continuity < 250 ms and overlap < 50 ms, `ciayn-routing` status / single instance / engine SIGKILL → systemd restart / bypass / disable; D: PipeWire server killed under the engine → exit 1 (private PipeWire unit and runtime directory; WirePlumber runs, since the engine needs its gate) |
+| `tests/gui/live_gui_{routing,controls,presets,transfer}.py` | the M14, M16, M17 and M18 GUI tests with their audio measurements, on the private stack |
+| `tests/live/run_private.py` | runs `tools/pipewire_validation.py` (M12) and `tools/control_validation.py` (M15, including smart mode) unchanged against a private PipeWire + WirePlumber |
+| `tests/tools/{ciayn_routing,guard_lifecycle}_test.py` | E-step failures, retry, disable order, safety mapping, units, guard file lifecycle (FakeWorld, temporary HOME) |
 
-**State after testing:**
-- WirePlumber persisted the temporary configured default in
-  `~/.local/state/wireplumber/default-nodes`, a file that didn't exist
-  before.
-- The validation removes such a test-only file. WirePlumber can rewrite
-  it (empty) a moment after the restore, so the check settles twice, 2 s
-  apart. In the final Phase B run the file stayed absent; an earlier run
-  left an empty copy, which was removed.
-- `stream-properties` and `default-routes` are byte-identical to before.
-- Earlier M12/M13 exploratory runs, made before test clients set
-  `state.restore-props=false`, left WirePlumber volume entries (all
-  volume 1.0) for `pw-play`, `pw-record` and `ciayn-test-A` in
-  `stream-properties`. They are harmless and were left in place rather
-  than editing WirePlumber's live state.
+The ported M13–M18 tests keep every measurement and threshold. Where M19
+changed the behaviour, the assertion is inverted to the fail-closed one,
+never dropped:
 
-## Known limitations (v1)
+| M13–M18 assertion | Since M19 |
+|---|---|
+| engine stopped or killed → player linked directly to the output | player stays in the gate (no direct link; positive control: links into the gate seen) and the outputs are exactly silent until the engine is back |
+| continuity: no gap ≥ 250 ms over the whole run | the muted stop / crash windows are cut out and asserted silent; the 250 ms limit applies everywhere else |
+| clean shutdown → CiAYN's nodes removed | the engine's nodes removed, the lingering gate kept (exactly one) until it is removed |
+| bypass metadata dropped when CiAYN stops | dropped when its subject, the gate, is removed |
+| transient unit restricted with `--target-sink` | `ciayn-routing enable` on the private stack, whose default output is the test sink |
+| real default-nodes state file restored | the private WirePlumber keeps no state; the real one is checked unchanged |
+| phase D: minimal daemon without a session manager, real `XDG_RUNTIME_DIR` | the rig's private PipeWire and WirePlumber, private runtime directory; log line `Capture (gate monitor) stream` (was `Capture (sink) stream`) |
+| transfer restart: unprocessed audio for ~50 ms allowed | no unprocessed block anywhere in the restart |
 
-- **Pinned streams bypass CiAYN.** Streams with an explicit target device
-  aren't processed: a property of WirePlumber's targetless smart filters.
-- **Not tested with real devices:**
-  - No Bluetooth device was available, so Bluetooth was not tested;
-    device switching and hot-plug were tested with temporary test sinks.
-  - The AirPlay (RAOP) sink on this machine was excluded from all tests.
-  - Headphone jack switching was not exercised.
-- **No real speakers in the tests:** playback through the real speakers
-  with CiAYN inserted was not done. The live tests used test sinks only,
-  so hardware latency and device xruns with CiAYN aren't measured.
-- **Graph latency:** in addition to the 751-sample DSP latency, the
-  smart-filter path adds one graph cycle, as `pw-loopback` does: 2048
-  samples at this machine's quantum.
-- **Brief silence on events:** up to about 100 ms on stop, crash or
-  device changes; about 50 ms when CiAYN first starts processing (chain
-  preparation); fresh DSP state after a sample-rate change (M12
-  behaviour).
-- **Settings:** the preset given to `enable` is the startup preset. Since
-  M15, parameters and presets can be changed live through the control
-  socket (`tools/ciayn-ctl`); these changes are not persisted across
-  restarts. The GUI does not use them yet (M16).
-- **Bypass doesn't persist:** it lives in WirePlumber's runtime `filters`
-  metadata, keyed by node id, so it is lost on restart. PipeWire drops it
-  with the node, so it never goes stale.
-- **Selecting CiAYN as the default output silences audio** while it
-  runs. It can't be prevented without changing the user's default; it is
-  warned about and recoverable (see above).
-- **Multichannel applications** are mixed down to stereo at CiAYN's
-  input. Mono and 5.1 *outputs* were tested only with null sinks.
-- **Rate changes:** the adapters don't resample (`resample.disable`).
-  On a graph-rate change the chain re-prepares (M12 behaviour); this is
-  unit-tested only.
-- **Installed service not live-tested:** `install`, `enable --persistent`,
-  login autostart, PipeWire restart/stop propagation, start-limit
-  behaviour and `uninstall` were not exercised against the real systemd
-  user manager, by instruction. The persistent installation is therefore
-  **untested**. What was tested:
-  - file handling, in fake-HOME tests;
-  - the generated unit, with `systemd-analyze verify`;
-  - the crash restart, single instance and server-loss exit, through the
-    transient unit and a private daemon.
-- **Plain `enable` + PipeWire stop:** after an explicit PipeWire stop and
-  a later start, a non-persistent installed unit stays off; it fails
-  safe. Use `enable --persistent`, or re-run `enable`.
+`tools/routing_validation.py` itself runs nothing since M19: every phase
+(A, M, B, C and D) runs from `tests/live/validation_private.py`, and the old
+entry point names it without querying the real session.
+
+Results of the final M19 run are in the milestone report.

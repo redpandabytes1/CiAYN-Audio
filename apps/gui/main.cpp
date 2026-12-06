@@ -29,13 +29,21 @@
 //                     ciayn-control-sim (see controls_self_test.h)
 //   --self-test-live-transfer
 //                     M18 export / import / backup / restore through the real
-//                     UI on the real engine (needs CIAYN_GUI_TEST_TARGET_SINK=
+//                     UI on the real engine (needs CIAYN_GUI_TEST_UNITS=
 //                     ciayn-test-* and --preset-dir; see controls_self_test.h)
 //   --self-test-routing
-//                     live test: press Enable, Bypass, Resume and Stop in the
-//                     real UI, waiting for each state. Refuses to run unless
-//                     CIAYN_GUI_TEST_TARGET_SINK names a ciayn-test-* sink,
-//                     so it can only ever route to a temporary test sink.
+//                     live test: press Enable (confirming the first-start
+//                     dialog), Bypass, Resume and Stop in the real UI, waiting
+//                     for each state. Refuses to run unless
+//                     CIAYN_GUI_TEST_UNITS names ciayn-test-* units and
+//                     CIAYN_GUI_TEST_RUNTIME a private PipeWire runtime dir
+//                     (M19: every helper call then drives only the private
+//                     test stack, never the real session).
+//
+// Test environment (M19), passed to every ciayn-routing call:
+//   CIAYN_GUI_TEST_UNITS=ciayn-test-…   --test-units
+//   CIAYN_GUI_TEST_RUNTIME=DIR          --test-runtime
+//   CIAYN_GUI_TEST_ENV=K=V[;K=V…]       --test-env (each)
 
 #include "src/app_settings.h"
 #include "src/ciayn_controller.h"
@@ -288,8 +296,8 @@ int runRoutingSelfTest(QObject* root, CiaynController& controller, const QString
         QMetaObject::invokeMethod(button, "clicked");
         return true;
     };
-    const auto step = [&](const char* label, auto pred) {
-        const bool ok = waitUntil([&] { return !controller.busy() && pred(); }, 15000);
+    const auto step = [&](const char* label, auto pred, int timeoutMs = 15000) {
+        const bool ok = waitUntil([&] { return !controller.busy() && pred(); }, timeoutMs);
         std::printf("[live] state %s: %s (routing: %s)\n", label, ok ? "reached" : "TIMEOUT",
                     qPrintable(controller.routingStateText()));
         std::fflush(stdout);
@@ -299,12 +307,34 @@ int runRoutingSelfTest(QObject* root, CiaynController& controller, const QString
         return ok;
     };
 
+    // A dialog's accept button, once it is shown (M19: guard install and
+    // the first-start confirmation are explicit, in the real UI).
+    const auto accept = [&](const char* dialog, const char* button) {
+        const bool shown = waitUntil([&] {
+            QObject* d = root->findChild<QObject*>(QString::fromLatin1(dialog));
+            return d != nullptr && d->property("opened").toBool();
+        }, 5000);
+        if (!shown) {
+            failures << QStringLiteral("dialog %1 not shown").arg(QString::fromLatin1(dialog));
+            return false;
+        }
+        return press(button);
+    };
+
     root->setProperty("currentPage", 0);
     bool ok = step("initial-off", [&] {
-        return controller.hasStatus() && controller.routingState() == CiaynController::RoutingOff;
+        const auto s = controller.routingState();
+        return controller.hasStatus()
+               && (s == CiaynController::RoutingOff || s == CiaynController::RoutingGuardMissing);
     });
-    ok = ok && press("enableButton")
-         && step("active", [&] { return controller.routingState() == CiaynController::RoutingActive; });
+    if (ok && controller.routingState() == CiaynController::RoutingGuardMissing)
+        ok = press("enableButton") && accept("guardDialog", "guardDialogAccept")
+             && waitUntil([&] { return !controller.busy() && controller.guardInstalled(); }, 15000);
+    else
+        ok = ok && press("enableButton");
+    // First start: the confirmation (temporary settings: never accepted).
+    ok = ok && accept("startDialog", "startDialogAccept")
+         && step("active", [&] { return controller.routingState() == CiaynController::RoutingActive; }, 90000);
     ok = ok && press("bypassButton")
          && step("bypassed", [&] { return controller.routingState() == CiaynController::RoutingBypassed; });
     ok = ok && press("bypassButton")
@@ -318,6 +348,112 @@ int runRoutingSelfTest(QObject* root, CiaynController& controller, const QString
     for (const QString& f : failures)
         std::printf("[live] FAIL: %s\n", qPrintable(f));
     std::printf("[live] %s\n", failures.isEmpty() ? "PASS" : "FAILED");
+    std::fflush(stdout);
+    return failures.isEmpty() ? 0 : 1;
+}
+
+// M19 states through the real UI against tests/gui/fake-ciayn-routing-m19
+// (state files in $CIAYN_FAKE_STATE; nothing real is touched): guard
+// install and first-start dialogs, Processing, Failed with Retry and Stop,
+// held streams, guard lost, and a second start without the confirmation.
+int runStatesSelfTest(QObject* root, CiaynController& controller, const QStringList& warnings)
+{
+    QStringList failures;
+    const QString dir = qEnvironmentVariable("CIAYN_FAKE_STATE");
+    const auto setFile = [&](const char* name, const QByteArray& content) {
+        QFile f(dir + QLatin1Char('/') + QString::fromLatin1(name));
+        if (f.open(QIODevice::WriteOnly)) {
+            f.write(content);
+            f.close();
+        }
+    };
+    const auto removeFile = [&](const char* name) { QFile::remove(dir + QLatin1Char('/') + QString::fromLatin1(name)); };
+    const auto obj = [&](const char* name) { return root->findChild<QObject*>(QString::fromLatin1(name)); };
+    const auto expect = [&](bool ok, const QString& what) {
+        std::printf("[states] %s: %s\n", ok ? "ok  " : "FAIL", qPrintable(what));
+        std::fflush(stdout);
+        if (!ok)
+            failures << what;
+        return ok;
+    };
+    const auto button = [&](const char* name, bool visible, bool enabled) {
+        QObject* b = obj(name);
+        return b != nullptr && b->property("visible").toBool() == visible
+               && (!visible || b->property("enabled").toBool() == enabled);
+    };
+    const auto press = [&](const char* name) {
+        QObject* b = obj(name);
+        if (b == nullptr || !b->property("enabled").toBool() || !b->property("visible").toBool())
+            return expect(false, QStringLiteral("press %1").arg(QString::fromLatin1(name)));
+        QMetaObject::invokeMethod(b, "clicked");
+        return true;
+    };
+    const auto opened = [&](const char* dialog) {
+        return waitUntil([&] { QObject* d = obj(dialog); return d && d->property("opened").toBool(); }, 3000);
+    };
+    const auto state = [&](CiaynController::RoutingState s) {
+        controller.refresh();
+        return waitUntil([&] { return !controller.busy() && controller.routingState() == s; }, 5000);
+    };
+
+    root->setProperty("currentPage", 0);
+    expect(state(CiaynController::RoutingGuardMissing), QStringLiteral("initial: off, guard not installed"));
+    expect(button("enableButton", true, true) && button("stopButton", true, false) && button("retryButton", false, false),
+           QStringLiteral("off: Enable enabled, Stop disabled, no Retry"));
+    press("enableButton");
+    expect(opened("guardDialog"), QStringLiteral("Enable without the guard opens the guard dialog"));
+    expect(!QFile::exists(dir + QStringLiteral("/guard")), QStringLiteral("the guard is not installed before the user accepts"));
+    press("guardDialogAccept");
+    expect(opened("startDialog"), QStringLiteral("after installing the guard: the first-start confirmation"));
+    expect(QFile::exists(dir + QStringLiteral("/guard")), QStringLiteral("guard installed on request"));
+    press("startDialogAccept");
+    expect(state(CiaynController::RoutingActive) && controller.routingStateText() == QStringLiteral("Processing"),
+           QStringLiteral("confirmed: Processing"));
+    expect(button("enableButton", true, false) && button("stopButton", true, true) && button("bypassButton", true, true),
+           QStringLiteral("processing: Stop and Bypass enabled, Enable disabled"));
+
+    setFile("held", "1");
+    expect(state(CiaynController::RoutingActive)
+               && waitUntil([&] { QObject* n = obj("heldStreamsNotice"); return n && n->property("visible").toBool(); }, 3000),
+           QStringLiteral("held streams: notice shown, still Processing"));
+
+    setFile("safety", "failed");
+    setFile("failure", "E4");
+    expect(state(CiaynController::RoutingFailed) && controller.routingStateText().contains(QStringLiteral("muted")),
+           QStringLiteral("failed: state Failed — muted"));
+    expect(button("retryButton", true, true) && button("stopButton", true, true) && button("enableButton", true, false),
+           QStringLiteral("failed: Retry and Stop available, Enable not"));
+    expect(controller.failureText().startsWith(QStringLiteral("E4")), QStringLiteral("failed: reason shown"));
+    press("retryButton");
+    expect(state(CiaynController::RoutingActive), QStringLiteral("Retry: Processing again"));
+
+    setFile("safety", "guard-lost");
+    expect(state(CiaynController::RoutingGuardLost) && button("retryButton", true, true),
+           QStringLiteral("guard lost: Retry offered"));
+    setFile("safety", "ready-idle");
+    expect(state(CiaynController::RoutingReadyIdle) && controller.routingStateText() != QStringLiteral("Processing"),
+           QStringLiteral("ready-idle: not shown as Processing"));
+    setFile("safety", "arming");
+    expect(state(CiaynController::RoutingSecuring) && controller.muted(), QStringLiteral("arming: Securing, muted"));
+    setFile("safety", "processing");
+    expect(state(CiaynController::RoutingActive), QStringLiteral("processing again"));
+
+    press("stopButton");
+    expect(state(CiaynController::RoutingOff), QStringLiteral("Stop: off"));
+    press("enableButton");
+    pump(500);
+    QObject* sd = obj("startDialog");
+    expect(sd && !sd->property("opened").toBool(), QStringLiteral("second start: no confirmation again"));
+    expect(state(CiaynController::RoutingActive), QStringLiteral("second start: Processing"));
+    press("stopButton");
+    state(CiaynController::RoutingOff);
+    removeFile("held");
+
+    for (const QString& w : warnings)
+        failures << QStringLiteral("QML warning: ") + w;
+    for (const QString& f : failures)
+        std::printf("[states] FAIL: %s\n", qPrintable(f));
+    std::printf("[states] %s\n", failures.isEmpty() ? "PASS" : "FAILED");
     std::fflush(stdout);
     return failures.isEmpty() ? 0 : 1;
 }
@@ -363,23 +499,27 @@ int main(int argc, char* argv[])
         QStringLiteral("Drive every live control against ciayn-control-sim (needs --control-socket or a helper reporting one)."));
     const QCommandLineOption liveControlsTestOpt(
         QStringLiteral("self-test-live-controls"),
-        QStringLiteral("Scripted live-control sequence on the real engine (needs CIAYN_GUI_TEST_TARGET_SINK=ciayn-test-*)."));
+        QStringLiteral("Scripted live-control sequence on the real engine (needs CIAYN_GUI_TEST_UNITS=ciayn-test-*)."));
     const QCommandLineOption routingTestOpt(
         QStringLiteral("self-test-routing"),
-        QStringLiteral("Live Enable/Bypass/Stop test (needs CIAYN_GUI_TEST_TARGET_SINK=ciayn-test-*)."));
+        QStringLiteral("Live Enable/Bypass/Stop test on a private test stack (needs CIAYN_GUI_TEST_UNITS=ciayn-test-*)."));
     const QCommandLineOption presetDirOpt(QStringLiteral("preset-dir"),
                                           QStringLiteral("User preset directory (default: $XDG_CONFIG_HOME/CiAYN/presets)."),
                                           QStringLiteral("dir"));
     const QCommandLineOption presetsTestOpt(
         QStringLiteral("self-test-presets"),
         QStringLiteral("Drive the preset workflow against ciayn-control-sim (pass the simulator's --preset-dir)."));
+    const QCommandLineOption statesTestOpt(
+        QStringLiteral("self-test-states"),
+        QStringLiteral("M19 routing states and dialogs through the real UI (use with "
+                       "--helper tests/gui/fake-ciayn-routing-m19; state in a temporary directory)."));
     const QCommandLineOption liveTransferTestOpt(
         QStringLiteral("self-test-live-transfer"),
-        QStringLiteral("Live export/import/backup/restore on the real engine (needs CIAYN_GUI_TEST_TARGET_SINK=ciayn-test-* "
+        QStringLiteral("Live export/import/backup/restore on the real engine (needs CIAYN_GUI_TEST_UNITS=ciayn-test-* "
                        "and --preset-dir)."));
     parser.addOptions({helperOpt, binaryOpt, settingsOpt, selfTestOpt, screenshotsOpt, controlSocketOpt,
                        controlsTestOpt, liveControlsTestOpt, routingTestOpt, presetDirOpt, presetsTestOpt,
-                       liveTransferTestOpt});
+                       liveTransferTestOpt, statesTestOpt});
     parser.process(app);
 
     const QString appDir = QCoreApplication::applicationDirPath();
@@ -401,17 +541,26 @@ int main(int argc, char* argv[])
     const bool liveControlsTest = parser.isSet(liveControlsTestOpt);
     const bool presetsTest = parser.isSet(presetsTestOpt);
     const bool liveTransferTest = parser.isSet(liveTransferTestOpt);
+    const bool statesTest = parser.isSet(statesTestOpt);
+    QTemporaryDir fakeState;
+    if (statesTest)
+        qputenv("CIAYN_FAKE_STATE", fakeState.path().toUtf8());   // before any helper call
     const bool selfTest = parser.isSet(selfTestOpt) || routingTest || controlsTest || liveControlsTest || presetsTest
-                          || liveTransferTest;
+                          || liveTransferTest || statesTest;
     if (liveTransferTest && !parser.isSet(presetDirOpt)) {
         std::fprintf(stderr, "--self-test-live-transfer needs --preset-dir (the engine's temporary preset directory).\n");
         return 2;
     }
-    if ((routingTest || liveControlsTest || liveTransferTest)
-        && !qEnvironmentVariable("CIAYN_GUI_TEST_TARGET_SINK").startsWith(QStringLiteral("ciayn-test-"))) {
+    const QString testUnits = qEnvironmentVariable("CIAYN_GUI_TEST_UNITS");
+    const QString testRuntime = qEnvironmentVariable("CIAYN_GUI_TEST_RUNTIME");
+    if (!testUnits.isEmpty() && (!testUnits.startsWith(QStringLiteral("ciayn-test-")) || testRuntime.isEmpty())) {
+        std::fprintf(stderr, "CIAYN_GUI_TEST_UNITS must start with ciayn-test- and needs CIAYN_GUI_TEST_RUNTIME.\n");
+        return 2;
+    }
+    if ((routingTest || liveControlsTest || liveTransferTest) && testUnits.isEmpty()) {
         std::fprintf(stderr, "--self-test-routing / --self-test-live-controls / --self-test-live-transfer need "
-                             "CIAYN_GUI_TEST_TARGET_SINK=ciayn-test-<name> (a temporary test sink); "
-                             "refusing to touch real routing.\n");
+                             "CIAYN_GUI_TEST_UNITS=ciayn-test-<prefix> and CIAYN_GUI_TEST_RUNTIME=<private "
+                             "PipeWire runtime dir>; refusing to touch real routing.\n");
         return 2;
     }
     const QString settingsFile = parser.isSet(settingsOpt) ? parser.value(settingsOpt)
@@ -445,7 +594,12 @@ int main(int argc, char* argv[])
     config.presetDir = presetManager.directory();
     config.helperPath = helper;
     config.audioBinaryPath = QFileInfo::exists(binary) ? binary : QString();
-    config.testTargetSink = qEnvironmentVariable("CIAYN_GUI_TEST_TARGET_SINK");
+    if (!testUnits.isEmpty()) {
+        config.helperTestArgs << QStringLiteral("--test-units") << testUnits
+                              << QStringLiteral("--test-runtime") << testRuntime;
+        for (const QString& kv : qEnvironmentVariable("CIAYN_GUI_TEST_ENV").split(QLatin1Char(';'), Qt::SkipEmptyParts))
+            config.helperTestArgs << QStringLiteral("--test-env") << kv;
+    }
     CiaynController controller(config, &settings);
     CiaynController::setInstance(&controller);
     controller.setStartupHandler([&presetManager](const QString& selection) {
@@ -486,6 +640,7 @@ int main(int argc, char* argv[])
 
     if (selfTest) {
         const int rc = routingTest ? runRoutingSelfTest(root, controller, warnings)
+                       : statesTest ? runStatesSelfTest(root, controller, warnings)
                        : controlsTest ? ciayn::gui::runControlsSelfTest(root, controller, engineControl, warnings)
                        : presetsTest
                            ? ciayn::gui::runPresetsSelfTest(root, controller, engineControl, presetManager, warnings)

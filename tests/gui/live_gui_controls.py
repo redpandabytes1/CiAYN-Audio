@@ -1,14 +1,18 @@
 #!/usr/bin/env python3
 """Live GUI controls test for ciayn-audio-gui (Milestone 16). Manual, not CTest.
 
-Usage: live_gui_controls.py <ciayn-audio-gui> <ciayn-audio> <work dir>
+Usage: live_gui_controls.py <ciayn-audio-gui> <ciayn-audio> <ciayn-presets> <work dir>
 Needs numpy (signal analysis).
 
-Uses ONLY a temporary null sink (ciayn-test-gui-ctl, priority 1, never made
-the default) and the real tools/ciayn-routing with the transient unit
-restricted to that sink (--target-sink). The engine runs as in production,
-with its default runtime control socket ($XDG_RUNTIME_DIR/ciayn-audio/
-control.sock), which the GUI discovers through `ciayn-routing status`.
+M19 follow-up: runs on a PRIVATE PipeWire + WirePlumber
+(tests/live/measure_rig.py: ciayn-test-<id> user units, private HOME / XDG)
+whose default output is the test sink ciayn-test-gui-ctl; the real
+tools/ciayn-routing enables routing there (--test-units / --test-runtime;
+the GUI passes them on every helper call). The real session is never
+touched (checked). The engine runs as in production, with its default
+runtime control socket, which the GUI discovers through
+`ciayn-routing status`. Every measurement and threshold below is the
+original M16 one; changes are marked "M19 port".
 
   1. Routing is enabled with the CLI; a test signal (independent L/R noise
      bursts, alternately loud and quiet, with silent gaps) is played into
@@ -36,6 +40,7 @@ the same engine code paths with a sine; this test uses noise, where a
 second-difference click metric is not meaningful.
 """
 
+
 import importlib.machinery
 import importlib.util
 import json
@@ -53,7 +58,6 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 SINK = "ciayn-test-gui-ctl"
 HELPER = os.path.join(ROOT, "tools", "ciayn-routing")
-USER_SETTINGS = os.path.expanduser("~/.config/CiAYN")
 RATE = 48000
 PERIOD = 1.2          # loud burst 0.3 s, gap 0.3 s, quiet burst 0.3 s, gap 0.3 s
 FAILURES = []
@@ -76,25 +80,26 @@ def load(name, path):
 
 rv = load("routing_validation", os.path.join(ROOT, "tools", "routing_validation.py"))
 pv = rv.pv
+sys.path.insert(0, os.path.join(ROOT, "tests", "live"))
+import measure_rig  # noqa: E402
+RIG = None
+# M19 port: CiAYN's nodes in pw-top. Until M18 "ciayn-audio-sink" was the
+# engine's capture node; since M19 it is the gate, and the engine's nodes
+# are ciayn-audio-capture and ciayn-audio-output: all three are checked.
+CIAYN_NODES = ("ciayn-audio-sink", "ciayn-audio-capture", "ciayn-audio-output")
 
 
 def status():
-    rc, out = rv.routing_cli("status", "--json")
-    try:
-        return json.loads(out[out.index("{"):])
-    except ValueError:
-        return {"_raw": out, "_rc": rc}
+    return RIG.status()
 
 
 def unit_state():
-    return rv.run(["systemctl", "--user", "show", "ciayn-audio-routing.service",
-                   "--property=ActiveState"]).stdout.strip().split("=")[-1]
+    # M19 port: the private stack's engine unit (was ciayn-audio-routing.service).
+    return RIG.unit_state()
 
 
 def main_pid():
-    out = rv.run(["systemctl", "--user", "show", "ciayn-audio-routing.service",
-                  "--property=MainPID"]).stdout.strip().split("=")[-1]
-    return int(out) if out.isdigit() and int(out) > 0 else None
+    return RIG.main_pid()
 
 
 def signal_file(path, seconds):
@@ -131,34 +136,34 @@ def band_gain_db(inp, out, hz, width=1 / 24):
 
 
 def main():
-    if len(sys.argv) != 4:
+    global RIG
+    if len(sys.argv) != 5:
         print(__doc__)
         return 2
-    gui, binary, work = (os.path.abspath(a) for a in sys.argv[1:])
+    gui, binary, presets, work = (os.path.abspath(a) for a in sys.argv[1:])
     os.makedirs(work, exist_ok=True)
     signal.signal(signal.SIGTERM, rv._terminate)
     signal.signal(signal.SIGHUP, rv._terminate)
-    if not rv.startup_guard():
-        return 1
+    # M19 port: a private stack whose default output is the test sink (was
+    # rv.startup_guard() + rv.TestSink(SINK, 1) on the real session).
+    RIG = measure_rig.Rig(binary, presets, sinks=(SINK,))
+    guardian = rv.Guardian(RIG.guardian_cmds())
     default_before = rv.Graph().default_sink()
     configured_before = rv.default_metadata().get("default.configured.audio.sink")
-    settings_before = os.path.exists(USER_SETTINGS)
-    print(f"default output before: {default_before}; configured: {configured_before}")
-    guardian = rv.Guardian([[sys.executable, "-I", HELPER, "disable"]])
-    sink = None
+    print(f"private default output before: {default_before}; configured: {configured_before}")
     procs = rv.Procs()
+    problems = ["not closed"]
     try:
-        sink = rv.TestSink(SINK, 1)
         print("\n== 1. Routing (CLI) and test signal")
-        rc, out = rv.routing_cli("--binary", binary, "enable", "--preset", "neutral", "--target-sink", SINK)
+        rc, out = RIG.enable("neutral")   # M19 port: was enable --target-sink SINK
         g, t = rv.wait_for(lambda g: g.id("ciayn-audio-sink") is not None, 8)
         pid0 = main_pid()
         check(rc == 0 and t is not None and pid0 is not None,
-              f"routing enabled with the CLI (transient unit MainPID {pid0})")
+              f"routing enabled with the CLI (engine unit MainPID {pid0})")
         sig_path = os.path.join(work, "signal.wav")
         sig = signal_file(sig_path, 150)
         rec_path = os.path.join(work, "rec.wav")
-        rv.player(procs, "ciayn-gui-ctl-play", sig_path, SINK)
+        rv.player(procs, "ciayn-gui-ctl-play", sig_path)   # M19 port: the default output = SINK
         ok = rv.recorder(procs, "ciayn-gui-ctl-rec", rec_path,
                          ["ciayn-gui-ctl-play:output_FL", "ciayn-gui-ctl-play:output_FR",
                           f"{SINK}:monitor_FL", f"{SINK}:monitor_FR"])
@@ -175,9 +180,8 @@ def main():
         top_before = rv.top_rows()
 
         print("\n== 2. Live changes through the GUI")
-        env = dict(os.environ, QT_QPA_PLATFORM="offscreen", CIAYN_GUI_TEST_TARGET_SINK=SINK,
-                   CIAYN_LIVE_HOLD_MS="4000")
-        env.pop("CIAYN_CONTROL_SOCKET", None)
+        # M19 port: helper calls drive the private stack (was CIAYN_GUI_TEST_TARGET_SINK).
+        env = RIG.gui_env(True, {"CIAYN_LIVE_HOLD_MS": "4000"})
         cmd = [gui, "--self-test-live-controls", "--helper", HELPER, "--binary", binary,
                "--settings", os.path.join(work, "gui.ini")]
         p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env,
@@ -313,7 +317,7 @@ def main():
             else:
                 s += 1
         check(not bad, f"no dropouts in the signal outside the reconfiguration windows ({bad[:5]})")
-        errs = [int(r[8]) for r in top_after if r[-1] in ("ciayn-audio-sink", "ciayn-audio-output") and r[8].isdigit()]
+        errs = [int(r[8]) for r in top_after if r[-1] in CIAYN_NODES and r[8].isdigit()]
         for r in top_after:
             print("    pw-top: " + " ".join(r))
         check(errs and max(errs) == 0, f"pw-top: 0 xruns/errors on CiAYN's nodes ({errs})")
@@ -331,21 +335,21 @@ def main():
     finally:
         procs.cleanup()
         if unit_state() in ("active", "activating"):
-            rv.routing_cli("disable")
-        if sink is not None:
-            sink.destroy()
-        guardian.dismiss()
+            RIG.cli("disable")
         print("\n== 5. Cleanup")
-        g, _ = rv.wait_for(lambda g: g.id(SINK) is None and g.id("ciayn-audio-sink") is None, 5)
+        g, _ = rv.wait_for(lambda g: g.id("ciayn-audio-sink") is None, 5)
         left = sorted(str(p.get("node.name")) for p in g.nodes.values()
-                      if str(p.get("node.name", "")).startswith("ciayn"))
+                      if str(p.get("node.name", "")).startswith("ciayn") and p.get("node.name") != SINK)
         check(g.default_sink() == default_before
               and rv.default_metadata().get("default.configured.audio.sink") == configured_before,
               f"default output unchanged ({g.default_sink()}), configured default unchanged")
         check(not left and unit_state() not in ("active", "activating"),
-              f"no CiAYN or test nodes left ({left}), transient unit inactive")
-        check(os.path.exists(USER_SETTINGS) == settings_before,
-              "the user's GUI settings (~/.config/CiAYN) were not touched")
+              f"no CiAYN or test nodes left ({left}), engine unit inactive")
+        problems = RIG.close()
+        guardian.dismiss()
+    # Replaces "the user's GUI settings (~/.config/CiAYN) were not touched" and covers more.
+    check(not problems, "real session unchanged (wireplumber/pipewire services, default output, "
+          f"~/.config/CiAYN, ~/.config/wireplumber, ~/.local/state/wireplumber); no test units left {problems}")
     if FAILURES:
         print(f"\n{len(FAILURES)} check(s) failed.")
         return 1

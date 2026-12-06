@@ -4,10 +4,17 @@
 Usage: live_gui_presets.py <ciayn-audio> <ciayn-presets> <work dir>
 Needs numpy (signal analysis).
 
-Uses ONLY a temporary null sink (ciayn-test-gui-preset, priority 1, never
-made the default), a TEMPORARY preset directory under <work dir> (the user's
-~/.config/CiAYN is never read or written), and the real tools/ciayn-routing
-with the transient unit restricted to that sink (--target-sink). Preset
+M19 follow-up: runs on a PRIVATE PipeWire + WirePlumber
+(tests/live/measure_rig.py: ciayn-test-<id> user units, private HOME / XDG)
+whose default output is the test sink ciayn-test-gui-preset, with a
+TEMPORARY preset directory under <work dir> (the user's ~/.config/CiAYN is
+never read or written - checked), and the real tools/ciayn-routing
+(--test-units / --test-runtime). The real session is never touched
+(checked). Every original M17 check and threshold is kept; changes are
+marked "M19 port". Added for M19 (fail-closed): while routing is on, the
+player is never linked to anything but CiAYN's gate - also across both
+engine kills and the restart - and between the first kill and the restart
+any audible output is still P1-processed (mono, <= -9.99 dBFS). Preset
 operations on the running engine go through tools/ciayn-ctl, which sends the
 same load_config / adopt_preset / detach_preset requests as the GUI (the GUI
 side of these flows is covered by ciayn_gui_qml_presets_test against the
@@ -23,8 +30,9 @@ simulator).
      the output delay changes by the reported latency change.
   4. A live edit, then save-as: the file holds the value; the engine adopts
      it (custom, not modified).
-  5. P1 loaded again; the engine is killed (SIGKILL): Restart=on-failure
-     brings back a new process running P1 (measured), startup.loaded P1.
+  5. P1 loaded again; the engine is killed (SIGKILL): systemd (M19:
+     Restart=always) brings back a new process running P1 (measured),
+     startup.loaded P1; meanwhile the player is muted in the gate.
  5b. P1 (active and startup) is deleted with replacement Neutral during
      playback: no gap, same process, values unchanged, status unsaved /
      detached_from P1. Killed again: restarts with Neutral, no error.
@@ -32,6 +40,7 @@ simulator).
      audio keeps flowing.
   7. pw-top: 0 xruns; default output unchanged; nothing left behind.
 """
+
 
 import importlib.machinery
 import importlib.util
@@ -73,6 +82,13 @@ def load(name, path):
 
 rv = load("routing_validation", os.path.join(ROOT, "tools", "routing_validation.py"))
 pv = rv.pv
+sys.path.insert(0, os.path.join(ROOT, "tests", "live"))
+import measure_rig  # noqa: E402
+RIG = None
+# M19 port: CiAYN's nodes in pw-top (until M18 "ciayn-audio-sink" was the
+# engine's capture node; since M19 it is the gate): all three are checked.
+CIAYN_NODES = ("ciayn-audio-sink", "ciayn-audio-capture", "ciayn-audio-output")
+PLAYER, RECORDER = "ciayn-gui-preset-play", "ciayn-gui-preset-rec"
 
 
 def tree_state(path):
@@ -92,22 +108,17 @@ def tree_state(path):
 
 
 def unit_state():
-    return rv.run(["systemctl", "--user", "show", "ciayn-audio-routing.service",
-                   "--property=ActiveState"]).stdout.strip().split("=")[-1]
+    # M19 port: the private stack's engine unit (was ciayn-audio-routing.service).
+    return RIG.unit_state()
 
 
 def main_pid():
-    out = rv.run(["systemctl", "--user", "show", "ciayn-audio-routing.service",
-                  "--property=MainPID"]).stdout.strip().split("=")[-1]
-    return int(out) if out.isdigit() and int(out) > 0 else None
+    return RIG.main_pid()
 
 
 def routing_status():
-    rc, out = rv.routing_cli("status", "--json")
-    try:
-        return json.loads(out[out.index("{"):])
-    except ValueError:
-        return {}
+    st = RIG.status()
+    return {} if "_raw" in st else st
 
 
 def db(v):
@@ -176,6 +187,7 @@ class Ctl:
 
 
 def main():
+    global RIG
     if len(sys.argv) != 4:
         print(__doc__)
         return 2
@@ -184,9 +196,10 @@ def main():
     os.chmod(work, stat.S_IRWXU)
     signal.signal(signal.SIGTERM, rv._terminate)
     signal.signal(signal.SIGHUP, rv._terminate)
-    if not rv.startup_guard():
-        return 1
     user_before = tree_state(USER_CONFIG)
+    # M19 port: a private stack whose default output is the test sink (was
+    # rv.startup_guard() + rv.TestSink(SINK, 1) on the real session).
+    RIG = measure_rig.Rig(binary, tool, sinks=(SINK,))
     default_before = rv.Graph().default_sink()
     configured_before = rv.default_metadata().get("default.configured.audio.sink")
     print(f"default output before: {default_before}; configured: {configured_before}")
@@ -206,14 +219,16 @@ def main():
     rc, _ = presets.run("startup", "set", "custom:" + p1)
     check(rc == 0, f"temporary preset directory {pdir}: P1 {p1} set as startup")
 
-    guardian = rv.Guardian([[sys.executable, "-I", HELPER, "disable"]])
-    sink = None
+    guardian = rv.Guardian(RIG.guardian_cmds())
     procs = rv.Procs()
     marks = {}
+    mon = measure_rig.link_monitor(RIG)
+    t_on = t_off = None
+    problems = ["not closed"]
     try:
-        sink = rv.TestSink(SINK, 1)
         print("\n== 1. Startup restore")
-        rc, out = rv.routing_cli("--binary", binary, "enable", "--target-sink", SINK, "--preset-dir", pdir)
+        t_on = time.monotonic()
+        rc, out = RIG.enable("startup", pdir)   # M19 port: was enable --target-sink SINK (default startup)
         g, t = rv.wait_for(lambda g: g.id("ciayn-audio-sink") is not None, 8)
         pid0 = main_pid()
         check(rc == 0 and t is not None and pid0 is not None, f"routing enabled (MainPID {pid0})\n{out.strip()}")
@@ -227,7 +242,7 @@ def main():
         x[quiet] = rng.uniform(-0.1, 0.1, size=(int(quiet.sum()), 2))
         pv.write_wav_f32(sig_path, x.astype(np.float32), RATE)
         rec_path = os.path.join(work, "rec.wav")
-        rv.player(procs, "ciayn-gui-preset-play", sig_path, SINK)
+        rv.player(procs, "ciayn-gui-preset-play", sig_path)   # M19 port: the default output = SINK
         ok = rv.recorder(procs, "ciayn-gui-preset-rec", rec_path,
                          ["ciayn-gui-preset-play:output_FL", "ciayn-gui-preset-play:output_FR",
                           f"{SINK}:monitor_FL", f"{SINK}:monitor_FR"])
@@ -286,7 +301,8 @@ def main():
         rc, out = ctl.run("--wait", "--allow-reconfigure", "preset", "custom:" + p1)
         check(rc == 0 and ctl.status().get("preset_id") == p1, f"P1 loaded again: {out.strip()}")
         time.sleep(1)
-        rv.run(["systemctl", "--user", "kill", "-s", "KILL", "ciayn-audio-routing.service"])
+        mark("kill1")
+        RIG.kill_engine("KILL")   # M19 port: the private engine unit
         pid1 = None
         for _ in range(80):
             pid1 = main_pid()
@@ -316,7 +332,8 @@ def main():
               f"deleted, engine unsaved (was {(es.get('detached_from') or {}).get('name')!r}), values and "
               f"process unchanged, startup {su}: {out.strip()}")
         time.sleep(5)
-        rv.run(["systemctl", "--user", "kill", "-s", "KILL", "ciayn-audio-routing.service"])
+        mark("kill2")
+        RIG.kill_engine("KILL")   # M19 port: the private engine unit
         pid2 = None
         for _ in range(80):
             pid2 = main_pid()
@@ -335,7 +352,8 @@ def main():
         presets.run("startup", "set", "custom:" + p5)
         with open(os.path.join(pdir, p5 + ".json"), "w") as f:
             f.write("{ corrupt")
-        rc, out = rv.routing_cli("--binary", binary, "restart", "--target-sink", SINK, "--preset-dir", pdir)
+        mark("restart")
+        rc, out = RIG.restart(None, pdir)   # M19 port: was restart --target-sink SINK (default startup)
         for _ in range(80):
             es = ctl.status()
             if es.get("state") == "processing":
@@ -442,28 +460,47 @@ def main():
               f"{corr('neutral'):.3f}")
         w = window("corrupt")
         check(np.max(np.abs(outp[w])) > 0.01, f"corrupt startup preset: audio flows (peak {peak('corrupt'):.2f} dBFS)")
-        errs = [int(r[8]) for r in top_after if r[-1] in ("ciayn-audio-sink", "ciayn-audio-output") and r[8].isdigit()]
+        errs = [int(r[8]) for r in top_after if r[-1] in CIAYN_NODES and r[8].isdigit()]
         for r in top_after:
             print("    pw-top: " + " ".join(r))
         check(errs and max(errs) == 0, f"pw-top: 0 xruns/errors on CiAYN's nodes ({errs})")
         check(routing_status().get("default_sink") == default_before, "default output unchanged while testing")
+
+        # M19 additions (fail-closed): the old routing played the stream
+        # DIRECTLY while the engine was down; now it must stay in the gate.
+        t_off = time.monotonic()
+        direct = measure_rig.direct_links(mon, PLAYER, allowed=(RECORDER,), t_from=t_on, t_to=t_off)
+        into_gate = measure_rig.gate_links(mon, PLAYER)
+        check(not direct and into_gate, "M19 fail-closed: while routing was on (two engine kills, a restart, "
+              f"preset loads) the player was never linked to anything but CiAYN's gate ({direct[:4]}; "
+              f"{len(into_gate)} links into the gate seen by the monitor)")
+        k0 = int(marks["kill1"][0] * RATE)
+        k1 = int((marks["crash"][0] + 1.2) * RATE)
+        blocks = [outp[s:s + blk] for s in range(k0, min(k1, len(outp)) - blk, blk)]
+        audible = [b for b in blocks if np.max(np.abs(b)) > 1e-4]
+        not_p1 = [i for i, b in enumerate(audible)
+                  if db(np.max(np.abs(b))) > -9.99 or np.max(np.abs(b[:, 0] - b[:, 1])) > 1e-6]
+        check(not not_p1, f"M19 fail-closed: from the first kill until P1 runs again, every audible block is "
+              f"P1-processed (mono, <= -9.99 dBFS): {len(audible)} audible of {len(blocks)} blocks, "
+              f"{len(not_p1)} not P1")
     finally:
         procs.cleanup()
         if unit_state() in ("active", "activating"):
-            rv.routing_cli("disable")
-        if sink is not None:
-            sink.destroy()
-        guardian.dismiss()
+            RIG.cli("disable")
         print("\n== 7. Cleanup")
-        g, _ = rv.wait_for(lambda g: g.id(SINK) is None and g.id("ciayn-audio-sink") is None, 5)
+        g, _ = rv.wait_for(lambda g: g.id("ciayn-audio-sink") is None, 5)
         left = sorted(str(p.get("node.name")) for p in g.nodes.values()
-                      if str(p.get("node.name", "")).startswith("ciayn"))
+                      if str(p.get("node.name", "")).startswith("ciayn") and p.get("node.name") != SINK)
         check(g.default_sink() == default_before
               and rv.default_metadata().get("default.configured.audio.sink") == configured_before,
               f"default output unchanged ({g.default_sink()}), configured default unchanged")
         check(not left and unit_state() not in ("active", "activating"),
-              f"no CiAYN or test nodes left ({left}), transient unit inactive")
-        check(tree_state(USER_CONFIG) == user_before, "the user's ~/.config/CiAYN was not touched")
+              f"no CiAYN or test nodes left ({left}), engine unit inactive")
+        problems = RIG.close()
+        guardian.dismiss()
+    check(tree_state(USER_CONFIG) == user_before, "the user's ~/.config/CiAYN was not touched")
+    check(not problems, "real session unchanged (wireplumber/pipewire services, default output, "
+          f"~/.config/CiAYN, ~/.config/wireplumber, ~/.local/state/wireplumber); no test units left {problems}")
     if FAILURES:
         print(f"\n{len(FAILURES)} check(s) failed.")
         return 1

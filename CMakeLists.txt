@@ -11,6 +11,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 include(CTest)
+include(GNUInstallDirs)
 
 # ------------------------------------------
 # Build options
@@ -35,6 +36,15 @@ option(CIAYN_BUILD_GUI
 )
 
 message(STATUS "CiAYN: Qt GUI: ${CIAYN_BUILD_GUI}")
+
+# Fault injection for the live safety tests (M19): CIAYN_TEST_FAULT in the
+# engine. Never for installed builds (ciayn-install refuses them).
+option(CIAYN_TEST_HOOKS
+    "Build test-only fault injection into ciayn-audio (never install)"
+    OFF
+)
+
+message(STATUS "CiAYN: test hooks: ${CIAYN_TEST_HOOKS}")
 
 set(CIAYN_SANITIZE "" CACHE STRING
     "Sanitizer build: empty, 'address' (ASan+UBSan) or 'thread' (TSan)")
@@ -287,6 +297,10 @@ if(CIAYN_BUILD_PIPEWIRE)
     add_executable(ciayn-audio
         apps/ciayn_pipewire/main.cpp
         apps/ciayn_pipewire/smart_filter.cpp
+        apps/ciayn_pipewire/gate.cpp
+        apps/ciayn_pipewire/gate_model.cpp
+        apps/ciayn_pipewire/readiness.cpp
+        apps/ciayn_pipewire/sd_notify.cpp
         apps/ciayn_pipewire/instance_lock.cpp
         apps/ciayn_pipewire/control_host.cpp
     )
@@ -299,10 +313,50 @@ if(CIAYN_BUILD_PIPEWIRE)
 
     ciayn_enable_warnings(ciayn-audio)
 
+    if(CIAYN_TEST_HOOKS)
+        target_compile_definitions(ciayn-audio PRIVATE CIAYN_TEST_HOOKS=1)
+    endif()
+
     set_target_properties(ciayn-audio PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
     )
 endif()
+
+# ------------------------------------------
+# Installation (M19): production targets only. Normally run through
+# tools/ciayn-install, which installs into a versioned user-local tree
+# (~/.local/lib/ciayn/versions/<id>) and refuses CIAYN_TEST_HOOKS builds.
+# Test executables, probes and ciayn-control-sim are never installed.
+# ------------------------------------------
+
+foreach(flag CIAYN_TEST_HOOKS CIAYN_BUILD_GUI CIAYN_BUILD_PIPEWIRE)
+    if(${flag})
+        set(${flag}_JSON true)
+    else()
+        set(${flag}_JSON false)
+    endif()
+endforeach()
+configure_file(packaging/build-info.json.in
+    ${CMAKE_BINARY_DIR}/ciayn-build-info.json @ONLY)
+
+install(TARGETS ciayn-presets ciayn-preset-info
+    RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+if(CIAYN_BUILD_PIPEWIRE)
+    install(TARGETS ciayn-audio RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+endif()
+install(PROGRAMS tools/ciayn-routing tools/ciayn-ctl tools/ciayn-doctor tools/ciayn-install
+    DESTINATION ${CMAKE_INSTALL_BINDIR})
+install(FILES packaging/wireplumber/90-ciayn-gate-guard.conf
+    DESTINATION ${CMAKE_INSTALL_DATADIR}/ciayn-audio/wireplumber)
+install(FILES packaging/wireplumber/ciayn/gate-guard.lua
+    DESTINATION ${CMAKE_INSTALL_DATADIR}/ciayn-audio/wireplumber/ciayn)
+install(FILES ${CMAKE_BINARY_DIR}/ciayn-build-info.json
+    DESTINATION ${CMAKE_INSTALL_DATADIR}/ciayn-audio
+    RENAME build-info.json)
+install(FILES packaging/desktop/ciayn-audio.desktop.in
+    DESTINATION ${CMAKE_INSTALL_DATADIR}/ciayn-audio)
+install(FILES packaging/icons/ciayn-audio.svg
+    DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/scalable/apps)
 
 # ------------------------------------------
 # DSP core tests
@@ -384,6 +438,10 @@ if(BUILD_TESTING)
             ciayn_backend
     )
 
+    # Output latch / readiness R4 (M19).
+    ciayn_add_unit_test(ciayn_output_latch_test tests/unit/output_latch_test.cpp)
+    target_link_libraries(ciayn_output_latch_test PRIVATE ciayn_backend)
+
     # ---- runtime control (M15) ----
     function(ciayn_add_control_test name source)
         ciayn_add_unit_test(${name} ${source})
@@ -402,6 +460,14 @@ if(BUILD_TESTING)
     ciayn_add_control_test(ciayn_control_stress_test tests/unit/control_stress_test.cpp)
     ciayn_add_control_test(ciayn_load_config_test tests/unit/load_config_test.cpp)
     target_link_libraries(ciayn_load_config_test PRIVATE ciayn_presets)   # M18 probe tests
+
+    # ---- gate model (M19) ----
+    ciayn_add_unit_test(ciayn_gate_model_test tests/unit/gate_model_test.cpp)
+    target_sources(ciayn_gate_model_test PRIVATE apps/ciayn_pipewire/gate_model.cpp)
+    ciayn_add_unit_test(ciayn_readiness_test tests/unit/readiness_test.cpp)
+    target_sources(ciayn_readiness_test PRIVATE apps/ciayn_pipewire/readiness.cpp apps/ciayn_pipewire/gate_model.cpp)
+    ciayn_add_unit_test(ciayn_sd_notify_test tests/unit/sd_notify_test.cpp)
+    target_sources(ciayn_sd_notify_test PRIVATE apps/ciayn_pipewire/sd_notify.cpp)
 
     # ---- user presets (M17) ----
     function(ciayn_add_presets_test name source)
@@ -425,6 +491,38 @@ if(BUILD_TESTING)
             COMMAND Python3::Interpreter -I
                 ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/ciayn_routing_test.py
                 ${CMAKE_CURRENT_SOURCE_DIR}/tools/ciayn-routing
+        )
+
+        # Gate guard files (M19): install / upgrade / replace / uninstall.
+        add_test(
+            NAME ciayn_guard_lifecycle_test
+            COMMAND Python3::Interpreter -I
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/guard_lifecycle_test.py
+                ${CMAKE_CURRENT_SOURCE_DIR}/tools/ciayn-routing
+                ${CMAKE_CURRENT_SOURCE_DIR}/packaging/wireplumber
+        )
+
+        # Installer (M19): versioned user-local install, upgrade, rollback,
+        # uninstall in a temporary HOME (uses this build's cmake --install).
+        # Only PipeWire builds are installable (the installer refuses a build
+        # without the engine), so the test needs one.
+        if(CIAYN_BUILD_PIPEWIRE)
+            add_test(
+                NAME ciayn_install_test
+                COMMAND Python3::Interpreter -I
+                    ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/ciayn_install_test.py
+                    ${CMAKE_CURRENT_SOURCE_DIR}/tools/ciayn-install
+                    ${CMAKE_BINARY_DIR}
+            )
+        endif()
+
+        # Doctor (M19): read-only diagnosis.
+        add_test(
+            NAME ciayn_doctor_test
+            COMMAND Python3::Interpreter -I
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/ciayn_doctor_test.py
+                ${CMAKE_CURRENT_SOURCE_DIR}/tools
+                ${CMAKE_CURRENT_SOURCE_DIR}/packaging/wireplumber
         )
 
         add_test(

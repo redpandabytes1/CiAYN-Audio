@@ -1,0 +1,291 @@
+#!/usr/bin/env python3
+"""ciayn-doctor - read-only diagnosis of a CiAYN Audio installation (M19).
+
+Checks, without changing anything (no file is written, no service is started,
+stopped or reconfigured, no PipeWire object is created or modified):
+
+  versions    PipeWire and WirePlumber; is the WirePlumber version one the
+              gate guard is tested with
+  install     the ciayn-install tree and every installed file against its
+              manifest (SHA-256)
+  routing     the routing state ("safety") and the systemd units
+  guard       gate guard files (installed, current), and while routing is on:
+              armed, effective (nonce and owner process), held streams
+  journal     WirePlumber messages about the gate guard in this boot
+  default     the default output is not a CiAYN node
+  presets     the preset directory is readable (only listed, never read)
+
+Usage: ciayn-doctor [--json] [--home DIR] [--routing PATH] [--no-journal]
+
+Exit status: 0 everything ok, 1 warnings, 2 errors.
+"""
+
+import argparse
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import subprocess
+import sys
+
+# Tools are loaded as modules from install trees: never write __pycache__
+# into them (it would change a verified tree).
+sys.dont_write_bytecode = True
+
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+SUPPORTED_WIREPLUMBER = ("0.5.19",)
+LEVELS = ("ok", "info", "warning", "error")
+
+
+class Report:
+    def __init__(self):
+        self.items = []
+
+    def add(self, section, level, message, hint=None):
+        assert level in LEVELS
+        self.items.append({"section": section, "level": level, "message": message, "hint": hint})
+
+    def worst(self):
+        return max((LEVELS.index(i["level"]) for i in self.items), default=0)
+
+    def exit_code(self):
+        w = self.worst()
+        return 2 if w == 3 else 1 if w == 2 else 0
+
+
+def run(cmd, timeout=20):
+    """A read-only command; (returncode, stdout, stderr), 127 if missing."""
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return r.returncode, r.stdout, r.stderr
+    except FileNotFoundError:
+        return 127, "", f"{cmd[0]} not found"
+    except subprocess.TimeoutExpired:
+        return 124, "", f"{cmd[0]} timed out"
+
+
+def version_of(cmd):
+    rc, out, err = run([cmd, "--version"])
+    if rc != 0:
+        return None
+    m = re.search(r"(?:libpipewire|libwireplumber)\s+([0-9]+\.[0-9]+\.[0-9]+)", out) \
+        or re.search(r"([0-9]+\.[0-9]+\.[0-9]+)", out)
+    return m.group(1) if m else None
+
+
+def load_module(path, name):
+    loader = importlib.machinery.SourceFileLoader(name, path)
+    spec = importlib.util.spec_from_loader(name, loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+def find_tool(name, explicit=None):
+    for c in (explicit, os.path.join(SCRIPT_DIR, name)):
+        if c and os.path.isfile(c):
+            return c
+    return None
+
+
+# --------------------------------------------------------------------------
+# Checks
+# --------------------------------------------------------------------------
+
+def check_versions(rep):
+    pw, wp = version_of("pipewire"), version_of("wireplumber")
+    rep.add("versions", "ok" if pw else "error", f"PipeWire {pw}" if pw else "PipeWire not found")
+    if wp is None:
+        rep.add("versions", "error", "WirePlumber not found")
+    elif wp in SUPPORTED_WIREPLUMBER:
+        rep.add("versions", "ok", f"WirePlumber {wp} (supported by the gate guard)")
+    else:
+        rep.add("versions", "warning", f"WirePlumber {wp}: the gate guard is tested only with "
+                + ", ".join(SUPPORTED_WIREPLUMBER),
+                "CiAYN routing refuses to turn on with this version; if it was on before a WirePlumber "
+                "upgrade, audio stays muted until you run `ciayn-routing disable`")
+    return wp
+
+
+def check_install(rep, args):
+    tool = find_tool("ciayn-install", args.install_tool)
+    if tool is None:
+        rep.add("install", "info", "ciayn-install not found next to ciayn-doctor (running from a source tree?)")
+        return
+    ci = load_module(tool, "ciayn_install_doctor")
+    paths = ci.Paths(args.home)
+    m = ci.load_manifest(paths)
+    if m is None:
+        rep.add("install", "info", "not installed with ciayn-install (running from a build tree)")
+        if os.path.isfile(paths.legacy_manifest):
+            rep.add("install", "warning", "a Milestone 13 installation is present",
+                    "`ciayn-install install` migrates it (its backups are restored)")
+        return
+    problems = ci.verify(paths)
+    if problems:
+        for p in problems:
+            rep.add("install", "error", p, "reinstall with `ciayn-install install`, or `ciayn-install rollback`")
+    else:
+        rep.add("install", "ok", f"installed version {m.get('current')} verified "
+                f"({len(m.get('files', {}))} files outside the version tree)")
+    if m.get("previous"):
+        rep.add("install", "info", f"previous version {m['previous']} kept for `ciayn-install rollback`")
+
+
+def routing_status(args):
+    tool = find_tool("ciayn-routing", args.routing)
+    if tool is None:
+        return None, "ciayn-routing not found"
+    cmd = [sys.executable, tool]
+    if args.home:
+        cmd += ["--home", args.home]
+    rc, out, err = run(cmd + ["status", "--json"], timeout=60)
+    try:
+        return json.loads(out), None
+    except ValueError:
+        return None, (err.strip() or f"ciayn-routing status failed ({rc})")
+
+
+SAFETY = {
+    "off": ("info", "routing is off: applications play directly (unprocessed)"),
+    "arming": ("info", "routing is being secured: applications are muted for a moment"),
+    "stopping": ("info", "routing is being turned off: applications are muted for a moment"),
+    "starting": ("info", "the engine is starting: applications are muted until it is ready"),
+    "ready-idle": ("ok", "routing is on and ready (no audio playing)"),
+    "processing": ("ok", "routing is on: applications are processed by CiAYN"),
+    "bypassed": ("warning", "routing is bypassed by your choice: applications play unprocessed"),
+    "failed": ("error", "routing FAILED: applications are muted"),
+    "guard-lost": ("error", "the gate guard is no longer effective: applications are muted"),
+    "unavailable": ("error", "PipeWire is not available"),
+}
+
+
+def check_routing(rep, st, err):
+    if st is None:
+        rep.add("routing", "error", f"routing status unavailable: {err}")
+        return
+    safety = st.get("safety", "unavailable")
+    level, text = SAFETY.get(safety, ("warning", f"unknown state {safety}"))
+    hint = None
+    if safety in ("failed", "guard-lost"):
+        f = st.get("failure") or {}
+        if f:
+            text += f" (step {f.get('step')}: {f.get('detail')})"
+        hint = "`ciayn-routing retry`, or `ciayn-routing disable` to play unprocessed"
+    if st.get("routing_mode"):
+        text += f" [{st['routing_mode']} mode]"
+    rep.add("routing", level, text, hint)
+    for unit, state in sorted((st.get("units") or {}).items()):
+        if not isinstance(state, dict):
+            rep.add("routing", "info", f"{unit}: {state}")
+        elif state.get("LoadState") != "not-found":
+            text = f"{unit}: {state.get('ActiveState')} ({state.get('SubState')})"
+            if state.get("NRestarts") not in (None, "0"):
+                text += f", restarted {state['NRestarts']} time(s)"
+            rep.add("routing", "warning" if state.get("ActiveState") == "failed" else "info", text)
+    for issue in st.get("issues") or []:
+        rep.add("routing", "warning", issue)
+
+
+def check_guard(rep, st, wp_version):
+    if st is None:
+        return
+    g = st.get("guard") or {}
+    if not g.get("installed"):
+        rep.add("guard", "info" if not st.get("routing_mode") else "error",
+                "the gate guard is not installed (it is needed to turn routing on)",
+                "the GUI's Start offers to install it, or `ciayn-routing guard install`")
+    elif not g.get("version_ok"):
+        rep.add("guard", "warning", "the installed gate guard is not the version of this CiAYN",
+                "`ciayn-routing guard install`")
+    else:
+        rep.add("guard", "ok", "gate guard files installed and current")
+    if st.get("routing_mode"):
+        if g.get("effective"):
+            rep.add("guard", "ok", "gate guard armed and effective (nonce and WirePlumber process verified)")
+        else:
+            rep.add("guard", "error", "routing is on but the gate guard is not effective "
+                    f"(armed={g.get('armed')}, nonce_ok={g.get('nonce_ok')}, owner_pid_ok={g.get('owner_pid_ok')})",
+                    "`ciayn-routing retry`")
+        held = st.get("held_streams") or []
+        if held:
+            rep.add("guard", "info", f"{len(held)} stream(s) held silent because they target another output: "
+                    + ", ".join(f"{h.get('stream')} -> {h.get('target')}" if isinstance(h, dict) else str(h)
+                                for h in held),
+                    "move them to the default output, bypass CiAYN, or turn it off")
+
+
+def check_journal(rep, args):
+    if args.no_journal or args.home:
+        return
+    rc, out, err = run(["journalctl", "--user", "-u", "wireplumber.service", "-b", "--no-pager", "-o", "cat",
+                        "-n", "400"], timeout=30)
+    if rc != 0:
+        rep.add("journal", "info", "the WirePlumber journal is not readable")
+        return
+    lines = [l for l in out.splitlines() if "gate-guard" in l or "s-ciayn-guard" in l or "ciayn-guarded" in l]
+    bad = [l for l in lines if re.search(r"(?i)error|failed|not activated|self-check", l)]
+    if bad:
+        rep.add("journal", "error", "WirePlumber reported gate guard problems in this boot:\n    "
+                + "\n    ".join(bad[-5:]), "see `journalctl --user -u wireplumber -b`")
+    else:
+        rep.add("journal", "ok", "no gate guard problems in this boot's WirePlumber journal")
+
+
+def check_default(rep, st):
+    if st is None or st.get("pipewire") != "connected":
+        return
+    names = ("ciayn-audio-sink", "ciayn-audio-output", "ciayn-audio-capture")
+    d, c = st.get("default_sink"), st.get("configured_default_sink")
+    if d in names or c in names:
+        rep.add("default", "error", f"a CiAYN node is the default output ({d or c}); it must never be",
+                "choose your speakers/headphones as the default output in your sound settings")
+    else:
+        rep.add("default", "ok", f"default output: {d or 'none'} (CiAYN never changes it)")
+
+
+def check_presets(rep, args):
+    home = os.path.abspath(args.home) if args.home else os.path.expanduser("~")
+    config = (None if args.home else os.environ.get("XDG_CONFIG_HOME")) or os.path.join(home, ".config")
+    d = os.path.join(config, "CiAYN", "presets")
+    if not os.path.isdir(d):
+        rep.add("presets", "info", f"no preset directory yet ({d}); it is created when you save a preset")
+    elif not os.access(d, os.R_OK | os.X_OK):
+        rep.add("presets", "error", f"the preset directory is not readable: {d}")
+    else:
+        n = len([f for f in os.listdir(d) if f.endswith(".json")])
+        rep.add("presets", "ok", f"preset directory readable ({n} preset file(s)): {d}")
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="ciayn-doctor", description=__doc__.splitlines()[0])
+    ap.add_argument("--json", action="store_true")
+    ap.add_argument("--home", help="isolated HOME (testing): no journal, ciayn-routing --home")
+    ap.add_argument("--routing", help="ciayn-routing to use (default: next to this tool)")
+    ap.add_argument("--install-tool", help="ciayn-install to use (default: next to this tool)")
+    ap.add_argument("--no-journal", action="store_true")
+    args = ap.parse_args(argv)
+    rep = Report()
+    wp = check_versions(rep)
+    check_install(rep, args)
+    st, err = routing_status(args)
+    check_routing(rep, st, err)
+    check_guard(rep, st, wp)
+    check_journal(rep, args)
+    check_default(rep, st)
+    check_presets(rep, args)
+    if args.json:
+        print(json.dumps({"result": ("ok", "warnings", "errors")[rep.exit_code()], "checks": rep.items}, indent=2))
+    else:
+        mark = {"ok": "ok  ", "info": "    ", "warning": "WARN", "error": "FAIL"}
+        for i in rep.items:
+            print(f"[{mark[i['level']]}] {i['section']:9s} {i['message']}")
+            if i["hint"] and i["level"] in ("warning", "error"):
+                print(f"{'':16s}-> {i['hint']}")
+        print({0: "\nNo problems found.", 1: "\nWarnings found.", 2: "\nErrors found."}[rep.exit_code()])
+    return rep.exit_code()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

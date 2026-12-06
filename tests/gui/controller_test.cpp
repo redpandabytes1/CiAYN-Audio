@@ -77,11 +77,54 @@ preset-info)
 esac
 )SH";
 
+// (No backslash-escaped quotes in these raw strings: moc's lexer misreads them.)
+// M19 fake helper: reports "safety" (file @DIR@/safety, default off), the
+// gate guard (@DIR@/guard = installed), a failure (@DIR@/failure: step) and
+// held streams (@DIR@/held). Commands change these like the real helper.
+const char* kFakeHelperM19 = R"SH(#!/bin/sh
+D="@DIR@"
+printf '%s\n' "$*" >> "$D/log"
+while [ "$1" = "--binary" ] || [ "$1" = "--test-units" ] || [ "$1" = "--test-runtime" ]; do shift 2; done
+cmd="$1"
+S=off; [ -f "$D/safety" ] && S=$(cat "$D/safety")
+G=false; [ -f "$D/guard" ] && G=true
+case "$cmd" in
+status)
+    F=null; [ -f "$D/failure" ] && F=$(printf '{"step": "%s", "detail": "the engine did not become ready"}' "$(cat "$D/failure")")
+    H="[]"; [ -f "$D/held" ] && H='[{"stream": "player", "id": 51, "target": "hdmi"}]'
+    R=false; case "$S" in processing|ready-idle|bypassed|starting) R=true ;; esac
+    B=false; [ "$S" = bypassed ] && B=true
+    M=null; [ "$S" != off ] && M='"session"'
+    printf '{"pipewire": "connected", "running": %s, "bypassed": %s, "healthy": true, "issues": [], "recovery": [], "streams_into_ciayn": [], "running_preset": null, "sample_rate": 48000, "outputs": [], "safety": "%s", "failure": %s, "routing_mode": %s, "guard": {"installed": %s, "version_ok": %s, "effective": %s}, "held_streams": %s}\n' "$R" "$B" "$S" "$F" "$M" "$G" "$G" "$R" "$H"
+    ;;
+enable|retry)
+    if [ -f "$D/fail-enable" ]; then echo failed > "$D/safety"; echo E4 > "$D/failure"; echo "CiAYN routing failed at E4" >&2; exit 1; fi
+    echo processing > "$D/safety"; rm -f "$D/failure"
+    echo "CiAYN routing enabled."
+    ;;
+disable)
+    rm -f "$D/safety" "$D/failure"
+    echo "CiAYN routing disabled."
+    ;;
+guard)
+    touch "$D/guard"
+    echo "gate guard installed"
+    ;;
+preset-info)
+    printf '{"preset": "neutral", "sample_rate": 48000, "effects": {}}\n'
+    ;;
+*)
+    echo "unknown command" >&2
+    exit 2
+    ;;
+esac
+)SH";
+
 class Fixture {
 public:
-    Fixture()
+    explicit Fixture(const char* helper = kFakeHelper)
     {
-        QString script = QString::fromLatin1(kFakeHelper);
+        QString script = QString::fromLatin1(helper);
         script.replace(QStringLiteral("@DIR@"), dir.path());
         QFile f(helperPath());
         if (f.open(QIODevice::WriteOnly)) {
@@ -239,12 +282,20 @@ private slots:
 
         // Paths with spaces or shell metacharacters stay single arguments.
         cfg.audioBinaryPath = QStringLiteral("/tmp/a b;rm -rf x/ciayn-audio");
-        cfg.testTargetSink = QStringLiteral("ciayn-test-A");
+        cfg.helperTestArgs = {QStringLiteral("--test-units"), QStringLiteral("ciayn-test-A"),
+                              QStringLiteral("--test-runtime"), QStringLiteral("/tmp/rt")};
         CiaynController c2(cfg);
+        const QStringList t = cfg.helperTestArgs;
         QCOMPARE(c2.enableArguments(QStringLiteral("neutral")),
-                 (QStringList{QStringLiteral("--binary"), cfg.audioBinaryPath, QStringLiteral("enable"),
-                              QStringLiteral("--preset"), QStringLiteral("neutral"),
-                              QStringLiteral("--target-sink"), QStringLiteral("ciayn-test-A")}));
+                 (t + QStringList{QStringLiteral("--binary"), cfg.audioBinaryPath, QStringLiteral("enable"),
+                                  QStringLiteral("--preset"), QStringLiteral("neutral")}));
+        // M19: the test-stack options go before every command, status included.
+        QCOMPARE(c2.statusArguments(), (t + QStringList{QStringLiteral("status"), QStringLiteral("--json")}));
+        QCOMPARE(c2.disableArguments(), (t + QStringList{QStringLiteral("disable")}));
+        QCOMPARE(c2.bypassArguments(true), (t + QStringList{QStringLiteral("bypass"), QStringLiteral("on")}));
+        QCOMPARE(c2.retryArguments(), (t + QStringList{QStringLiteral("--binary"), cfg.audioBinaryPath,
+                                                       QStringLiteral("retry")}));
+        QCOMPARE(c2.guardInstallArguments(), (t + QStringList{QStringLiteral("guard"), QStringLiteral("install")}));
     }
 
     // ------------------------------------------------------------ polling
@@ -524,6 +575,146 @@ private slots:
     }
 
     // ------------------------------------------------------------ settings
+    // ------------------------------------------------------------ M19
+    void parsesSafetyStatus()
+    {
+        const auto s = parseStatus(R"({"running": false, "safety": "failed", "routing_mode": "persistent",
+            "failure": {"step": "E4", "detail": "engine not ready"},
+            "guard": {"installed": true, "version_ok": true, "effective": true},
+            "held_streams": [{"stream": "vlc", "id": 77, "target": "alsa_hdmi"}], "outputs": []})");
+        QVERIFY(s.valid && s.hasSafety);
+        QCOMPARE(s.safety, QStringLiteral("failed"));
+        QCOMPARE(s.failureStep, QStringLiteral("E4"));
+        QCOMPARE(s.failureDetail, QStringLiteral("engine not ready"));
+        QCOMPARE(s.routingMode, QStringLiteral("persistent"));
+        QVERIFY(s.guardInstalled && s.guardCurrent);
+        QCOMPARE(s.heldStreams, QStringList{QStringLiteral("vlc → alsa_hdmi")});
+        QVERIFY(!parseStatus(R"({"running": false})").hasSafety);   // pre-M19 helper
+    }
+
+    void safetyStatesMapToRoutingStates()
+    {
+        Fixture fx(kFakeHelperM19);
+        fx.flag(QStringLiteral("guard"));
+        CiaynController c(fx.config());
+        struct Case {
+            const char* safety;
+            CiaynController::RoutingState state;
+            bool muted, canStart, canRetry, enabled;
+        };
+        const Case cases[] = {
+            {"off", CiaynController::RoutingOff, false, true, false, false},
+            {"arming", CiaynController::RoutingSecuring, true, false, false, true},
+            {"starting", CiaynController::RoutingStarting, true, false, false, true},
+            {"ready-idle", CiaynController::RoutingReadyIdle, true, false, false, true},
+            {"processing", CiaynController::RoutingActive, false, false, false, true},
+            {"bypassed", CiaynController::RoutingBypassed, false, false, false, true},
+            {"failed", CiaynController::RoutingFailed, true, false, true, true},
+            {"guard-lost", CiaynController::RoutingGuardLost, true, false, true, true},
+        };
+        for (const Case& k : cases) {
+            QFile f(fx.path(QStringLiteral("safety")));
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write(k.safety);
+            f.close();
+            QVERIFY(waitStatus(c));
+            QVERIFY2(c.routingState() == k.state, k.safety);
+            QVERIFY2(c.muted() == k.muted, k.safety);
+            QVERIFY2(c.canStart() == k.canStart, k.safety);
+            QVERIFY2(c.canRetry() == k.canRetry, k.safety);
+            QVERIFY2(c.routingEnabled() == k.enabled, k.safety);
+            // "Processing" is shown for exactly one state.
+            QVERIFY2((c.routingStateText() == QStringLiteral("Processing"))
+                         == (k.state == CiaynController::RoutingActive), k.safety);
+        }
+        fx.unflag(QStringLiteral("guard"));
+        fx.unflag(QStringLiteral("safety"));
+        QVERIFY(waitStatus(c));
+        QCOMPARE(c.routingState(), CiaynController::RoutingGuardMissing);
+        QVERIFY(c.canStart());
+        QVERIFY(fx.commands().isEmpty());   // polling never changes anything
+    }
+
+    void firstStartIsConfirmedOnce()
+    {
+        Fixture fx(kFakeHelperM19);
+        fx.flag(QStringLiteral("guard"));
+        AppSettings settings(fx.path(QStringLiteral("gui.ini")));
+        CiaynController c(fx.config(), &settings);
+        QVERIFY(waitStatus(c));
+        QSignalSpy ask(&c, &CiaynController::startConfirmationRequested);
+        c.enableRouting();
+        QCOMPARE(ask.count(), 1);
+        QVERIFY(!c.busy());
+        QVERIFY(fx.commands().isEmpty());          // nothing started before the confirmation
+        c.confirmStart();
+        QString name;
+        bool ok = false;
+        QVERIFY(waitCommand(c, &name, &ok));
+        QVERIFY(ok && name == QStringLiteral("enable"));
+        QVERIFY(settings.routingIntroAccepted());
+        QTRY_COMPARE_WITH_TIMEOUT(c.routingState(), CiaynController::RoutingActive, 5000);
+        c.disableRouting();
+        QVERIFY(waitCommand(c));
+        QTRY_COMPARE_WITH_TIMEOUT(c.routingState(), CiaynController::RoutingOff, 5000);
+        QTRY_VERIFY_WITH_TIMEOUT(!c.statusProcess().isRunning(), 5000);
+        c.enableRouting();                         // asked only once
+        QCOMPARE(ask.count(), 1);
+        QVERIFY(c.busy());
+        QVERIFY(waitCommand(c));
+    }
+
+    void missingGuardIsInstalledOnlyOnRequest()
+    {
+        Fixture fx(kFakeHelperM19);
+        AppSettings settings(fx.path(QStringLiteral("gui.ini")));
+        CiaynController c(fx.config(), &settings);
+        QVERIFY(waitStatus(c));
+        QCOMPARE(c.routingState(), CiaynController::RoutingGuardMissing);
+        QSignalSpy askGuard(&c, &CiaynController::guardInstallRequested);
+        QSignalSpy askStart(&c, &CiaynController::startConfirmationRequested);
+        c.enableRouting();
+        QCOMPARE(askGuard.count(), 1);
+        QVERIFY(fx.commands().isEmpty());          // never installed silently
+        c.installGuard();
+        QString name;
+        QVERIFY(waitCommand(c, &name));
+        QCOMPARE(name, QStringLiteral("guard-install"));
+        QVERIFY(fx.commands().last().endsWith(QStringLiteral("guard install")));
+        QTRY_COMPARE_WITH_TIMEOUT(askStart.count(), 1, 3000);   // then the first-start confirmation
+        QVERIFY(!fx.commands().join(QLatin1Char('|')).contains(QStringLiteral("enable")));
+    }
+
+    void failedRoutingOffersRetryAndStop()
+    {
+        Fixture fx(kFakeHelperM19);
+        fx.flag(QStringLiteral("guard"));
+        fx.flag(QStringLiteral("fail-enable"));
+        AppSettings settings(fx.path(QStringLiteral("gui.ini")));
+        settings.setRoutingIntroAccepted(true);
+        CiaynController c(fx.config(), &settings);
+        QVERIFY(waitStatus(c));
+        c.enableRouting();
+        bool ok = true;
+        QVERIFY(waitCommand(c, nullptr, &ok));
+        QVERIFY(!ok);
+        QTRY_COMPARE_WITH_TIMEOUT(c.routingState(), CiaynController::RoutingFailed, 5000);
+        QVERIFY(c.muted() && c.canRetry() && c.routingEnabled() && !c.canStart());
+        QVERIFY(c.failureText().startsWith(QStringLiteral("E4")));
+        fx.unflag(QStringLiteral("fail-enable"));
+        c.retry();
+        QString name;
+        QVERIFY(waitCommand(c, &name, &ok));
+        QVERIFY(ok && name == QStringLiteral("retry"));
+        QVERIFY(fx.commands().last().endsWith(QStringLiteral("retry")));
+        // (a status request queued before the retry may still report "failed")
+        QTRY_COMPARE_WITH_TIMEOUT(c.routingState(), CiaynController::RoutingActive, 5000);
+        fx.flag(QStringLiteral("held"));
+        QVERIFY(waitStatus(c));
+        QCOMPARE(c.heldStreams(), QStringList{QStringLiteral("player → hdmi")});
+        QCOMPARE(c.routingState(), CiaynController::RoutingActive);   // held streams never change "processing"
+    }
+
     void settingsPersist()
     {
         QTemporaryDir sdir;

@@ -102,18 +102,92 @@ CiaynController::RoutingState CiaynController::routingState() const noexcept
         return transitional_;
     if (!helperAvailable_ || statusError_)
         return hasStatus_ ? RoutingError : RoutingUnknown;
-    if (!status_.valid || pipewireState_ != PipeWireConnected)
+    if (!status_.valid)
+        return RoutingUnknown;
+    if (status_.hasSafety) {
+        // M19: the helper's safety state decides; "processing" (Active) only
+        // when the engine's output latch is open behind an effective guard.
+        const QString& s = status_.safety;
+        if (s == QStringLiteral("off"))
+            return status_.guardInstalled ? RoutingOff : RoutingGuardMissing;
+        if (s == QStringLiteral("arming"))
+            return RoutingSecuring;
+        if (s == QStringLiteral("stopping"))
+            return RoutingStopping;
+        if (s == QStringLiteral("starting"))
+            return RoutingStarting;
+        if (s == QStringLiteral("ready-idle"))
+            return RoutingReadyIdle;
+        if (s == QStringLiteral("processing"))
+            return RoutingActive;
+        if (s == QStringLiteral("bypassed"))
+            return RoutingBypassed;
+        if (s == QStringLiteral("failed"))
+            return RoutingFailed;
+        if (s == QStringLiteral("guard-lost"))
+            return RoutingGuardLost;
+        return RoutingUnknown;   // unavailable (PipeWire) or unknown
+    }
+    if (pipewireState_ != PipeWireConnected)
         return RoutingUnknown;
     if (status_.running)
         return status_.bypassed ? RoutingBypassed : RoutingActive;
     return RoutingOff;
 }
 
+bool CiaynController::routingEnabled() const noexcept
+{
+    if (!status_.valid)
+        return false;
+    if (status_.hasSafety)
+        return status_.safety != QStringLiteral("off")
+               && (status_.safety != QStringLiteral("unavailable") || !status_.routingMode.isEmpty());
+    return status_.running;
+}
+
+bool CiaynController::canStart() const noexcept
+{
+    if (!status_.valid || pipewireState_ != PipeWireConnected)
+        return false;
+    return status_.hasSafety ? status_.safety == QStringLiteral("off") : !status_.running;
+}
+
+bool CiaynController::canRetry() const noexcept
+{
+    // Retry re-runs the enable sequence of the recorded routing; a stray
+    // gate without routing (failed, no mode) is fixed with Stop instead.
+    return status_.valid && status_.hasSafety && !status_.routingMode.isEmpty()
+           && (status_.safety == QStringLiteral("failed") || status_.safety == QStringLiteral("guard-lost"));
+}
+
+bool CiaynController::muted() const noexcept
+{
+    if (!status_.valid || !status_.hasSafety)
+        return false;
+    const QString& s = status_.safety;
+    return s != QStringLiteral("off") && s != QStringLiteral("bypassed") && s != QStringLiteral("processing")
+           && s != QStringLiteral("unavailable");
+}
+
+QString CiaynController::failureText() const
+{
+    if (!status_.valid || !status_.hasSafety || status_.failureStep.isEmpty())
+        return {};
+    return status_.failureDetail.isEmpty()
+               ? status_.failureStep
+               : QStringLiteral("%1: %2").arg(status_.failureStep, status_.failureDetail);
+}
+
 QString CiaynController::routingStateText() const
 {
     switch (routingState()) {
     case RoutingOff:        return tr("Off");
-    case RoutingActive:     return tr("Active");
+    case RoutingActive:     return status_.hasSafety ? tr("Processing") : tr("Active");
+    case RoutingSecuring:   return tr("Securing…");
+    case RoutingReadyIdle:  return tr("Ready (no audio)");
+    case RoutingFailed:     return tr("Failed — muted");
+    case RoutingGuardLost:  return tr("Guard lost — muted");
+    case RoutingGuardMissing: return tr("Off (guard not installed)");
     case RoutingBypassed:   return tr("Bypassed");
     case RoutingStarting:   return tr("Starting…");
     case RoutingStopping:   return tr("Stopping…");
@@ -156,14 +230,25 @@ QString CiaynController::displayedPreset() const
 
 QStringList CiaynController::baseArguments() const
 {
-    if (config_.audioBinaryPath.isEmpty())
-        return {};
-    return {QStringLiteral("--binary"), config_.audioBinaryPath};
+    QStringList a = config_.helperTestArgs;
+    if (!config_.audioBinaryPath.isEmpty())
+        a << QStringLiteral("--binary") << config_.audioBinaryPath;
+    return a;
 }
 
 QStringList CiaynController::statusArguments() const
 {
-    return {QStringLiteral("status"), QStringLiteral("--json")};
+    return config_.helperTestArgs + QStringList{QStringLiteral("status"), QStringLiteral("--json")};
+}
+
+QStringList CiaynController::retryArguments() const
+{
+    return baseArguments() << QStringLiteral("retry");
+}
+
+QStringList CiaynController::guardInstallArguments() const
+{
+    return config_.helperTestArgs + QStringList{QStringLiteral("guard"), QStringLiteral("install")};
 }
 
 QStringList CiaynController::enableArguments(const QString& preset) const
@@ -175,16 +260,17 @@ QStringList CiaynController::enableArguments(const QString& preset) const
         a << QStringLiteral("--preset") << preset;
     if (!config_.presetDir.isEmpty())
         a << QStringLiteral("--preset-dir") << config_.presetDir;
-    if (!config_.testTargetSink.isEmpty())
-        a << QStringLiteral("--target-sink") << config_.testTargetSink;
     return a;
 }
 
-QStringList CiaynController::disableArguments() const { return {QStringLiteral("disable")}; }
+QStringList CiaynController::disableArguments() const
+{
+    return config_.helperTestArgs + QStringList{QStringLiteral("disable")};
+}
 
 QStringList CiaynController::bypassArguments(bool on) const
 {
-    return {QStringLiteral("bypass"), on ? QStringLiteral("on") : QStringLiteral("off")};
+    return config_.helperTestArgs + QStringList{QStringLiteral("bypass"), on ? QStringLiteral("on") : QStringLiteral("off")};
 }
 
 QStringList CiaynController::restartArguments(const QString& preset) const
@@ -193,8 +279,6 @@ QStringList CiaynController::restartArguments(const QString& preset) const
     a << QStringLiteral("restart") << QStringLiteral("--preset") << preset;
     if (!config_.presetDir.isEmpty())
         a << QStringLiteral("--preset-dir") << config_.presetDir;
-    if (!config_.testTargetSink.isEmpty())
-        a << QStringLiteral("--target-sink") << config_.testTargetSink;
     return a;
 }
 
@@ -296,12 +380,40 @@ void CiaynController::enableRouting()
         setError(tr("Cannot enable routing: PipeWire is not available."));
         return;
     }
+    if (status_.valid && status_.hasSafety && !status_.guardInstalled) {
+        emit guardInstallRequested();       // never installed silently
+        return;
+    }
+    if (status_.valid && status_.hasSafety && settings_ != nullptr && !settings_->routingIntroAccepted()) {
+        emit startConfirmationRequested();  // first start: explain the brief mute
+        return;
+    }
     // With user presets (M17) the engine reads the startup selection itself.
     const QString preset = startupHandler_ ? QString() : selectedPreset_;
     commandPreset_ = preset;
     startCommand(QStringLiteral("enable"), enableArguments(preset), RoutingStarting,
                  preset.isEmpty() ? tr("Enabling routing (startup preset)…")
                                   : tr("Enabling routing (%1 preset)…").arg(preset));
+}
+
+void CiaynController::confirmStart()
+{
+    if (settings_ != nullptr)
+        settings_->setRoutingIntroAccepted(true);
+    enableRouting();
+}
+
+void CiaynController::installGuard()
+{
+    startAfterGuard_ = true;
+    startCommand(QStringLiteral("guard-install"), guardInstallArguments(), RoutingUnknown,
+                 tr("Installing the CiAYN gate guard…"));
+}
+
+void CiaynController::retry()
+{
+    startCommand(QStringLiteral("retry"), retryArguments(), RoutingSecuring,
+                 tr("Retrying: securing routing (applications stay muted)…"));
 }
 
 void CiaynController::disableRouting()
@@ -312,7 +424,7 @@ void CiaynController::disableRouting()
 
 void CiaynController::setBypass(bool on)
 {
-    if (!routingRunning()) {
+    if (!routingRunning() && !bypassed()) {
         setError(tr("Bypass needs active routing."));
         return;
     }
@@ -405,10 +517,17 @@ void CiaynController::onCommandFinished(const HelperResult& result)
     } else {
         setError(result.describeFailure(tr("Command '%1'").arg(command)));
     }
+    const bool continueStart = command == QStringLiteral("guard-install") && ok && startAfterGuard_;
+    if (command == QStringLiteral("guard-install"))
+        startAfterGuard_ = false;
     emit operationChanged();
     emit statusChanged();
     emit commandFinished(command, ok);
     refresh();
+    if (continueStart) {
+        status_.guardInstalled = true;   // until the next status confirms it
+        enableRouting();                 // the first-start confirmation, if due
+    }
 }
 
 // ---------------------------------------------------------------- preset info

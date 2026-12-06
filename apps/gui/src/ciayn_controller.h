@@ -49,6 +49,17 @@ class CiaynController final : public QObject {
     Q_PROPERTY(RoutingState routingState READ routingState NOTIFY statusChanged)
     Q_PROPERTY(QString routingStateText READ routingStateText NOTIFY statusChanged)
     Q_PROPERTY(bool routingRunning READ routingRunning NOTIFY statusChanged)
+    // M19: routing is turned on (also while failed / muted): Stop applies.
+    Q_PROPERTY(bool routingEnabled READ routingEnabled NOTIFY statusChanged)
+    // Routing is off and can be turned on.
+    Q_PROPERTY(bool canStart READ canStart NOTIFY statusChanged)
+    // failed / guard-lost: Retry applies.
+    Q_PROPERTY(bool canRetry READ canRetry NOTIFY statusChanged)
+    // Every state but off and bypassed keeps applications silent.
+    Q_PROPERTY(bool muted READ muted NOTIFY statusChanged)
+    Q_PROPERTY(QString failureText READ failureText NOTIFY statusChanged)
+    Q_PROPERTY(QStringList heldStreams READ heldStreams NOTIFY statusChanged)
+    Q_PROPERTY(bool guardInstalled READ guardInstalled NOTIFY statusChanged)
     Q_PROPERTY(bool bypassed READ bypassed NOTIFY statusChanged)
     Q_PROPERTY(bool healthy READ healthy NOTIFY statusChanged)
     Q_PROPERTY(QStringList issues READ issues NOTIFY statusChanged)
@@ -96,6 +107,12 @@ public:
         RoutingStopping,
         RoutingRestarting,
         RoutingError,
+        // M19 (fail-closed routing, from the helper's "safety"):
+        RoutingSecuring,       // arming: gate and guard being set up (muted)
+        RoutingReadyIdle,      // on and ready, no audio playing
+        RoutingFailed,         // failed: applications muted; Retry / Turn off
+        RoutingGuardLost,      // the guard is no longer effective: muted; Retry
+        RoutingGuardMissing,   // off, and the gate guard is not installed
     };
     Q_ENUM(RoutingState)
 
@@ -104,10 +121,14 @@ public:
         QString audioBinaryPath;   // ciayn-audio (passed as --binary); may be empty
         int pollIntervalMs{1500};
         int statusTimeoutMs{8000};
-        int commandTimeoutMs{25000};
+        // enable / retry restart WirePlumber and wait for the engine (systemd
+    // start timeout 30 s), so commands get more time than in M14.
+    int commandTimeoutMs{90000};
         bool autoPoll{true};
-        // Testing only: restrict enable/restart to one sink (--target-sink).
-        QString testTargetSink;
+        // Testing only: global helper options for a private test stack
+        // (--test-units ciayn-test-… --test-runtime DIR …), put before every
+        // command.
+        QStringList helperTestArgs;
         // User preset directory passed to enable/restart (--preset-dir, M17);
         // empty: the helper's default.
         QString presetDir;
@@ -132,6 +153,13 @@ public:
     bool routingRunning() const noexcept { return status_.valid && status_.running; }
     bool bypassed() const noexcept { return status_.valid && status_.bypassed; }
     bool healthy() const noexcept { return !status_.valid || status_.healthy; }
+    bool routingEnabled() const noexcept;
+    bool canStart() const noexcept;
+    bool canRetry() const noexcept;
+    bool muted() const noexcept;
+    QString failureText() const;
+    QStringList heldStreams() const { return status_.valid ? status_.heldStreams : QStringList{}; }
+    bool guardInstalled() const noexcept { return status_.valid && status_.guardInstalled; }
     QStringList issues() const { return status_.issues; }
     QStringList recovery() const { return status_.recovery; }
     QStringList streams() const { return status_.streamsIntoCiayn; }
@@ -203,6 +231,8 @@ public:
     QStringList bypassArguments(bool on) const;
     QStringList restartArguments(const QString& preset) const;
     QStringList presetInfoArguments(const QString& preset, int rate) const;
+    QStringList retryArguments() const;
+    QStringList guardInstallArguments() const;
 
     // Test access.
     const HelperProcess& statusProcess() const { return statusProc_; }
@@ -210,7 +240,14 @@ public:
 
 public slots:
     void refresh();
+    // Turn routing on. Before the first start the user confirms what it does
+    // (startConfirmationRequested -> confirmStart); without the gate guard
+    // the user is asked to install it (guardInstallRequested ->
+    // installGuard). Neither happens silently.
     void enableRouting();
+    void confirmStart();
+    void installGuard();
+    void retry();
     void disableRouting();
     void setBypass(bool on);
     // Selects a preset. While routing runs, a different preset needs a
@@ -227,6 +264,8 @@ signals:
     void presetInfoChanged();
     void operationChanged();
     void presetConfirmationRequested(const QString& preset);
+    void startConfirmationRequested();
+    void guardInstallRequested();
     void commandFinished(const QString& command, bool ok);
     void statusReceived();
 
@@ -263,6 +302,7 @@ private:
     QString pendingPreset_;
     QString commandName_;
     QString commandPreset_;
+    bool startAfterGuard_{false};
 
     QVariantMap presetInfo_;
     QString presetInfoError_;

@@ -5,11 +5,17 @@ Manual, not CTest.
 Usage: live_gui_transfer.py <ciayn-audio-gui> <ciayn-audio> <ciayn-presets> <work dir>
 Needs numpy (signal analysis).
 
-Uses ONLY a temporary null sink (ciayn-test-gui-transfer, priority 1, never
-made the default), a TEMPORARY preset directory under <work dir> (the user's
-~/.config/CiAYN is never read or written), and the real tools/ciayn-routing
-with the transient unit restricted to that sink (--target-sink); the engine
-runs `--preset startup --preset-dir <tmp>`.
+M19 follow-up: runs on a PRIVATE PipeWire + WirePlumber
+(tests/live/measure_rig.py: ciayn-test-<id> user units, private HOME / XDG)
+whose default output is the test sink ciayn-test-gui-transfer, with a
+TEMPORARY preset directory under <work dir> (the user's ~/.config/CiAYN is
+never read or written - checked), and the real tools/ciayn-routing
+(--test-units / --test-runtime; the GUI passes them on every helper call);
+the engine runs `--preset startup --preset-dir <tmp>`. The real session is
+never touched (checked). Every original M18 check and threshold is kept;
+changes are marked "M19 port". Added for M19 (fail-closed): no unprocessed
+block at all during the restart (M18 played the stream unprocessed until
+the new engine took over), and the player never linked around the gate.
 
   0. P1 transfer (ceiling -10 dB, width 0, EQ +6 dB at 1 kHz) is created with
      ciayn-presets and set as startup; an empty library is backed up to
@@ -33,6 +39,7 @@ runs `--preset startup --preset-dir <tmp>`.
      engine process until the explicit restart; pw-top 0 xruns; the default
      output unchanged; nothing left behind; ~/.config/CiAYN untouched.
 """
+
 
 import importlib.machinery
 import importlib.util
@@ -75,6 +82,13 @@ def load(name, path):
 
 rv = load("routing_validation", os.path.join(ROOT, "tools", "routing_validation.py"))
 pv = rv.pv
+sys.path.insert(0, os.path.join(ROOT, "tests", "live"))
+import measure_rig  # noqa: E402
+RIG = None
+# M19 port: CiAYN's nodes in pw-top (until M18 "ciayn-audio-sink" was the
+# engine's capture node; since M19 it is the gate): all three are checked.
+CIAYN_NODES = ("ciayn-audio-sink", "ciayn-audio-capture", "ciayn-audio-output")
+PLAYER, RECORDER = "ciayn-gui-xfer-play", "ciayn-gui-xfer-rec"
 
 
 def tree_state(path):
@@ -94,22 +108,17 @@ def tree_state(path):
 
 
 def unit_state():
-    return rv.run(["systemctl", "--user", "show", "ciayn-audio-routing.service",
-                   "--property=ActiveState"]).stdout.strip().split("=")[-1]
+    # M19 port: the private stack's engine unit (was ciayn-audio-routing.service).
+    return RIG.unit_state()
 
 
 def main_pid():
-    out = rv.run(["systemctl", "--user", "show", "ciayn-audio-routing.service",
-                  "--property=MainPID"]).stdout.strip().split("=")[-1]
-    return int(out) if out.isdigit() and int(out) > 0 else None
+    return RIG.main_pid()
 
 
 def routing_status():
-    rc, out = rv.routing_cli("status", "--json")
-    try:
-        return json.loads(out[out.index("{"):])
-    except ValueError:
-        return {}
+    st = RIG.status()
+    return {} if "_raw" in st else st
 
 
 def db(v):
@@ -186,9 +195,11 @@ def main():
     os.chmod(work, stat.S_IRWXU)
     signal.signal(signal.SIGTERM, rv._terminate)
     signal.signal(signal.SIGHUP, rv._terminate)
-    if not rv.startup_guard():
-        return 1
+    global RIG
     user_before = tree_state(USER_CONFIG)
+    # M19 port: a private stack whose default output is the test sink (was
+    # rv.startup_guard() + rv.TestSink(SINK, 1) on the real session).
+    RIG = measure_rig.Rig(binary, tool, sinks=(SINK,))
     default_before = rv.Graph().default_sink()
     configured_before = rv.default_metadata().get("default.configured.audio.sink")
     print(f"default output before: {default_before}; configured: {configured_before}")
@@ -210,14 +221,16 @@ def main():
     rc, out = Presets(tool, empty_dir).run("backup", "--output", os.path.join(xfer, "empty.ciayn-backup"))
     check(rc == 0, f"empty library backed up ({out.get('entries', out)})")
 
-    guardian = rv.Guardian([[sys.executable, "-I", HELPER, "disable"]])
-    sink = None
+    guardian = rv.Guardian(RIG.guardian_cmds())
     procs = rv.Procs()
     marks = {}
+    mon = measure_rig.link_monitor(RIG)
+    t_on = None
+    problems = ["not closed"]
     try:
-        sink = rv.TestSink(SINK, 1)
         print("\n== 0. Routing with the startup preset, test signal")
-        rc, out = rv.routing_cli("--binary", binary, "enable", "--target-sink", SINK, "--preset-dir", pdir)
+        t_on = time.monotonic()
+        rc, out = RIG.enable("startup", pdir)   # M19 port: was enable --target-sink SINK (default startup)
         g, t = rv.wait_for(lambda g: g.id("ciayn-audio-sink") is not None, 8)
         pid0 = main_pid()
         check(rc == 0 and t is not None and pid0 is not None, f"routing enabled (MainPID {pid0})")
@@ -231,7 +244,7 @@ def main():
         x[quiet] = rng.uniform(-0.1, 0.1, size=(int(quiet.sum()), 2))
         pv.write_wav_f32(sig_path, x.astype(np.float32), RATE)
         rec_path = os.path.join(work, "rec.wav")
-        rv.player(procs, "ciayn-gui-xfer-play", sig_path, SINK)
+        rv.player(procs, "ciayn-gui-xfer-play", sig_path)   # M19 port: the default output = SINK
         ok = rv.recorder(procs, "ciayn-gui-xfer-rec", rec_path,
                          ["ciayn-gui-xfer-play:output_FL", "ciayn-gui-xfer-play:output_FR",
                           f"{SINK}:monitor_FL", f"{SINK}:monitor_FR"])
@@ -252,10 +265,8 @@ def main():
               f"signal through CiAYN; engine runs P1 from startup ({es.get('preset')!r}); socket {ctl.sock}")
 
         print("\n== 1-4. Export / import / backup / restore through the GUI")
-        env = dict(os.environ, QT_QPA_PLATFORM="offscreen", CIAYN_GUI_TEST_TARGET_SINK=SINK,
-                   CIAYN_LIVE_HOLD_MS="4000", CIAYN_LIVE_TRANSFER_DIR=xfer)
-        env.pop("CIAYN_CONTROL_SOCKET", None)
-        env.pop("CIAYN_PRESET_DIR", None)
+        # M19 port: helper calls drive the private stack (was CIAYN_GUI_TEST_TARGET_SINK).
+        env = RIG.gui_env(True, {"CIAYN_LIVE_HOLD_MS": "4000", "CIAYN_LIVE_TRANSFER_DIR": xfer})
         cmd = [gui, "--self-test-live-transfer", "--helper", HELPER, "--binary", binary,
                "--preset-dir", pdir, "--settings", os.path.join(work, "gui.ini")]
         p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env,
@@ -295,7 +306,7 @@ def main():
 
         print("\n== 5. Restart: the engine starts with the (updated) startup preset")
         mark("restart")
-        rc, out = rv.routing_cli("--binary", binary, "restart", "--target-sink", SINK, "--preset-dir", pdir)
+        rc, out = RIG.restart(None, pdir)   # M19 port: was restart --target-sink SINK (default startup)
         pid2 = None
         for _ in range(80):
             pid2 = main_pid()
@@ -414,28 +425,42 @@ def main():
               f"t={'none' if first_engine is None else f'{first_engine:.3f}'} s (status processing at "
               f"{restarted_at:.3f} s); from its first block on: "
               f"{int(engine_blocks.sum())} blocks, all mono, peak {tail_peak:.2f} dBFS (<= -12)")
-        errs = [int(r[8]) for r in top_after if r[-1] in ("ciayn-audio-sink", "ciayn-audio-output") and r[8].isdigit()]
+        errs = [int(r[8]) for r in top_after if r[-1] in CIAYN_NODES and r[8].isdigit()]
         for r in top_after:
             print("    pw-top: " + " ".join(r))
         check(errs and max(errs) == 0, f"pw-top: 0 xruns/errors on CiAYN's nodes ({errs})")
         check(routing_status().get("default_sink") == default_before, "default output unchanged while testing")
+
+        # M19 additions (fail-closed). The M18 routing played the stream
+        # unprocessed while the engine restarted (the check above still
+        # allows that prefix); now no unprocessed (stereo) block may appear
+        # anywhere in the restart span, and the player is never linked
+        # around the gate while routing is on.
+        check(not stereo.any(), f"M19 fail-closed: no unprocessed block during the restart "
+              f"({int(stereo.sum())} stereo of {int(energetic.sum())} energetic blocks)")
+        direct = measure_rig.direct_links(mon, PLAYER, allowed=(RECORDER,), t_from=t_on, t_to=time.monotonic())
+        into_gate = measure_rig.gate_links(mon, PLAYER)
+        check(not direct and into_gate, "M19 fail-closed: while routing was on (GUI phase, CLI update, restart) "
+              f"the player was never linked to anything but CiAYN's gate ({direct[:4]}; {len(into_gate)} links "
+              f"into the gate seen by the monitor)")
     finally:
         procs.cleanup()
         if unit_state() in ("active", "activating"):
-            rv.routing_cli("disable")
-        if sink is not None:
-            sink.destroy()
-        guardian.dismiss()
+            RIG.cli("disable")
         print("\n== 6. Cleanup")
-        g, _ = rv.wait_for(lambda g: g.id(SINK) is None and g.id("ciayn-audio-sink") is None, 5)
+        g, _ = rv.wait_for(lambda g: g.id("ciayn-audio-sink") is None, 5)
         left = sorted(str(p.get("node.name")) for p in g.nodes.values()
-                      if str(p.get("node.name", "")).startswith("ciayn"))
+                      if str(p.get("node.name", "")).startswith("ciayn") and p.get("node.name") != SINK)
         check(g.default_sink() == default_before
               and rv.default_metadata().get("default.configured.audio.sink") == configured_before,
               f"default output unchanged ({g.default_sink()}), configured default unchanged")
         check(not left and unit_state() not in ("active", "activating"),
-              f"no CiAYN or test nodes left ({left}), transient unit inactive")
-        check(tree_state(USER_CONFIG) == user_before, "the user's ~/.config/CiAYN was not touched")
+              f"no CiAYN or test nodes left ({left}), engine unit inactive")
+        problems = RIG.close()
+        guardian.dismiss()
+    check(tree_state(USER_CONFIG) == user_before, "the user's ~/.config/CiAYN was not touched")
+    check(not problems, "real session unchanged (wireplumber/pipewire services, default output, "
+          f"~/.config/CiAYN, ~/.config/wireplumber, ~/.local/state/wireplumber); no test units left {problems}")
     if FAILURES:
         print(f"\n{len(FAILURES)} check(s) failed.")
         return 1

@@ -18,6 +18,7 @@
 #include <ciayn/presets/startup.hpp>
 
 #include "control_host.hpp"
+#include "gate.hpp"
 #include "instance_lock.hpp"
 #include "smart_filter.hpp"
 
@@ -309,6 +310,7 @@ void print_usage(const char* program)
 {
     std::printf("Usage: %s [--preset neutral|demo|startup|custom:ID] [--preset-dir DIR]\n"
                 "          [--smart [--smart-target JSON]] [--control-socket PATH|none]\n"
+                "       %s --gate ensure|remove|status [--smart-target JSON]\n"
                 "\n"
                 "  --preset neutral  Transparent processing: flat FIR (511-sample delay at\n"
                 "                    1023 taps), clarity/surround/reverb off, limiter at\n"
@@ -334,10 +336,15 @@ void print_usage(const char* program)
                 "                    must be absolute, in an existing directory owned by you\n"
                 "                    with mode 0700 (exit 2 otherwise, 3 if in use).\n"
                 "                    'none' disables runtime control.\n"
+                "  --gate CMD        The gate (M19): the lingering ciayn-audio-sink node\n"
+                "                    applications are routed into. ensure: create or reuse\n"
+                "                    exactly one; remove: remove every gate; status: list.\n"
+                "                    Prints one JSON object. Exit 1 when PipeWire is\n"
+                "                    unavailable or the operation failed.\n"
                 "  --help            Show this help.\n"
                 "\n"
                 "System-wide routing is normally controlled with tools/ciayn-routing.\n",
-                program);
+                program, program);
 }
 
 } // namespace
@@ -352,11 +359,16 @@ int main(int argc, char* argv[])
     std::string preset_dir;
     bool smart = false;
     const char* smart_target = nullptr;
+    std::string gate_command;
     ciayn::app::ControlOption control_option;
 
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--smart") == 0) {
             smart = true;
+            continue;
+        }
+        if (std::strcmp(argv[i], "--gate") == 0 && i + 1 < argc) {
+            gate_command = argv[++i];
             continue;
         }
         if (std::strcmp(argv[i], "--smart-target") == 0 && i + 1 < argc && argv[i + 1][0] == '{') {
@@ -393,6 +405,21 @@ int main(int argc, char* argv[])
         std::fprintf(stderr, "Invalid argument: %s\n\n", argv[i]);
         print_usage(argv[0]);
         return 2;
+    }
+
+    if (!gate_command.empty()) {
+        // `--gate ensure|remove|status [--smart-target J]`: nothing else.
+        if (smart || preset_request != "neutral" || !preset_dir.empty()
+            || control_option.kind != ciayn::app::ControlOption::Kind::default_path) {
+            std::fprintf(stderr, "--gate takes only --smart-target\n\n");
+            print_usage(argv[0]);
+            return 2;
+        }
+        pw_init(&argc, &argv);
+        const int status = ciayn::app::gate::run_gate_command(
+            gate_command, smart_target != nullptr ? std::optional<std::string>(smart_target) : std::nullopt);
+        pw_deinit();
+        return status;
     }
 
     if (smart_target != nullptr && !smart) {

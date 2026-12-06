@@ -1,4 +1,4 @@
-# CiAYN Audio - Runtime Control API (v1, Milestone 15; M16, M17 and M18 additions)
+# CiAYN Audio - Runtime Control API (v1, Milestone 15; M16, M17, M18 and M19 additions)
 
 ## Purpose
 
@@ -254,6 +254,33 @@ detects a **replaced** file, without the GUI:
 - Startup resolution never reads the library while a restore holds it: it
   retries for up to 10 s, then starts neutral with a "busy"
   `startup.error`. Details in [presets.md](presets.md#readers-during-a-restore).
+
+### Additions in M19 (protocol still v1)
+
+**Readiness and the output latch.** In smart mode (`ciayn-audio --smart`),
+the engine's output passes a latch: zeros until readiness R1–R4 hold. See
+[system-routing.md](system-routing.md#readiness-and-the-output-latch).
+`get_status` gains these fields:
+
+- `readiness`: an object with these members:
+  - `latch_engaged`: smart mode;
+  - `r1_capture_linked`: the capture is linked from the gate;
+  - `r2_output_linked`: the output is linked to a real sink, not the gate;
+  - `r3_prepared`: prepared for the graph's rate;
+  - `r4_latch_open`: the latch passes audio;
+  - `generation`: the preparation generation; each re-prepare starts a new
+    one and closes the latch.
+- `state` is `not_ready` (an existing value) while the latch is engaged and
+  closed, even though cycles are being processed. `processing` therefore
+  means processed audio actually reaches the output. `ciayn-routing`
+  reports `safety = processing` only with `r4_latch_open`.
+- Bridge `counters` gain:
+  - `latch_muted`: processed cycles muted by the latch;
+  - `nonfinite`: cycles whose output contained NaN or Inf; such output is
+    muted and the latch closes.
+
+The manual (non-smart) mode does not engage the latch, so its behaviour is
+unchanged. Clients that ignore unknown fields need no change.
 
 ## Parameters
 
@@ -537,10 +564,15 @@ parameter, at most 16 k floats of reverb clear, and one FIR crossfade.
 ### Live PipeWire validation (`tools/control_validation.py`)
 
 The script uses temporary null sinks and recordings only. It checks the
-default output before and after, and needs the numpy venv:
+default output before and after, and needs the numpy venv. Since M19 it
+runs against a private PipeWire + WirePlumber through
+`tests/live/run_private.py`; smart mode creates CiAYN's lingering gate, so
+phase M runs only there (run directly, it is reported as a failed
+"NOT RUN" check):
 
 ```bash
-python3 -I tools/control_validation.py build/bin/ciayn-audio tools/ciayn-ctl <scratch dir>
+python3 -I tests/live/run_private.py --engine build/bin/ciayn-audio --presets build/bin/ciayn-presets -- \
+    tools/control_validation.py build/bin/ciayn-audio tools/ciayn-ctl <scratch dir>
 ```
 
 Result on the development machine: **46/46** checks. Graph at 48 kHz; the

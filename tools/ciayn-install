@@ -1,0 +1,656 @@
+#!/usr/bin/env python3
+"""ciayn-install - user-local installation of CiAYN Audio (M19).
+
+Installs a built tree (cmake --install) into a versioned directory under
+~/.local/lib/ciayn and switches to it atomically:
+
+  ~/.local/lib/ciayn/versions/<version>-<hash>/   one immutable tree per build
+  ~/.local/lib/ciayn/current  -> versions/<id>    what everything runs
+  ~/.local/lib/ciayn/previous -> versions/<id>    the rollback target
+  ~/.local/bin/{ciayn-audio-gui,ciayn-routing,ciayn-ctl,ciayn-doctor,ciayn-presets,
+               ciayn-install}
+                                                  small launchers (exec current/…)
+  ~/.local/share/applications/ciayn-audio.desktop desktop entry (with the GUI)
+  ~/.local/share/icons/hicolor/scalable/apps/ciayn-audio.svg
+  ~/.local/share/ciayn-audio/install-manifest.json  every file with SHA-256
+
+Nothing is installed system-wide and nothing needs root. Your presets and
+settings (~/.config/CiAYN) are never read, written or removed. Routing is
+not enabled by installing, and the WirePlumber gate guard is not installed
+by it (the GUI or `ciayn-routing guard install` does that, explicitly); an
+already installed guard is updated to the installed version.
+
+Commands
+  check   [--build DIR]           Read-only preflight of a build and of HOME.
+  install [--build DIR] [--replace]
+                                  Install or upgrade (the same operation; the
+                                  version replaced becomes "previous").
+  upgrade                         Alias of install.
+  rollback                        Switch current and previous.
+  verify                          Check every installed file against the
+                                  manifest (exit 1 on any difference).
+  status [--json]                 What is installed.
+  uninstall [--disable-routing]   Remove everything installed here (routing must
+                                  be off, or pass --disable-routing). Keeps
+                                  ~/.config/CiAYN.
+
+A build configured with -DCIAYN_TEST_HOOKS=ON (test-only fault injection) is
+refused. Files at a launcher/desktop path that ciayn-install did not write are
+not overwritten unless --replace is given; they are then kept as
+*.ciayn-backup-<time> and restored by uninstall.
+
+Options
+  --home DIR      Use DIR as HOME (isolated testing; XDG variables are
+                  ignored, ciayn-routing is run with --home, no systemctl).
+
+Exit status: 0 ok, 1 failed / verification differences, 2 refused (bad
+build, test hooks, routing enabled, foreign files).
+"""
+
+import argparse
+import datetime
+import hashlib
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import secrets
+import shutil
+import subprocess
+import sys
+
+# Tools are loaded as modules from install trees: never write __pycache__
+# into them (it would change a verified tree).
+sys.dont_write_bytecode = True
+
+HEADER = "# Installed by ciayn-install (CiAYN Audio)."
+MANIFEST_VERSION = 1
+LAUNCHERS = ("ciayn-audio-gui", "ciayn-routing", "ciayn-ctl", "ciayn-doctor", "ciayn-presets", "ciayn-install")
+REQUIRED = ("bin/ciayn-audio", "bin/ciayn-routing", "bin/ciayn-ctl", "bin/ciayn-doctor", "bin/ciayn-install",
+            "bin/ciayn-presets", "bin/ciayn-preset-info",
+            "share/ciayn-audio/build-info.json",
+            "share/ciayn-audio/wireplumber/ciayn/gate-guard.lua",
+            "share/ciayn-audio/wireplumber/90-ciayn-gate-guard.conf")
+# Anything that looks like a test or development executable must never be
+# part of an installed tree.
+FORBIDDEN = re.compile(r"(_test$|^ciayn-control-sim$|^ciayn_pipewire_probe$|^ciayn_pw_filter$)")
+
+
+class Refused(Exception):
+    """A precondition is not met; nothing was changed."""
+
+
+# --------------------------------------------------------------------------
+# Paths
+# --------------------------------------------------------------------------
+
+class Paths:
+    def __init__(self, home=None):
+        isolated = home is not None
+        self.home = os.path.abspath(home) if home else os.path.expanduser("~")
+        env = {} if isolated else os.environ
+        data = env.get("XDG_DATA_HOME") or os.path.join(self.home, ".local", "share")
+        config = env.get("XDG_CONFIG_HOME") or os.path.join(self.home, ".config")
+        self.root = os.path.join(self.home, ".local", "lib", "ciayn")
+        self.versions = os.path.join(self.root, "versions")
+        self.current = os.path.join(self.root, "current")
+        self.previous = os.path.join(self.root, "previous")
+        self.bindir = os.path.join(self.home, ".local", "bin")
+        self.desktop = os.path.join(data, "applications", "ciayn-audio.desktop")
+        self.icon = os.path.join(data, "icons", "hicolor", "scalable", "apps", "ciayn-audio.svg")
+        self.state_dir = os.path.join(data, "ciayn-audio")
+        self.manifest = os.path.join(self.state_dir, "install-manifest.json")
+        self.legacy_manifest = os.path.join(self.state_dir, "manifest.json")   # Milestone 13
+        self.presets = os.path.join(config, "CiAYN")                          # never touched
+
+    def launcher(self, name):
+        return os.path.join(self.bindir, name)
+
+
+# --------------------------------------------------------------------------
+# Small helpers
+# --------------------------------------------------------------------------
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 16), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def tree_files(root):
+    """{relative path: sha256} of every regular file in root."""
+    out = {}
+    for base, dirs, names in os.walk(root):
+        dirs.sort()
+        for n in sorted(names):
+            p = os.path.join(base, n)
+            if os.path.islink(p) or not os.path.isfile(p):
+                raise RuntimeError(f"unexpected non-regular file in the install tree: {p}")
+            out[os.path.relpath(p, root)] = sha256_file(p)
+    return out
+
+
+def tree_hash(files):
+    h = hashlib.sha256()
+    for rel in sorted(files):
+        h.update(rel.encode() + b"\0" + files[rel].encode() + b"\n")
+    return h.hexdigest()
+
+
+def now_stamp():
+    return datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+
+
+def load_manifest(paths):
+    try:
+        with open(paths.manifest) as f:
+            m = json.load(f)
+        return m if m.get("version") == MANIFEST_VERSION else None
+    except (OSError, ValueError):
+        return None
+
+
+def write_manifest(paths, m):
+    os.makedirs(paths.state_dir, exist_ok=True)
+    tmp = paths.manifest + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(m, f, indent=2, sort_keys=True)
+    os.replace(tmp, paths.manifest)
+
+
+def link_target(path):
+    """The version id a current/previous symlink points at, or None."""
+    if not os.path.islink(path):
+        return None
+    return os.path.basename(os.readlink(path).rstrip("/"))
+
+
+def set_link(path, version_id):
+    """Atomic symlink switch (relative, so the tree can be moved as a whole)."""
+    tmp = f"{path}.tmp-{secrets.token_hex(4)}"
+    os.symlink(os.path.join("versions", version_id), tmp)
+    os.replace(tmp, path)
+
+
+def remove_link(path):
+    if os.path.islink(path):
+        os.remove(path)
+
+
+def read_build_info(tree):
+    with open(os.path.join(tree, "share", "ciayn-audio", "build-info.json")) as f:
+        return json.load(f)
+
+
+def load_routing(tree):
+    """tools/ciayn-routing of an install tree, as a module (read-only use)."""
+    path = os.path.join(tree, "bin", "ciayn-routing")
+    loader = importlib.machinery.SourceFileLoader("ciayn_routing_installed", path)
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+def routing_cmd(paths, args, tree, *argv):
+    cmd = [sys.executable, os.path.join(tree, "bin", "ciayn-routing")]
+    if args.home:
+        cmd += ["--home", paths.home]
+    return subprocess.run(cmd + list(argv), capture_output=True, text=True, timeout=180)
+
+
+def routing_enabled(paths, args, tree):
+    """The enabled routing mode, or None; read from files only (no PipeWire)."""
+    cr = load_routing(tree)
+    r = cr.current_routing(cr.Paths(paths.home if args.home else None), cr.Names())
+    return r.mode if r is not None else None
+
+
+# --------------------------------------------------------------------------
+# Build checks
+# --------------------------------------------------------------------------
+
+def cmake_cache(build):
+    out = {}
+    try:
+        with open(os.path.join(build, "CMakeCache.txt")) as f:
+            for line in f:
+                m = re.match(r"^([A-Za-z0-9_]+):[A-Z]+=(.*)$", line.strip())
+                if m:
+                    out[m.group(1)] = m.group(2)
+    except OSError:
+        raise Refused(f"{build} is not a CMake build directory (no CMakeCache.txt)")
+    return out
+
+
+def truthy(v):
+    return str(v).upper() in ("ON", "1", "TRUE", "YES", "Y")
+
+
+def check_build(build):
+    """Problems (refusals) and notes for a build directory."""
+    problems, notes = [], []
+    try:
+        cache = cmake_cache(build)
+    except Refused as e:
+        return [str(e)], notes
+    if truthy(cache.get("CIAYN_TEST_HOOKS", "OFF")):
+        problems.append("the build has CIAYN_TEST_HOOKS=ON (test-only fault injection): reconfigure with "
+                        "-DCIAYN_TEST_HOOKS=OFF and rebuild")
+    if not truthy(cache.get("CIAYN_BUILD_PIPEWIRE", "OFF")):
+        problems.append("the build has no PipeWire engine (CIAYN_BUILD_PIPEWIRE=OFF)")
+    for name in ("ciayn-audio", "ciayn-presets", "ciayn-preset-info"):
+        if not os.access(os.path.join(build, "bin", name), os.X_OK):
+            problems.append(f"{name} is not built in {build}/bin (run cmake --build first)")
+    if not truthy(cache.get("CIAYN_BUILD_GUI", "OFF")):
+        notes.append("the build has no GUI (CIAYN_BUILD_GUI=OFF): no desktop entry is installed")
+    if cache.get("CMAKE_BUILD_TYPE", "") in ("", "Debug"):
+        notes.append(f"build type '{cache.get('CMAKE_BUILD_TYPE', '')}': a Release build is recommended")
+    return problems, notes
+
+
+def cmake_command():
+    return os.environ.get("CIAYN_INSTALL_CMAKE", "cmake")
+
+
+def stage(paths, build, log):
+    """cmake --install into a staging directory beside the versions; returns
+    (staging dir, files, build info)."""
+    os.makedirs(paths.versions, exist_ok=True)
+    staging = os.path.join(paths.versions, f".staging-{secrets.token_hex(6)}")
+    r = subprocess.run([cmake_command(), "--install", build, "--prefix", staging],
+                       capture_output=True, text=True, timeout=600)
+    if r.returncode != 0:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise RuntimeError("cmake --install failed: " + (r.stderr.strip() or r.stdout.strip()))
+    try:
+        missing = [rel for rel in REQUIRED if not os.path.isfile(os.path.join(staging, rel))]
+        if missing:
+            raise Refused("the installed tree is incomplete: missing " + ", ".join(missing))
+        info = read_build_info(staging)
+        if info.get("test_hooks"):
+            raise Refused("the installed tree was built with CIAYN_TEST_HOOKS=ON: refused")
+        forbidden = [n for n in os.listdir(os.path.join(staging, "bin")) if FORBIDDEN.search(n)]
+        if forbidden:
+            raise Refused("test or development executables in the install tree: " + ", ".join(forbidden))
+        for base, dirs, names in os.walk(staging):
+            for d in dirs:
+                os.chmod(os.path.join(base, d), 0o755)
+            for n in names:
+                p = os.path.join(base, n)
+                os.chmod(p, 0o755 if os.access(p, os.X_OK) else 0o644)
+        files = tree_files(staging)
+    except BaseException:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+    log(f"staged {len(files)} files")
+    return staging, files, info
+
+
+# --------------------------------------------------------------------------
+# Files outside the version tree (launchers, desktop entry, icon)
+# --------------------------------------------------------------------------
+
+def launcher_text(paths, name):
+    target = os.path.join(paths.current, "bin", name)
+    return f'#!/bin/sh\n{HEADER}\nexec "{target}" "$@"\n'
+
+
+def desktop_text(tree, paths):
+    with open(os.path.join(tree, "share", "ciayn-audio", "ciayn-audio.desktop.in")) as f:
+        text = f.read()
+    return text.replace("@EXEC@", paths.launcher("ciayn-audio-gui"))
+
+
+def place(paths, path, data, mode, manifest, replace, log):
+    """Writes one file outside the version tree. Our own unchanged file is
+    overwritten; a file we wrote that was edited is kept as *.ciayn-modified;
+    a foreign file is refused unless replace, then kept as a recorded backup."""
+    entry = manifest["files"].get(path)
+    backup = entry.get("backup") if entry else None
+    if os.path.lexists(path):
+        same = os.path.isfile(path) and open(path, "rb").read() == data
+        if same:
+            pass
+        elif entry is not None and os.path.isfile(path) and sha256_file(path) == entry.get("sha256"):
+            pass                                            # ours, unchanged: overwrite
+        elif entry is not None:
+            kept = f"{path}.ciayn-modified"
+            if os.path.lexists(kept):
+                kept += "-" + now_stamp()
+            os.rename(path, kept)
+            log(f"{path} was modified after installation; kept as {kept}")
+        elif not replace:
+            raise Refused(f"{path} exists and was not installed by ciayn-install "
+                          "(re-run with --replace to keep it as a backup and install over it)")
+        else:
+            backup = f"{path}.ciayn-backup-{now_stamp()}"
+            manifest["files"][path] = {"sha256": None, "backup": backup}
+            write_manifest(paths, manifest)          # the backup is recorded before the move
+            os.rename(path, backup)
+            log(f"backed up {path} -> {backup}")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = f"{path}.ciayn-tmp"
+    with open(tmp, "wb") as f:
+        f.write(data)
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
+    manifest["files"][path] = {"sha256": sha256_file(path), "backup": backup}
+
+
+def remove_placed(path, entry, log):
+    """Removes one of our files (only if unchanged) and restores its backup."""
+    if os.path.isfile(path) and not os.path.islink(path):
+        if entry.get("sha256") and sha256_file(path) == entry["sha256"]:
+            os.remove(path)
+            log(f"removed {path}")
+        else:
+            log(f"kept {path}: it was modified after installation")
+            return
+    backup = entry.get("backup")
+    if backup and os.path.lexists(backup) and not os.path.lexists(path):
+        os.rename(backup, path)
+        log(f"restored {path} from {backup}")
+
+
+def foreign_conflicts(paths, manifest, with_gui):
+    targets = [paths.launcher(n) for n in LAUNCHERS if with_gui or n != "ciayn-audio-gui"]
+    if with_gui:
+        targets += [paths.desktop, paths.icon]
+    files = (manifest or {}).get("files", {})
+    return [t for t in targets if os.path.lexists(t) and t not in files]
+
+
+# --------------------------------------------------------------------------
+# Commands
+# --------------------------------------------------------------------------
+
+def cmd_check(args, paths, log):
+    problems, notes = check_build(args.build)
+    manifest = load_manifest(paths)
+    for c in foreign_conflicts(paths, manifest, True):
+        notes.append(f"{c} exists and was not installed by ciayn-install (install needs --replace)")
+    if os.path.isfile(paths.legacy_manifest):
+        notes.append("a Milestone 13 installation exists; install migrates it (backups restored)")
+    if manifest:
+        notes.append(f"installed: {manifest.get('current')} (previous: {manifest.get('previous')})")
+    try:
+        v = subprocess.run(["wireplumber", "--version"], capture_output=True, text=True, timeout=10).stdout
+        m = re.search(r"libwireplumber\s+([0-9.]+)", v) or re.search(r"([0-9]+\.[0-9]+\.[0-9]+)", v)
+        notes.append(f"WirePlumber {m.group(1) if m else 'unknown'} (the gate guard is tested with 0.5.19)")
+    except (OSError, subprocess.SubprocessError):
+        notes.append("WirePlumber not found")
+    for p in problems:
+        log(f"problem: {p}")
+    for n in notes:
+        log(f"note: {n}")
+    log("ok: the build can be installed" if not problems else "refused: fix the problems above")
+    return 2 if problems else 0
+
+
+def migrate_legacy(paths, args, tree, log):
+    """Milestone 13 (~/.local/lib/ciayn-audio + unit + manifest): removed with
+    its own uninstall, which restores any backup it made."""
+    if not os.path.isfile(paths.legacy_manifest):
+        return
+    r = routing_cmd(paths, args, tree, "uninstall")
+    if r.returncode != 0:
+        raise RuntimeError("migrating the Milestone 13 installation failed: " + (r.stderr.strip() or r.stdout.strip()))
+    log("migrated: the Milestone 13 installation was removed (its backups restored)")
+
+
+def sync_guard(paths, args, tree, log):
+    """An installed gate guard follows the installed version (our unchanged
+    files are replaced; user edits are set aside by ciayn-routing)."""
+    r = routing_cmd(paths, args, tree, "guard", "status", "--json")
+    try:
+        st = json.loads(r.stdout)
+    except ValueError:
+        return
+    if st.get("installed") is False and not any(v != "missing" for v in (st.get("files") or {}).values()):
+        return                                    # never installed: stays an explicit opt-in
+    if st.get("current"):
+        return
+    r = routing_cmd(paths, args, tree, "guard", "install")
+    log("gate guard updated to the installed version" if r.returncode == 0
+        else "gate guard NOT updated: " + (r.stderr.strip() or r.stdout.strip()))
+    if r.returncode == 0 and routing_enabled(paths, args, tree):
+        log("routing is enabled: the updated guard is used from the next `ciayn-routing retry` or login")
+
+
+def cmd_install(args, paths, log):
+    problems, notes = check_build(args.build)
+    if problems:
+        raise Refused("; ".join(problems))
+    for n in notes:
+        log(f"note: {n}")
+    manifest = load_manifest(paths) or {"version": MANIFEST_VERSION, "files": {}, "trees": {},
+                                        "current": None, "previous": None}
+    staging, files, info = stage(paths, args.build, log)
+    try:
+        with_gui = os.path.isfile(os.path.join(staging, "bin", "ciayn-audio-gui"))
+        conflicts = foreign_conflicts(paths, manifest, with_gui)
+        if conflicts and not args.replace:
+            raise Refused("files not installed by ciayn-install would be replaced (use --replace): "
+                          + ", ".join(conflicts))
+        version_id = f"{info.get('version', '0')}-{tree_hash(files)[:12]}"
+        dest = os.path.join(paths.versions, version_id)
+        if os.path.isdir(dest):
+            if tree_files(dest) != files:
+                raise RuntimeError(f"{dest} exists with different content (run verify)")
+            shutil.rmtree(staging)
+            log(f"version {version_id} already present")
+        else:
+            os.rename(staging, dest)
+            log(f"installed version {version_id}")
+    except BaseException:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+    manifest["trees"][version_id] = tree_hash(files)
+
+    old = link_target(paths.current)
+    if old != version_id:
+        if old is not None:
+            set_link(paths.previous, old)
+        set_link(paths.current, version_id)
+    manifest["current"], manifest["previous"] = version_id, link_target(paths.previous)
+    write_manifest(paths, manifest)
+
+    for name in LAUNCHERS:
+        if name == "ciayn-audio-gui" and not with_gui:
+            continue
+        place(paths, paths.launcher(name), launcher_text(paths, name).encode(), 0o755, manifest, args.replace, log)
+        write_manifest(paths, manifest)
+    if with_gui:
+        place(paths, paths.desktop, desktop_text(dest, paths).encode(), 0o644, manifest, args.replace, log)
+        with open(os.path.join(dest, "share", "icons", "hicolor", "scalable", "apps", "ciayn-audio.svg"), "rb") as f:
+            place(paths, paths.icon, f.read(), 0o644, manifest, args.replace, log)
+        write_manifest(paths, manifest)
+    prune(paths, manifest, log)
+    manifest["installed"] = datetime.datetime.now().isoformat(timespec="seconds")
+    write_manifest(paths, manifest)
+
+    migrate_legacy(paths, args, paths.current, log)
+    sync_guard(paths, args, paths.current, log)
+    if old and old != version_id:
+        log(f"upgraded {old} -> {version_id} (`ciayn-install rollback` switches back)")
+        if routing_enabled(paths, args, paths.current):
+            log("routing is enabled: the running engine keeps the old version until "
+                "`ciayn-routing restart` (or the next login)")
+    if paths.bindir not in os.environ.get("PATH", "").split(os.pathsep) and not args.home:
+        log(f"note: {paths.bindir} is not on PATH")
+    return 0
+
+
+def prune(paths, manifest, log):
+    """Only current and previous are kept."""
+    keep = {link_target(paths.current), link_target(paths.previous)}
+    for name in sorted(os.listdir(paths.versions)):
+        if name in keep or name.startswith(".staging-"):
+            continue
+        shutil.rmtree(os.path.join(paths.versions, name))
+        manifest["trees"].pop(name, None)
+        log(f"removed old version {name}")
+
+
+def cmd_rollback(args, paths, log):
+    manifest = load_manifest(paths)
+    if not manifest:
+        raise Refused("nothing installed")
+    cur, prev = link_target(paths.current), link_target(paths.previous)
+    if not prev or not os.path.isdir(os.path.join(paths.versions, prev)):
+        raise Refused("no previous version to roll back to")
+    if tree_hash(tree_files(os.path.join(paths.versions, prev))) != manifest["trees"].get(prev):
+        raise Refused(f"the previous version {prev} does not verify; not switching")
+    set_link(paths.current, prev)
+    set_link(paths.previous, cur)
+    manifest["current"], manifest["previous"] = prev, cur
+    if os.path.isfile(paths.desktop) and paths.desktop in manifest["files"]:
+        place(paths, paths.desktop, desktop_text(paths.current, paths).encode(), 0o644, manifest, False, log)
+    write_manifest(paths, manifest)
+    log(f"rolled back: current {prev}, previous {cur}")
+    sync_guard(paths, args, paths.current, log)
+    if routing_enabled(paths, args, paths.current):
+        log("routing is enabled: run `ciayn-routing restart` to use this version now")
+    return 0
+
+
+def verify(paths):
+    """Differences between the installation and its manifest."""
+    manifest = load_manifest(paths)
+    if not manifest:
+        return ["nothing installed (no manifest)"]
+    out = []
+    for key in ("current", "previous"):
+        vid = manifest.get(key)
+        link = getattr(paths, key)
+        if vid is None:
+            continue
+        if link_target(link) != vid:
+            out.append(f"{key} should point to {vid}, points to {link_target(link)}")
+        tree = os.path.join(paths.versions, vid)
+        if not os.path.isdir(tree):
+            out.append(f"version {vid} is missing")
+            continue
+        try:
+            if tree_hash(tree_files(tree)) != manifest["trees"].get(vid):
+                out.append(f"version {vid}: files differ from the installed tree")
+        except RuntimeError as e:
+            out.append(f"version {vid}: {e}")
+    for path, entry in sorted(manifest["files"].items()):
+        if not os.path.isfile(path):
+            out.append(f"{path} is missing")
+        elif entry.get("sha256") and sha256_file(path) != entry["sha256"]:
+            out.append(f"{path} was modified")
+    return out
+
+
+def cmd_verify(args, paths, log):
+    problems = verify(paths)
+    for p in problems:
+        log(f"problem: {p}")
+    if not problems:
+        log("ok: every installed file matches the manifest")
+    return 1 if problems else 0
+
+
+def cmd_status(args, paths, log):
+    m = load_manifest(paths)
+    st = {"installed": m is not None,
+          "current": m and m.get("current"), "previous": m and m.get("previous"),
+          "versions": sorted(os.listdir(paths.versions)) if os.path.isdir(paths.versions) else [],
+          "launchers": [p for p in (m or {}).get("files", {}) if p.startswith(paths.bindir + os.sep)],
+          "desktop": bool(m and paths.desktop in m.get("files", {})),
+          "legacy_m13": os.path.isfile(paths.legacy_manifest),
+          "problems": verify(paths) if m else []}
+    if args.json:
+        print(json.dumps(st, indent=2))
+    elif not m:
+        log("CiAYN Audio is not installed (ciayn-install)")
+    else:
+        log(f"current:  {st['current']}\nprevious: {st['previous']}")
+        log("ok" if not st["problems"] else "problems:\n  " + "\n  ".join(st["problems"]))
+    return 0
+
+
+def cmd_uninstall(args, paths, log):
+    manifest = load_manifest(paths)
+    if not manifest:
+        log("nothing installed (no manifest)")
+        return 0
+    tree = paths.current if os.path.isdir(paths.current) else None
+    if tree:
+        mode = routing_enabled(paths, args, tree)
+        if mode and not args.disable_routing:
+            raise Refused(f"CiAYN routing is enabled ({mode}); turn it off first "
+                          "(`ciayn-routing disable`) or pass --disable-routing")
+        if mode:
+            r = routing_cmd(paths, args, tree, "disable")
+            if r.returncode != 0 or routing_enabled(paths, args, tree):
+                raise RuntimeError("ciayn-routing disable failed: " + (r.stderr.strip() or r.stdout.strip()))
+            log("routing disabled")
+        r = routing_cmd(paths, args, tree, "guard", "uninstall")
+        if r.returncode != 0:
+            raise RuntimeError("removing the gate guard failed: " + (r.stderr.strip() or r.stdout.strip()))
+        if "removed" in r.stdout or "restored" in r.stdout:
+            log("gate guard removed")
+    for path, entry in sorted(manifest["files"].items()):
+        remove_placed(path, entry, log)
+    remove_link(paths.current)
+    remove_link(paths.previous)
+    if os.path.isdir(paths.versions):
+        shutil.rmtree(paths.versions)
+    for d in (paths.root, os.path.dirname(paths.icon)):
+        try:
+            os.rmdir(d)
+        except OSError:
+            pass
+    os.remove(paths.manifest)
+    try:
+        os.rmdir(paths.state_dir)
+    except OSError:
+        pass
+    log(f"CiAYN Audio uninstalled; your presets and settings in {paths.presets} were kept")
+    return 0
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="ciayn-install", description=__doc__.splitlines()[0])
+    ap.add_argument("--home")
+    sub = ap.add_subparsers(dest="command", required=True)
+    # From a source tree: <source>/build. From an installed tree there is no
+    # default (install / check need --build).
+    default_build = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "build")
+    for name in ("check", "install", "upgrade"):
+        p = sub.add_parser(name)
+        p.add_argument("--build", default=default_build)
+        if name != "check":
+            p.add_argument("--replace", action="store_true")
+    sub.add_parser("rollback")
+    sub.add_parser("verify")
+    p = sub.add_parser("status")
+    p.add_argument("--json", action="store_true")
+    p = sub.add_parser("uninstall")
+    p.add_argument("--disable-routing", action="store_true")
+    args = ap.parse_args(argv)
+    if hasattr(args, "build"):
+        args.build = os.path.abspath(args.build)
+    paths = Paths(args.home)
+    log = print
+    fn = {"check": cmd_check, "install": cmd_install, "upgrade": cmd_install, "rollback": cmd_rollback,
+          "verify": cmd_verify, "status": cmd_status, "uninstall": cmd_uninstall}[args.command]
+    try:
+        return fn(args, paths, log)
+    except Refused as e:
+        print(f"ciayn-install: refused: {e}", file=sys.stderr)
+        return 2
+    except (OSError, RuntimeError, subprocess.SubprocessError) as e:
+        print(f"ciayn-install: {e}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

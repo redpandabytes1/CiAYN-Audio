@@ -1,4 +1,4 @@
-# CiAYN Audio - Desktop GUI (v1: Milestone 14, v2 live controls: Milestone 16, user presets: Milestone 17)
+# CiAYN Audio - Desktop GUI (v1: Milestone 14, v2 live controls: Milestone 16, user presets: Milestone 17, fail-closed routing: Milestone 19)
 
 ## Purpose
 
@@ -232,11 +232,15 @@ for Qt.
 | `ciayn_gui_missing_helper_test` (CTest) | Notice shown, no process started |
 | `ciayn_gui_qmllint` (CTest) | qmllint over every QML file; any warning fails |
 | `ciayn_preset_info_test` (CTest) | Values and responses of `ciayn-preset-info` |
-| `tests/gui/live_gui_routing.py` (manual) | Real routing, with a temporary null sink only (see below) |
+| `tests/gui/live_gui_routing.py` (manual) | Real routing; since M19 on a private PipeWire + WirePlumber (see below) |
 
 **`tests/gui/live_gui_routing.py`:**
 - **Setup:** creates a temporary `ciayn-test-gui` null sink and runs real
-  routing restricted to it.
+  routing restricted to it. **Since M19** it runs on a private PipeWire +
+  WirePlumber (`tests/live/measure_rig.py`) whose default output is the
+  test sink; the GUI's guard dialog installs the guard there, and
+  "transient unit active" became "engine and gate units active, safety
+  `processing`".
 - **Buttons:** the GUI presses Enable / Bypass / Resume / Stop
   (`--self-test-routing`, which refuses any target that is not a
   `ciayn-test-*` sink). Each state is checked independently against
@@ -593,3 +597,88 @@ Formats, conflict rules and the restore transaction are in
 - `--self-test-live-transfer` with `tests/gui/live_gui_transfer.py`
   (manual): the same workflow on the real engine, measured in the audio
   (see presets.md).
+
+## Fail-closed routing states (Milestone 19)
+
+Routing is fail-closed since M19 (see [system-routing.md](system-routing.md)).
+The GUI follows the helper's `safety` field. When `safety` is absent, as
+with a pre-M19 helper, it uses the M14 rules.
+
+| `safety` | `RoutingState` | Pill | Buttons |
+|---|---|---|---|
+| `off` (guard installed) | `RoutingOff` | Off | Enable |
+| `off` (guard missing) | `RoutingGuardMissing` | Off (guard not installed) | Enable → guard dialog |
+| `arming` | `RoutingSecuring` | Securing… | — (busy) |
+| `starting` | `RoutingStarting` | Starting… | Stop |
+| `ready-idle` | `RoutingReadyIdle` | Ready (no audio) | Stop, Bypass |
+| `processing` | `RoutingActive` | **Processing** | Stop, Bypass |
+| `bypassed` | `RoutingBypassed` | Bypassed | Stop, Resume |
+| `failed` | `RoutingFailed` | Failed — muted | **Retry**, Stop |
+| `guard-lost` | `RoutingGuardLost` | Guard lost — muted | **Retry**, Stop |
+| `stopping` | `RoutingStopping` | Stopping… | — |
+
+**Indicators and notices.**
+- "Processing" is shown for exactly one state.
+- The failed and guard-lost states also show a notice banner with the
+  reason (`failure.step: detail`): audio is muted, never played
+  unprocessed.
+- Held explicit-target streams are listed under the routing card ("N
+  stream(s) held silent: they target …"). They never change the state.
+
+**Explicit, never silent.**
+- **Guard missing.** Enable opens the *Install the CiAYN gate guard?*
+  dialog, which names the two user files it adds. Accepting runs
+  `ciayn-routing guard install` and continues the start. Nothing is
+  installed without the dialog.
+- **First start.** Enable opens *Turn on CiAYN routing?*. The dialog
+  explains three things:
+  - applications are muted for a moment and the audio session manager
+    restarts once (Bluetooth devices may reconnect);
+  - applications stay muted if CiAYN is not ready or fails;
+  - streams that target another output are held while CiAYN is on.
+
+  The answer is stored as `routing/introAccepted` in the GUI settings and
+  is asked only once.
+- The preset-restart dialog now says applications are **muted** during
+  the restart (M14–M18: "play directly").
+
+**Controller.**
+- New properties: `routingEnabled` (Stop applies, also while failed),
+  `canStart`, `canRetry`, `muted`, `failureText`, `heldStreams`,
+  `guardInstalled`.
+- New slots: `confirmStart()`, `installGuard()`, `retry()`.
+- New signals: `startConfirmationRequested()`, `guardInstallRequested()`.
+- Commands get 90 s (enable restarts WirePlumber and waits up to 30 s for
+  the engine).
+- `Config::helperTestArgs` replaces the M14 `testTargetSink`; the
+  `--target-sink` option no longer exists. It carries test options set by
+  `main.cpp` from `CIAYN_GUI_TEST_UNITS=ciayn-test-…`,
+  `CIAYN_GUI_TEST_RUNTIME` and `CIAYN_GUI_TEST_ENV`, and puts them before
+  every helper command, status included.
+- `--self-test-routing` and the other live self-tests refuse to run without
+  `CIAYN_GUI_TEST_UNITS`, so they can only drive a private test stack.
+
+### Tests (M19)
+
+| Test | What it checks |
+|---|---|
+| `ciayn_gui_controller_test` (CTest) | The `safety` parser; every safety value → state, `muted`, `canStart`, `canRetry`, `routingEnabled`, "Processing" only for `processing`; first-start confirmation asked once and nothing started before it; the guard installed only on request, then the confirmation; failed → Retry (`retry` command) → processing; held streams never change the state; test options before every command |
+| `ciayn_gui_qml_states_test` (CTest) | `--self-test-states` with `tests/gui/fake-ciayn-routing-m19`, in the real UI: the guard dialog, then the start dialog, Processing, the held-streams notice, Failed with Retry and Stop, guard lost, ready-idle not shown as Processing, Securing, Stop, a second start without the confirmation, no QML warning |
+| `tests/gui/live_gui_lifecycle.py` (manual) | The real GUI, real `ciayn-routing` and real engine on a **private** PipeWire + WirePlumber (`ciayn-test-*` units, private HOME/XDG). The script checks: the guard dialog installs into the private configuration; first-start confirmation, Enable, Bypass, Resume and Stop in the real UI; status polled throughout, never `processing` before the latch; from E2 to the Bypass, 0 direct links and only processed audio; after Stop, applications direct and no gate; the real WirePlumber PID and `~/.config/wireplumber` unchanged |
+
+**Ported to the private stack.** `tests/gui/live_gui_{routing,controls,presets,transfer}.py`
+drove the M13–M18 routing on the real session, through a transient unit
+restricted to a test sink. That path no longer exists, and enabling on the
+real session now restarts WirePlumber. Since the M19 follow-up they run on
+a private PipeWire + WirePlumber (`tests/live/measure_rig.py`), with every
+original audio measurement and threshold. The GUI drives the private stack
+through `CIAYN_GUI_TEST_UNITS` / `CIAYN_GUI_TEST_RUNTIME`. Changes:
+- an engine crash (presets) or restart (transfer) must leave the player
+  muted in the gate: no direct link (with a positive control: links into
+  the gate seen) and no unprocessed block, where M13–M18 expected it to
+  play directly;
+- pw-top's xrun check covers the engine's `ciayn-audio-capture` node too;
+- the routing test's windowed phase needs a display and is reported
+  NOT RUN without one, never passed;
+- every script ends by checking the real session unchanged and no test
+  unit left.

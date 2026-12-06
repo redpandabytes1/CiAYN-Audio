@@ -23,7 +23,7 @@ An independent, cross-platform audio enhancement application.
 
 ## Current status
 
-**Milestone 18: Preset Import, Export & Backup v1.**
+**Milestone 19: Installation & Safe Routing v1.**
 
 | Milestone | Result |
 |---|---|
@@ -35,6 +35,7 @@ An independent, cross-platform audio enhancement application.
 | M15 | Runtime control: a local, user-only socket on the running `ciayn-audio` to query it and change DSP parameters and presets live, without restarting. It uses lock-free hand-over to the audio thread and honest `applied` / `superseded` acknowledgements. CLI: `tools/ciayn-ctl`. See [docs/architecture/runtime-control.md](docs/architecture/runtime-control.md). |
 | M16 | The GUI's effect pages control the running engine live through the runtime-control API: every parameter, the EQ band editor, presets without a restart, a confirmation for changes that need a short reconfiguration, and the limiter's live gain reduction. Each change shows only what the engine reported (pending, applied, rejected, …). See [docs/architecture/gui.md](docs/architecture/gui.md#gui-v2-live-controls-milestone-16). |
 | M18 | Preset import, export and backup: single-preset export and previewed import with explicit conflict rules, a checksummed whole-library backup, and a transactional restore (merge or replace, safety snapshot, crash recovery, every omission listed). The engine detects a preset replaced outside the GUI by itself. Long operations run in the background in the GUI. See [docs/architecture/presets.md](docs/architecture/presets.md#import-export-backup-and-restore-m18). |
+| M19 | Fail-closed routing and user-local installation. While routing is on, applications are processed or silent, never played around CiAYN unprocessed (except by an explicit Bypass or Stop). This is enforced by a lingering *gate* sink, a WirePlumber gate guard hook (opt-in, user-level), engine readiness with an output latch, `sd_notify` / watchdog units, and safety states with Retry. `tools/ciayn-install` installs into a versioned `~/.local/lib/ciayn` with upgrade, rollback and uninstall; `tools/ciayn-doctor` diagnoses read-only. See [docs/architecture/system-routing.md](docs/architecture/system-routing.md) and [docs/architecture/installation.md](docs/architecture/installation.md). |
 | M17 | User presets: versioned JSON files in `~/.config/CiAYN/presets`, written atomically. They are loaded into the running engine as one complete configuration without a restart, and the *startup preset* is restored before the first audio cycle, including after a crash restart. Managed from the GUI's Presets card, `ciayn-presets` and `ciayn-ctl`. See [docs/architecture/presets.md](docs/architecture/presets.md). |
 
 ## Build instructions
@@ -62,6 +63,32 @@ ctest --test-dir build
 The GUI tests run headless (`QT_QPA_PLATFORM=offscreen`). They include
 qmllint, which fails on any warning.
 
+## Installation (M19)
+
+```bash
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCIAYN_BUILD_PIPEWIRE=ON -DCIAYN_BUILD_GUI=ON
+cmake --build build
+tools/ciayn-install install --build build   # ~/.local/lib/ciayn, launchers in ~/.local/bin, desktop entry
+ciayn-doctor                                # read-only diagnosis
+ciayn-install rollback | verify | uninstall # presets in ~/.config/CiAYN are always kept
+```
+
+Installing never enables routing and never installs the WirePlumber gate
+guard. The GUI asks before installing the guard and before the first start.
+See [docs/architecture/installation.md](docs/architecture/installation.md).
+
+> **Known limitation.** Links made by hand with `pw-link`, qpwgraph, Helvum
+> or any other tool that creates PipeWire links directly bypass CiAYN's
+> gate guard. Such an application can play around CiAYN unprocessed while
+> routing is on. Moves through WirePlumber (sound settings,
+> `pactl move-sink-input`) are covered. Other limitations:
+> - the guard supports WirePlumber 0.5.19 only;
+> - every enable restarts WirePlumber once (Bluetooth may reconnect);
+> - streams that target another specific output are held silent while
+>   CiAYN is on.
+>
+> See [system-routing.md](docs/architecture/system-routing.md#known-limitations-read-first).
+
 ## Running
 
 ```bash
@@ -71,7 +98,9 @@ qmllint, which fails on any warning.
 
 # Command line
 tools/ciayn-routing status
+tools/ciayn-routing guard install                           # once: the WirePlumber gate guard (user files)
 tools/ciayn-routing --binary build/bin/ciayn-audio enable   # the startup preset (default --preset startup)
+tools/ciayn-routing retry                                   # after "failed" / "guard-lost" (audio stays muted)
 tools/ciayn-routing bypass on
 tools/ciayn-routing bypass off
 tools/ciayn-routing disable
@@ -105,46 +134,60 @@ Changes made with `ciayn-ctl set` last until the engine stops unless they
 are saved (`save-as`, or Save as… / Update in the GUI). Parameters that
 change latency need `--allow-reconfigure`, which gives a short silent gap.
 
-`enable` starts a temporary routing service that lasts until `disable` or
-logout. Persistent routing is a separate, explicit step:
-`ciayn-routing install`, then `enable --persistent`. Neither the GUI nor a
-plain `enable` does this.
+`enable` turns routing on until `disable` or logout. It restarts
+WirePlumber once, and applications are muted for a moment.
+`enable --persistent` keeps it on at every login; neither the GUI nor a
+plain `enable` does this. While routing is on, audio is processed or muted:
+- a crash or restart of the engine mutes it for about a second;
+- a failure mutes it until `retry` or `disable`.
+
+Repeated crashes stop at a limit: 8 engine starts in 2 minutes. A PipeWire
+restart counts as up to two of those, so more than about 4 PipeWire restarts
+in 2 minutes also reach it. Routing then shows `failed`, and audio stays
+muted (never unprocessed), with a notification. To recover, wait until
+PipeWire is stable, then press **Retry** in the GUI or run
+`tools/ciayn-routing retry`. Alternatively, run `tools/ciayn-routing disable`
+for normal audio. `ciayn-routing status` or `ciayn-doctor` shows the
+state. See
+[system-routing.md](docs/architecture/system-routing.md#crash-loop-limit-and-recovery).
 
 ## Manual live tests
 
-These use temporary PipeWire test sinks only:
-
-- `tools/pipewire_validation.py` (M12), `tools/routing_validation.py`
-  (M13) and `tools/control_validation.py` (M15). All three need numpy.
-- `tests/gui/live_gui_routing.py` (M14):
+Since M19 the live routing tests run on a **private** PipeWire + WirePlumber
+(`ciayn-test-*` user units, private HOME/XDG). The real session, the real
+`~/.config/wireplumber` and the default output are never used:
 
 ```bash
-python3 -I tests/gui/live_gui_routing.py build/bin/ciayn-audio-gui build/bin/ciayn-audio
+cd tests/live
+python3 guard_safety.py                                    # the gate guard (G0-G14)
+python3 gate_topology.py --engine ../../build/bin/ciayn-audio --presets ../../build/bin/ciayn-presets
+python3 routing_safety.py --engine ../../build/bin/ciayn-audio --presets ../../build/bin/ciayn-presets \
+    --hooks-engine <build with -DCIAYN_TEST_HOOKS=ON>/bin/ciayn-audio
+cd ../..
+python3 tests/gui/live_gui_lifecycle.py build/bin/ciayn-audio-gui build/bin/ciayn-audio build/bin/ciayn-presets
 ```
 
-- `tests/gui/live_gui_controls.py` (M16, needs numpy): live changes through
-  the GUI, measured in the audio:
+The audio-measuring suites of M12–M18 run on the same kind of private
+stack (`tests/live/measure_rig.py`); they need numpy (a virtual environment
+is enough). Each one fails if the real session changed: the real PipeWire
+and WirePlumber processes, the default output, `~/.config/wireplumber`,
+`~/.config/CiAYN`, `~/.local/state/wireplumber`, `~/.config/systemd/user`
+and CiAYN's files in the real `$XDG_RUNTIME_DIR`.
 
 ```bash
-python3 -I tests/gui/live_gui_controls.py build/bin/ciayn-audio-gui build/bin/ciayn-audio /tmp/ciayn-m16
+B=build/bin
+python3 -I tests/live/validation_private.py $B/ciayn-audio $B/ciayn-presets <work>   # routing_validation A, M, B, C, D
+python3 -I tests/live/run_private.py --engine $B/ciayn-audio --presets $B/ciayn-presets -- \
+    tools/control_validation.py $B/ciayn-audio tools/ciayn-ctl <work>                # M15, all phases
+python3 -I tests/live/run_private.py --engine $B/ciayn-audio --presets $B/ciayn-presets -- \
+    tools/pipewire_validation.py $B/ciayn-audio <work>                               # M12
+python3 -I tests/gui/live_gui_routing.py  $B/ciayn-audio-gui $B/ciayn-audio $B/ciayn-presets
+python3 -I tests/gui/live_gui_controls.py $B/ciayn-audio-gui $B/ciayn-audio $B/ciayn-presets <work>
+python3 -I tests/gui/live_gui_presets.py  $B/ciayn-audio $B/ciayn-presets <work>
+python3 -I tests/gui/live_gui_transfer.py $B/ciayn-audio-gui $B/ciayn-audio $B/ciayn-presets <work>
 ```
 
-- `tests/gui/live_gui_presets.py` (M17, needs numpy): startup restore, live
-  and reconfiguring custom loads, save-as, a crash restart, deleting the
-  active startup preset and a corrupt startup file, measured in the audio
-  (a temporary preset directory; `~/.config/CiAYN` is not touched):
-
-```bash
-python3 tests/gui/live_gui_presets.py build/bin/ciayn-audio build/bin/ciayn-presets /tmp/ciayn-m17
-```
-
-- `tests/gui/live_gui_transfer.py` (M18, needs numpy): export, import,
-  backup and restore through the real GUI on the real engine, a preset
-  updated with the CLI and detected by the engine, and a restart with the
-  startup preset, measured in the audio (a temporary preset directory;
-  `~/.config/CiAYN` is not touched):
-
-```bash
-python3 -I tests/gui/live_gui_transfer.py build/bin/ciayn-audio-gui build/bin/ciayn-audio \
-    build/bin/ciayn-presets /tmp/ciayn-m18
-```
+Where M19 changed the behaviour, the ported assertions are inverted to the
+fail-closed one, never dropped: a stopped or crashed engine leaves
+applications muted in the gate (M13–M18 expected them to play directly).
+See [system-routing.md](docs/architecture/system-routing.md#validation).

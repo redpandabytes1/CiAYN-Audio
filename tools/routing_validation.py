@@ -3,6 +3,14 @@
 
 Usage: routing_validation.py <ciayn-audio binary> <work dir> [--no-default-switch]
 
+M19: nothing runs from this script. Phases A, M, B and C would leave CiAYN's
+lingering gate on the real session, and phase D ran the engine with the real
+XDG_RUNTIME_DIR. They run, with the same measurements and the M19 fail-closed
+assertions, on a private PipeWire + WirePlumber in
+tests/live/validation_private.py, which imports the helpers from this file.
+The phase functions and descriptions below are kept as the reference the
+port is checked against.
+
 Only temporary runtime objects are used:
   * test sinks ciayn-test-A / ciayn-test-B: support.null-audio-sink nodes
     owned by a kept-alive pw-cli child (they vanish with it);
@@ -1101,36 +1109,20 @@ def main():
         return 2
     binary, work = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2])
     os.makedirs(work, exist_ok=True)
-    if pv.graph_rate() != RATE:
-        print("This validation expects the graph to run at 48 kHz; it does not change the rate.")
-        return 2
     phases = next((a.split("=", 1)[1] for a in sys.argv if a.startswith("--phases=")), "AMBCD")
     if "--no-default-switch" in sys.argv:
         phases = phases.replace("B", "")
-    signal.signal(signal.SIGTERM, _terminate)
-    signal.signal(signal.SIGHUP, _terminate)
-    if not startup_guard():
-        return 2
-    try:
-        if "A" in phases:
-            phase_a(binary, work, 1024)
-        if "M" in phases:
-            phase_m(binary, work)
-        if "B" in phases:
-            phase_b(binary, work)
-        if "C" in phases:
-            phase_c(binary, work)
-        if "D" in phases:
-            phase_d(binary, work)
-    except RuntimeError as e:
-        check(False, f"aborted: {e}")
-    leftovers = [p.get("node.name") for p in Graph().nodes.values()
-                 if str(p.get("node.name", "")).startswith(("ciayn-test", "ciayn-val", "ciayn-audio"))]
-    check(not leftovers, f"no CiAYN or test nodes left in the graph ({leftovers})")
-    print(f"\nmeasured: {json.dumps({k: v for k, v in MEASURED.items() if k != 'state_file'})}")
-    passed = sum(ok for ok, _ in RESULTS)
-    print(f"{passed}/{len(RESULTS)} routing checks passed")
-    return 0 if passed == len(RESULTS) else 1
+    # M19: every phase moved to a private PipeWire + WirePlumber. Phases A, M
+    # and B start `ciayn-audio --smart`, which creates CiAYN's lingering gate;
+    # phase C used the removed transient routing unit (--target-sink); phase
+    # D ran the engine with the real XDG_RUNTIME_DIR (its locks and socket
+    # stayed there) on a minimal daemon that cannot provide the gate. They
+    # run, with the same measurements and the M19 fail-closed assertions, in
+    # tests/live/validation_private.py, which imports the helpers from this
+    # file. Nothing runs here, and the real session is not queried.
+    print(f"phases {phases} run on a private PipeWire + WirePlumber since M19: "
+          f"tests/live/validation_private.py <ciayn-audio> <ciayn-presets> <work dir> --phases={phases}")
+    return 2
 
 
 if __name__ == "__main__":

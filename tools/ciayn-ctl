@@ -262,6 +262,9 @@ def wait_ticket(client, ticket, timeout):
 def presets_tool(explicit):
     if explicit:
         return explicit
+    beside = os.path.join(SCRIPT_DIR, "ciayn-presets")     # M19 install tree (bin/)
+    if os.access(beside, os.X_OK) and not os.path.isdir(beside):
+        return beside
     installed = os.path.expanduser("~/.local/lib/ciayn-audio/ciayn-presets")
     if os.access(installed, os.X_OK):
         return installed

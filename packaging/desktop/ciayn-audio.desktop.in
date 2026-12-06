@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Version=1.5
+Name=CiAYN Audio
+GenericName=Audio Enhancer
+Comment=Real-time audio enhancement for the whole desktop
+Exec=@EXEC@
+Icon=ciayn-audio
+Terminal=false
+Categories=AudioVideo;Audio;Mixer;
+Keywords=audio;equalizer;enhancer;pipewire;
+StartupNotify=true

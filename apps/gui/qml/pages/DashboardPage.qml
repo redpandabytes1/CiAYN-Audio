@@ -19,6 +19,7 @@ ScrollView {
     readonly property var fx: info.effects
     readonly property bool connected: CiaynController.pipewireState === CiaynController.PipeWireConnected
     readonly property bool running: CiaynController.routingRunning
+    readonly property int routing: CiaynController.routingState
     readonly property int columns: availableWidth > 1150 ? 3 : availableWidth > 720 ? 2 : 1
 
     contentWidth: availableWidth
@@ -92,9 +93,25 @@ ScrollView {
                     font.pixelSize: Theme.fontBody
                     text: CiaynController.busy ? CiaynController.operation
                         : !root.connected ? qsTr("Routing control needs PipeWire.")
-                        : CiaynController.bypassed ? qsTr("CiAYN is running but bypassed: applications play directly to the output.")
-                        : root.running ? qsTr("Applications without a fixed output are processed by CiAYN (preset: %1).").arg(EngineControl.connected ? EngineControl.presetText : PresetManager.displayName(CiaynController.runningPreset))
-                        : qsTr("Routing is off. Enabling starts a temporary routing service until you stop it or log out.")
+                        : CiaynController.bypassed ? qsTr("CiAYN is running but bypassed: applications play directly to the output, unprocessed (your choice).")
+                        : root.routing === CiaynController.RoutingFailed ? qsTr("Routing failed: applications are muted, never played unprocessed. %1").arg(CiaynController.failureText)
+                        : root.routing === CiaynController.RoutingGuardLost ? qsTr("The gate guard is no longer active: applications are muted. Retry secures routing again.")
+                        : root.routing === CiaynController.RoutingSecuring ? qsTr("Securing routing: applications are muted for a moment.")
+                        : root.routing === CiaynController.RoutingStarting ? qsTr("CiAYN is starting: applications are muted until it is ready.")
+                        : root.routing === CiaynController.RoutingReadyIdle ? qsTr("CiAYN is ready: nothing is playing.")
+                        : root.running && root.routing === CiaynController.RoutingActive ? qsTr("Applications without a fixed output are processed by CiAYN (preset: %1).").arg(EngineControl.connected ? EngineControl.presetText : PresetManager.displayName(CiaynController.runningPreset))
+                        : root.routing === CiaynController.RoutingGuardMissing ? qsTr("Routing is off. Turning it on first installs CiAYN's gate guard (you are asked).")
+                        : qsTr("Routing is off: applications play directly to your output, unprocessed. Turning it on lasts until you stop it or log out.")
+                }
+                Label {
+                    objectName: "heldStreamsNotice"
+                    visible: CiaynController.heldStreams.length > 0
+                    Layout.fillWidth: true
+                    wrapMode: Text.WordWrap
+                    color: Theme.warn
+                    font.pixelSize: Theme.fontSmall
+                    text: qsTr("%n stream(s) held silent: they target another output (%1). Move them to your default output, bypass CiAYN or stop routing.", "", CiaynController.heldStreams.length)
+                          .arg(CiaynController.heldStreams.join(", "))
                 }
                 Label {
                     visible: root.running
@@ -113,15 +130,27 @@ ScrollView {
                         objectName: "enableButton"
                         text: qsTr("Enable routing")
                         variant: "primary"
-                        enabled: root.connected && !root.running && !CiaynController.busy
+                        enabled: root.connected && CiaynController.canStart && !CiaynController.busy
                         onClicked: CiaynController.enableRouting()
+                    }
+                    ActionButton {
+                        objectName: "retryButton"
+                        visible: CiaynController.canRetry
+                        text: qsTr("Retry")
+                        variant: "primary"
+                        enabled: !CiaynController.busy
+                        onClicked: CiaynController.retry()
+                        ToolTip.visible: hovered
+                        ToolTip.text: qsTr("Secure routing and start the engine again (applications stay muted meanwhile).")
                     }
                     ActionButton {
                         objectName: "stopButton"
                         text: qsTr("Stop routing")
                         variant: "danger"
-                        enabled: root.running && !CiaynController.busy
+                        enabled: (root.running || CiaynController.routingEnabled) && !CiaynController.busy
                         onClicked: CiaynController.disableRouting()
+                        ToolTip.visible: hovered
+                        ToolTip.text: qsTr("Turn CiAYN off: applications play directly to your output, unprocessed.")
                     }
                     ActionButton {
                         objectName: "bypassButton"

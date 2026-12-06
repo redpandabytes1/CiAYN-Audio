@@ -95,6 +95,25 @@ RoutingStatus parseStatus(const QByteArray& json)
     s.serviceState = o.value(QStringLiteral("service")).toObject()
                          .value(QStringLiteral("ActiveState")).toString();
     s.installed = o.value(QStringLiteral("installed")).toBool();
+
+    const QJsonValue safety = o.value(QStringLiteral("safety"));
+    if (safety.isString()) {
+        s.hasSafety = true;
+        s.safety = safety.toString();
+        const QJsonObject f = o.value(QStringLiteral("failure")).toObject();
+        s.failureStep = f.value(QStringLiteral("step")).toString();
+        s.failureDetail = f.value(QStringLiteral("detail")).toString();
+        s.routingMode = o.value(QStringLiteral("routing_mode")).toString();
+        const QJsonObject g = o.value(QStringLiteral("guard")).toObject();
+        s.guardInstalled = g.value(QStringLiteral("installed")).toBool();
+        s.guardCurrent = g.value(QStringLiteral("version_ok")).toBool();
+        for (const QJsonValue& v : o.value(QStringLiteral("held_streams")).toArray()) {
+            const QJsonObject h = v.toObject();
+            const QString stream = h.value(QStringLiteral("stream")).toString();
+            if (!stream.isEmpty())
+                s.heldStreams << QStringLiteral("%1 → %2").arg(stream, h.value(QStringLiteral("target")).toString());
+        }
+    }
     return s;
 }
 

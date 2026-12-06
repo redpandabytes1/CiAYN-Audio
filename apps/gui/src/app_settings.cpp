@@ -18,6 +18,7 @@ const QString kPage = QStringLiteral("ui/currentPage");
 const QString kLatencyUnit = QStringLiteral("ui/latencyUnit");
 const QString kAccent = QStringLiteral("ui/accent");
 const QString kCompact = QStringLiteral("ui/compact");
+const QString kRoutingIntro = QStringLiteral("routing/introAccepted");
 const QString kPreset = QStringLiteral("routing/preferredPreset");
 const QString kGeometry = QStringLiteral("window/geometry");
 const QString kMaximized = QStringLiteral("window/maximized");
@@ -88,6 +89,16 @@ void AppSettings::setAccent(const QString& accent)
 }
 
 bool AppSettings::compact() const { return settings_->value(kCompact, false).toBool(); }
+
+bool AppSettings::routingIntroAccepted() const { return settings_->value(kRoutingIntro, false).toBool(); }
+
+void AppSettings::setRoutingIntroAccepted(bool accepted)
+{
+    if (accepted == routingIntroAccepted())
+        return;
+    settings_->setValue(kRoutingIntro, accepted);
+    emit routingIntroAcceptedChanged();
+}
 
 void AppSettings::setCompact(bool compact)
 {

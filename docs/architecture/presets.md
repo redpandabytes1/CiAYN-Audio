@@ -362,7 +362,9 @@ external delete; all through the real UI against the simulator, checked
 with `ciayn-ctl` and the files).
 
 **Live test** (manual): `tests/gui/live_gui_presets.py` with a temporary
-`ciayn-test-gui-preset` sink and a temporary preset directory:
+`ciayn-test-gui-preset` sink and a temporary preset directory (since M19 on
+a private PipeWire + WirePlumber; the crash must leave the player muted in
+the gate, never direct):
 
 ```bash
 python3 tests/gui/live_gui_presets.py build/bin/ciayn-audio build/bin/ciayn-presets /tmp/ciayn-m17
@@ -607,7 +609,7 @@ appears. Without a probe the M17 `fstatat` check is unchanged.
   `ciayn_gui_qml_presets_test` (the transfer dialogs through the real UI).
 - **Live** (manual): `tests/gui/live_gui_transfer.py`, the real GUI on the
   real engine with a temporary `ciayn-test-gui-transfer` sink and preset
-  directory:
+  directory (since M19 on a private PipeWire + WirePlumber):
 
 ```bash
 python3 -I tests/gui/live_gui_transfer.py build/bin/ciayn-audio-gui build/bin/ciayn-audio \
@@ -626,7 +628,22 @@ python3 -I tests/gui/live_gui_transfer.py build/bin/ciayn-audio-gui build/bin/ci
   (measured: about 50 ms, stereo and at full level, then the new engine's
   first processed block). This is the existing routing behaviour (M13: when
   CiAYN's sink disappears, WirePlumber falls back to the real sink) and M18
-  does not change it. The live test therefore checks the startup preset
+  does not change it. **Fixed by M19:** the stream waits, muted, in the
+  gate; the ported test asserts that no unprocessed block occurs anywhere in
+  the restart. The live test therefore checks the startup preset
   from the new engine's **first processed block** on: every block from
   there is the startup preset; an engine that started with Neutral would
   never produce one and fails the check.
+
+## Installation and presets (Milestone 19)
+
+`tools/ciayn-install` never reads, writes or removes `~/.config/CiAYN`. That
+directory holds the presets, the startup selection and the GUI settings.
+Installing, upgrading, rolling back and uninstalling all keep it
+byte-identical; `tests/tools/ciayn_install_test.py` checks this after every
+step. `ciayn-doctor` only lists the preset directory to report whether it
+is readable. See [installation.md](installation.md).
+
+With routing on, the engine still reads the startup selection at every
+start (`--preset startup`, the default of `ciayn-routing enable`). This
+includes restarts after a crash, a PipeWire restart, or `retry`.

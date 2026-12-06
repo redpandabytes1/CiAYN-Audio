@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <title>CiAYN Audio</title>
+  <rect x="8" y="8" width="112" height="112" rx="26" fill="#1f2a44"/>
+  <g fill="none" stroke-linecap="round" stroke-width="9">
+    <path d="M30 64 v0" stroke="#7fd1c7"/>
+    <path d="M44 50 v28" stroke="#7fd1c7"/>
+    <path d="M58 36 v56" stroke="#a8e6a1"/>
+    <path d="M72 44 v40" stroke="#a8e6a1"/>
+    <path d="M86 54 v20" stroke="#f2d27a"/>
+    <path d="M100 62 v4" stroke="#f2d27a"/>
+  </g>
+</svg>

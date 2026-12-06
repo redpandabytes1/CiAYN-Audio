@@ -1,0 +1,8 @@
+{
+  "name": "ciayn-audio",
+  "version": "@PROJECT_VERSION@",
+  "build_type": "@CMAKE_BUILD_TYPE@",
+  "test_hooks": @CIAYN_TEST_HOOKS_JSON@,
+  "gui": @CIAYN_BUILD_GUI_JSON@,
+  "pipewire": @CIAYN_BUILD_PIPEWIRE_JSON@
+}

@@ -247,36 +247,6 @@ def test_wants_link_and_unit_hardening(cr):
               "uninstall removes a leftover pipewire.service.wants autostart link to our unit")
 
 
-def test_enable_single_instance(cr):
-    import argparse
-    with tempfile.TemporaryDirectory() as tmp:
-        paths = cr.Paths(os.path.join(tmp, "home"))
-        args = argparse.Namespace(persistent=False, target_sink=None, binary=make_binary(tmp),
-                                  preset="neutral")
-        calls = []
-        saved = (cr.active, cr.pw_dump, cr.run)
-        try:
-            cr.run = lambda cmd, check=False: calls.append(cmd) or \
-                type("R", (), {"returncode": 0, "stdout": "", "stderr": ""})()
-            cr.active = lambda unit: unit == cr.UNIT_NAME
-            cr.pw_dump = lambda: base_graph()
-            with contextlib.redirect_stderr(io.StringIO()):
-                rc1 = cr.cmd_enable(args, paths)
-            cr.active = lambda unit: False
-            with contextlib.redirect_stderr(io.StringIO()):
-                rc2 = cr.cmd_enable(args, paths)
-            cr.pw_dump = lambda: [n for n in base_graph() if n["id"] not in (20, 21)]
-            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-                rc3 = cr.cmd_enable(args, paths)
-        finally:
-            cr.active, cr.pw_dump, cr.run = saved
-        starts = [c for c in calls if c and c[0] == "systemd-run"]
-        check(rc1 == 1 and rc2 == 1 and rc3 == 0 and len(starts) == 1
-              and "--property=RestartPreventExitStatus=3" in starts[0],
-              "enable refuses while another CiAYN unit or a CiAYN node is running; "
-              "otherwise starts exactly one transient unit (no restart on exit 3)")
-
-
 # ---------------------------------------------------------------- graph analysis
 
 def node(i, name, media_class, group=None):
@@ -291,6 +261,12 @@ def link(i, out_node, in_node):
             "info": {"output-node-id": out_node, "input-node-id": in_node}}
 
 
+def gate_node(i):
+    n = node(i, "ciayn-audio-sink", "Audio/Sink", "ciayn-audio")
+    n["info"]["props"].update({"ciayn.gate": "1", "filter.smart": "true"})
+    return n
+
+
 def meta(name, items):
     return {"id": 900 + len(name), "type": "PipeWire:Interface:Metadata",
             "props": {"metadata.name": name}, "metadata": items}
@@ -300,7 +276,7 @@ def base_graph(default="alsa_out"):
     return [
         node(10, "alsa_out", "Audio/Sink"),
         node(11, "other_sink", "Audio/Sink"),
-        node(20, "ciayn-audio-sink", "Audio/Sink", "ciayn-audio"),
+        gate_node(20),
         node(21, "ciayn-audio-output", "Stream/Output/Audio", "ciayn-audio"),
         node(30, "firefox", "Stream/Output/Audio"),
         node(31, "recorder", "Stream/Input/Audio"),
@@ -381,8 +357,9 @@ def test_status_details(cr):
         if o.get("id") == 21:
             o["info"]["params"] = {"Format": [{"mediaType": "audio", "rate": 44100}],
                                    "ProcessLatency": [{"quantum": 0.0, "rate": 751, "ns": 0}]}
-        if o.get("id") == 20:
-            # As in the real graph: the pid is on the owning client.
+        if o.get("id") == 21:
+            # As in the real graph: the pid is on the client owning the engine's
+            # output stream (the gate is owned by the server).
             o["info"]["props"]["client.id"] = 85
         if o.get("id") == 10:
             o["info"]["props"]["node.description"] = "Speakers"
@@ -429,52 +406,20 @@ def test_status_unavailable(cr):
         cr.pw_dump = fail
         out = io.StringIO()
         with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(out):
-            rc = cr.cmd_status(argparse.Namespace(json=True, no_systemctl=True),
-                               cr.Paths(os.path.join(tmp, "home")))
+            rc = cr.cmd_status(argparse.Namespace(json=True, no_systemctl=True, guard_source=None),
+                               cr.Paths(os.path.join(tmp, "home")), cr.Names())
     finally:
         cr.pw_dump = saved
     d = json.loads(out.getvalue())
     check(rc == 3 and d["pipewire"] == "unavailable" and not d["running"] and d["outputs"] == []
-          and "PipeWire" in d["error"] and d["control_socket"] is None,
+          and "PipeWire" in d["error"] and d["control_socket"] is None
+          and d["safety"] == "off",
           "status --json with PipeWire unavailable: exit 3 and a complete JSON report")
 
 
-def test_restart_and_preset_info(cr):
+def test_preset_info(cr):
     import argparse
     with tempfile.TemporaryDirectory() as tmp:
-        paths = cr.Paths(os.path.join(tmp, "home"))
-        binary = make_binary(tmp)
-        calls = []
-        R = type("R", (), {"returncode": 0, "stdout": "", "stderr": ""})
-        state = {"transient": True, "graph": base_graph()}
-        saved = (cr.active, cr.pw_dump, cr.run)
-        try:
-            def fake_run(cmd, check=False):
-                calls.append(cmd)
-                if cmd[:3] == ["systemctl", "--user", "stop"]:
-                    state["transient"] = False
-                    state["graph"] = [n for n in base_graph() if n["id"] not in (20, 21)]
-                return R()
-            cr.run = fake_run
-            cr.active = lambda unit: unit == cr.TRANSIENT_UNIT + ".service" and state["transient"]
-            cr.pw_dump = lambda: state["graph"]
-            args = argparse.Namespace(preset="demo", target_sink=None, binary=binary, persistent=False)
-            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-                rc = cr.cmd_restart(args, paths)
-            stops = [c for c in calls if c[:3] == ["systemctl", "--user", "stop"]]
-            starts = [c for c in calls if c and c[0] == "systemd-run"]
-            check(rc == 0 and len(stops) == 1 and len(starts) == 1
-                  and calls.index(stops[0]) < calls.index(starts[0])
-                  and starts[0][-4:] == ["--preset", "demo", "--preset-dir", paths.presets],
-                  "restart --preset demo: stops the transient unit, waits for CiAYN to go, "
-                  "starts it with the new preset")
-            calls.clear()
-            cr.active = lambda unit: unit == cr.UNIT_NAME
-            with contextlib.redirect_stderr(io.StringIO()):
-                rc = cr.cmd_restart(args, paths)
-            check(rc == 1 and not calls, "restart refuses while the installed unit is in use")
-        finally:
-            cr.active, cr.pw_dump, cr.run = saved
         err = io.StringIO()
         # Independent of the caller's environment ($CIAYN_PRESET_INFO wins).
         saved_env = os.environ.pop("CIAYN_PRESET_INFO", None)
@@ -495,7 +440,7 @@ def test_restart_and_preset_info(cr):
         saved_env = os.environ.get("CIAYN_PRESET_INFO")
         os.environ["CIAYN_PRESET_INFO"] = sys.executable   # any executable path
         try:
-            cr.run = lambda cmd, check=False: (calls.append(cmd), R())[1]
+            cr.run = lambda cmd, check=False, timeout=20, pw=False: (calls.append(cmd), R())[1]
             vals = '{"limiter.ceiling_db": -3}'
             with contextlib.redirect_stdout(io.StringIO()):
                 rc = cr.main(["preset-info", "--preset", "demo", "--rate", "44100", "--values", vals])
@@ -539,51 +484,31 @@ def test_presets_m17(cr):
                 bad += 1
         check(good and bad == 5, "preset values: neutral, demo, startup, custom:<32 hex> only")
 
-        calls = []
-        saved = (cr.active, cr.pw_dump, cr.run)
-        try:
-            cr.run = lambda cmd, check=False: calls.append(cmd) or \
-                type("R", (), {"returncode": 0, "stdout": "", "stderr": ""})()
-            cr.active = lambda unit: False
-            cr.pw_dump = lambda: [n for n in base_graph() if n["id"] not in (20, 21)]
-            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-                rc = cr.main(["--binary", binary, "enable"])
-                rc2 = cr.main(["--binary", binary, "enable", "--preset", cid, "--preset-dir", "/tmp/p"])
-                rc3 = cr.main(["--binary", binary, "enable", "--preset-dir", "relative"])
-        except SystemExit as e:
-            rc3 = e.code
-        finally:
-            cr.active, cr.pw_dump, cr.run = saved
-        starts = [c for c in calls if c and c[0] == "systemd-run"]
-        check(rc == 0 and len(starts) >= 1
-              and starts[0][-4:] == ["--preset", "startup", "--preset-dir", cr.Paths().presets],
-              "enable default: --preset startup --preset-dir <absolute default directory>")
-        check(rc2 == 0 and len(starts) == 2 and starts[1][-4:] == ["--preset", cid, "--preset-dir", "/tmp/p"],
-              "enable --preset custom:<id> --preset-dir DIR passed through")
-        check(rc3 == 2 and len(starts) == 2, "enable with a relative --preset-dir: usage error, nothing started")
 
 
 def test_cli(cr):
     with tempfile.TemporaryDirectory() as tmp:
         home = os.path.join(tmp, "home")
         binary = make_binary(tmp)
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out):
-            rc = cr.main(["--home", home, "--binary", binary, "install", "--preset", "demo"])
-        check(rc == 0 and "Nothing was started" in out.getvalue()
-              and os.path.exists(cr.Paths(home).unit),
-              "CLI install with --home works without systemctl and starts nothing")
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            rc = cr.main(["--home", home, "--binary", binary, "install"])
+        check(rc == 2 and "ciayn-install" in err.getvalue() and not os.path.exists(cr.Paths(home).unit),
+              "CLI install (Milestone 13) is retired: exit 2, points to ciayn-install, writes nothing")
+        quiet(cr.install, cr.Paths(home), binary, "demo")   # an M13 installation to migrate
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
             rc = cr.main(["--home", home, "enable"])
         check(rc == 2, "CLI enable refuses to run in isolated --home mode")
         with contextlib.redirect_stdout(io.StringIO()):
             rc = cr.main(["--home", home, "uninstall"])
-        check(rc == 0 and not os.path.exists(cr.Paths(home).unit), "CLI uninstall with --home")
+        check(rc == 0 and not os.path.exists(cr.Paths(home).unit), "CLI uninstall with --home removes an M13 install")
 
 
 def main():
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     cr = load(sys.argv[1])
+    cr.TIMEOUT_SCALE = 0.02
     test_install_uninstall(cr)
     test_backup_and_restore(cr)
     test_modified_file_kept(cr)
@@ -592,13 +517,14 @@ def main():
     test_failed_install_is_recoverable(cr)
     test_lost_manifest(cr)
     test_wants_link_and_unit_hardening(cr)
-    test_enable_single_instance(cr)
     test_graph_analysis(cr)
     test_status_details(cr)
     test_status_unavailable(cr)
-    test_restart_and_preset_info(cr)
+    test_preset_info(cr)
     test_presets_m17(cr)
     test_cli(cr)
+    import routing_world
+    routing_world.run_all(cr, check, make_binary, snapshot)
     if FAILURES:
         print(f"\n{len(FAILURES)} ciayn-routing test(s) failed.")
         return 1

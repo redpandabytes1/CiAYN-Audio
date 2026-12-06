@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <initializer_list>
 #include <random>
 
@@ -263,6 +264,11 @@ json::Value Protocol::status()
         state = "reconfiguring";
     else if (d.suspended)
         state = "suspended";
+    // M19: with the output latch engaged (smart mode), "processing" only
+    // once R1-R4 hold and audio passes; until then the output is silent.
+    const backend::LatchState latch = b.latch_state();
+    if (latch.engaged && std::strcmp(state, "processing") == 0 && !latch.open)
+        state = "not_ready";
     r.set("state", state);
     r.set("mode", ctl_.mode());
     r.set("instance_id", instance_id_);
@@ -302,7 +308,19 @@ json::Value Protocol::status()
     put("missing_output", c.missing_output);
     put("small_output", c.small_output);
     put("chunked", c.chunked);
+    put("latch_muted", c.latch_muted);
+    put("nonfinite", c.nonfinite);
     r.set("counters", std::move(counters));
+
+    // M19 (additive): readiness R1-R4 and the output latch.
+    json::Value rd = json::Value::object();
+    rd.set("latch_engaged", latch.engaged);
+    rd.set("r1_capture_linked", latch.route_capture);
+    rd.set("r2_output_linked", latch.route_output);
+    rd.set("r3_prepared", b.prepared_for_graph());
+    rd.set("r4_latch_open", latch.open);
+    rd.set("generation", std::uint64_t{latch.generation});
+    r.set("readiness", std::move(rd));
 
     json::Value rc = json::Value::object();
     rc.set("in_progress", d.reconfigure_in_progress);

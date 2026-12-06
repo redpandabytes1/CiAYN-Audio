@@ -29,6 +29,8 @@ class AppSettings final : public QObject {
     Q_PROPERTY(QString preferredPreset READ preferredPreset WRITE setPreferredPreset NOTIFY preferredPresetChanged)
     Q_PROPERTY(QRect windowGeometry READ windowGeometry WRITE setWindowGeometry NOTIFY windowGeometryChanged)
     Q_PROPERTY(bool windowMaximized READ windowMaximized WRITE setWindowMaximized NOTIFY windowMaximizedChanged)
+    Q_PROPERTY(bool routingIntroAccepted READ routingIntroAccepted WRITE setRoutingIntroAccepted
+                   NOTIFY routingIntroAcceptedChanged)
 
 public:
     // The platform's user settings (~/.config/CiAYN/CiAYN Audio.conf).
@@ -60,6 +62,10 @@ public:
     void setWindowGeometry(const QRect& rect);
     bool windowMaximized() const;
     void setWindowMaximized(bool maximized);
+    // M19: the user confirmed what turning routing on does (applications
+    // muted briefly, the session manager restarts); asked once.
+    bool routingIntroAccepted() const;
+    void setRoutingIntroAccepted(bool accepted);
 
     Q_INVOKABLE void sync();
     QString fileName() const;
@@ -72,6 +78,7 @@ signals:
     void preferredPresetChanged();
     void windowGeometryChanged();
     void windowMaximizedChanged();
+    void routingIntroAcceptedChanged();
 
 private:
     std::unique_ptr<QSettings> settings_;

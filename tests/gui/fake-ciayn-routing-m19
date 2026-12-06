@@ -1,0 +1,49 @@
+#!/bin/sh
+# Fake M19 ciayn-routing for the GUI state test (deterministic, touches
+# nothing outside $CIAYN_FAKE_STATE): "safety" from $CIAYN_FAKE_STATE/safety
+# (default off), the gate guard ($CIAYN_FAKE_STATE/guard = installed), a
+# failure ($CIAYN_FAKE_STATE/failure = step), held streams
+# ($CIAYN_FAKE_STATE/held). enable / retry / disable / guard install change
+# them like the real helper. Every call is logged to $CIAYN_FAKE_STATE/log.
+D="${CIAYN_FAKE_STATE:?CIAYN_FAKE_STATE not set}"
+printf '%s\n' "$*" >> "$D/log"
+while [ "$1" = "--binary" ] || [ "$1" = "--test-units" ] || [ "$1" = "--test-runtime" ]; do shift 2; done
+S=off; [ -f "$D/safety" ] && S=$(cat "$D/safety")
+G=false; [ -f "$D/guard" ] && G=true
+case "$1" in
+status)
+    F=null
+    [ -f "$D/failure" ] && F=$(printf '{"step": "%s", "detail": "the engine did not become ready"}' "$(cat "$D/failure")")
+    H="[]"; [ -f "$D/held" ] && H='[{"stream": "player", "id": 51, "target": "hdmi"}]'
+    R=false; case "$S" in processing|ready-idle|bypassed|starting) R=true ;; esac
+    B=false; [ "$S" = bypassed ] && B=true
+    M=null; [ "$S" != off ] && M='"session"'
+    printf '{"pipewire": "connected", "running": %s, "bypassed": %s, "healthy": true, "issues": [], "recovery": [], "streams_into_ciayn": [], "ciayn_output_to": [], "running_preset": null, "default_sink": "spk", "current_output": {"id": 7, "name": "spk", "description": "Speakers", "is_default": true}, "outputs": [{"id": 7, "name": "spk", "description": "Speakers", "is_default": true}], "sample_rate": 48000, "sample_rate_source": "graph-clock", "graph_quantum": 1024, "latency_samples": null, "safety": "%s", "failure": %s, "routing_mode": %s, "guard": {"installed": %s, "version_ok": %s, "effective": %s}, "held_streams": %s}\n' \
+        "$R" "$B" "$S" "$F" "$M" "$G" "$G" "$R" "$H"
+    ;;
+enable|retry)
+    if [ -f "$D/fail-enable" ]; then echo failed > "$D/safety"; echo E4 > "$D/failure"; echo "CiAYN routing failed at E4" >&2; exit 1; fi
+    echo processing > "$D/safety"; rm -f "$D/failure"
+    echo "CiAYN routing enabled."
+    ;;
+disable)
+    rm -f "$D/safety" "$D/failure" "$D/held"
+    echo "CiAYN routing disabled."
+    ;;
+bypass)
+    if [ "$2" = on ]; then echo bypassed > "$D/safety"; else echo processing > "$D/safety"; fi
+    echo "bypass $2"
+    ;;
+guard)
+    [ "$2" = install ] && touch "$D/guard" && echo "gate guard installed"
+    ;;
+preset-info)
+    shift
+    if [ -z "$CIAYN_PRESET_INFO" ]; then echo "CIAYN_PRESET_INFO not set" >&2; exit 2; fi
+    exec "$CIAYN_PRESET_INFO" "$@"
+    ;;
+*)
+    echo "fake ciayn-routing: refusing '$*'" >&2
+    exit 2
+    ;;
+esac

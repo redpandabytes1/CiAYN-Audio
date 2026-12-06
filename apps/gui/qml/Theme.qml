@@ -54,12 +54,16 @@ QtObject {
     // Pill colour for a CiaynController.RoutingState value.
     function routingKind(state) {
         switch (state) {
-        case CiaynController.RoutingActive: return "ok"
+        case CiaynController.RoutingActive:
+        case CiaynController.RoutingReadyIdle: return "ok"
         case CiaynController.RoutingBypassed: return "warn"
         case CiaynController.RoutingStarting:
+        case CiaynController.RoutingSecuring:
         case CiaynController.RoutingStopping:
         case CiaynController.RoutingRestarting: return "info"
-        case CiaynController.RoutingError: return "error"
+        case CiaynController.RoutingError:
+        case CiaynController.RoutingFailed:
+        case CiaynController.RoutingGuardLost: return "error"
         default: return "off"
         }
     }

@@ -143,7 +143,9 @@ ApplicationWindow {
                     glyph: "◎"
                     shortcutHint: "Ctrl+1"
                     stateKind: CiaynController.routingState === CiaynController.RoutingActive ? "ok"
-                             : CiaynController.routingState === CiaynController.RoutingBypassed ? "warn" : ""
+                             : CiaynController.routingState === CiaynController.RoutingBypassed ? "warn"
+                             : CiaynController.routingState === CiaynController.RoutingFailed
+                               || CiaynController.routingState === CiaynController.RoutingGuardLost ? "error" : ""
                     checked: window.currentPage === 0
                     ButtonGroup.group: navGroup
                     Layout.fillWidth: true
@@ -304,6 +306,10 @@ ApplicationWindow {
                             n.push(qsTr("The routing helper is missing (%1). Routing status and control are unavailable.").arg(CiaynController.helperPath))
                         else if (CiaynController.pipewireState === CiaynController.PipeWireUnavailable)
                             n.push(qsTr("PipeWire is not available: %1. Start PipeWire (systemctl --user start pipewire wireplumber); this window updates automatically.").arg(CiaynController.pipewireError))
+                        if (CiaynController.routingState === CiaynController.RoutingFailed)
+                            n.push(qsTr("CiAYN routing failed — audio is muted, never played unprocessed (%1). Use Retry, or Stop routing to play unprocessed.").arg(CiaynController.failureText))
+                        else if (CiaynController.routingState === CiaynController.RoutingGuardLost)
+                            n.push(qsTr("The CiAYN gate guard is no longer active (the audio session manager was restarted outside CiAYN) — audio is muted. Use Retry, or Stop routing to play unprocessed."))
                         return n
                     }
                     delegate: Rectangle {
@@ -421,6 +427,119 @@ ApplicationWindow {
         }
     }
 
+    Connections {
+        target: CiaynController
+        function onStartConfirmationRequested() { startDialog.open() }
+        function onGuardInstallRequested() { guardDialog.open() }
+    }
+
+    // First start (M19): what turning routing on does, confirmed once.
+    Dialog {
+        id: startDialog
+        objectName: "startDialog"
+
+        anchors.centerIn: Overlay.overlay
+        width: Math.min(560, window.width - 80)
+        modal: true
+        focus: true
+        title: qsTr("Turn on CiAYN routing?")
+        onAccepted: CiaynController.confirmStart()
+
+        background: Rectangle {
+            color: Theme.surfaceRaised
+            radius: Theme.radius
+            border.color: Theme.borderStrong
+        }
+        header: Label {
+            text: startDialog.title
+            color: Theme.text
+            font.pixelSize: Theme.fontValue
+            font.weight: Font.DemiBold
+            padding: Theme.s5
+            bottomPadding: 0
+        }
+        contentItem: Label {
+            text: qsTr("Applications will play through CiAYN. To make sure nothing is ever played around it "
+                     + "unprocessed, turning it on:\n\n"
+                     + "•  mutes applications for a moment and restarts the audio session manager "
+                     + "(WirePlumber) once — Bluetooth audio devices may reconnect;\n"
+                     + "•  keeps applications muted whenever CiAYN is not ready or fails, until you retry or "
+                     + "stop routing;\n"
+                     + "•  holds applications that are set to play to another specific output silent while "
+                     + "it is on (they are listed here).\n\n"
+                     + "Your default output is not changed. Stop routing at any time to play unprocessed.")
+            color: Theme.textMuted
+            wrapMode: Text.WordWrap
+            font.pixelSize: Theme.fontBody
+        }
+        footer: DialogButtonBox {
+            background: Item {}
+            padding: Theme.s4
+            ActionButton {
+                text: qsTr("Cancel")
+                DialogButtonBox.buttonRole: DialogButtonBox.RejectRole
+            }
+            ActionButton {
+                objectName: "startDialogAccept"
+                text: qsTr("Turn on")
+                variant: "primary"
+                DialogButtonBox.buttonRole: DialogButtonBox.AcceptRole
+            }
+        }
+    }
+
+    // The WirePlumber gate guard is missing (M19): installed only on request.
+    Dialog {
+        id: guardDialog
+        objectName: "guardDialog"
+
+        anchors.centerIn: Overlay.overlay
+        width: Math.min(560, window.width - 80)
+        modal: true
+        focus: true
+        title: qsTr("Install the CiAYN gate guard?")
+        onAccepted: CiaynController.installGuard()
+
+        background: Rectangle {
+            color: Theme.surfaceRaised
+            radius: Theme.radius
+            border.color: Theme.borderStrong
+        }
+        header: Label {
+            text: guardDialog.title
+            color: Theme.text
+            font.pixelSize: Theme.fontValue
+            font.weight: Font.DemiBold
+            padding: Theme.s5
+            bottomPadding: 0
+        }
+        contentItem: Label {
+            text: qsTr("CiAYN routing needs its gate guard: a small WirePlumber script that keeps applications "
+                     + "from being linked around CiAYN while it is on. Two files are added to your user "
+                     + "configuration (~/.local/share/wireplumber/scripts/ciayn/gate-guard.lua and "
+                     + "~/.config/wireplumber/wireplumber.conf.d/90-ciayn-gate-guard.conf); no system files "
+                     + "are changed. While CiAYN routing is off the guard does nothing. "
+                     + "`ciayn-routing guard uninstall` removes it.")
+            color: Theme.textMuted
+            wrapMode: Text.WordWrap
+            font.pixelSize: Theme.fontBody
+        }
+        footer: DialogButtonBox {
+            background: Item {}
+            padding: Theme.s4
+            ActionButton {
+                text: qsTr("Cancel")
+                DialogButtonBox.buttonRole: DialogButtonBox.RejectRole
+            }
+            ActionButton {
+                objectName: "guardDialogAccept"
+                text: qsTr("Install and continue")
+                variant: "primary"
+                DialogButtonBox.buttonRole: DialogButtonBox.AcceptRole
+            }
+        }
+    }
+
     // Preset switch while routing runs: explicit confirmation (restart).
     Dialog {
         id: presetDialog
@@ -450,9 +569,9 @@ ApplicationWindow {
             bottomPadding: 0
         }
         contentItem: Label {
-            text: qsTr("Live runtime control is not available, so switching restarts the routing service "
-                     + "with the %1 preset.\n\nDuring the restart (about 1–2 seconds) applications play "
-                     + "directly to your output without processing. Your default output is not changed. "
+            text: qsTr("Live runtime control is not available, so switching restarts the CiAYN engine "
+                     + "with the %1 preset.\n\nDuring the restart (about 1–2 seconds) applications are "
+                     + "muted; they are never played unprocessed. Your default output is not changed. "
                      + "A routing bypass, if set, is cleared by the restart.").arg(presetDialog.presetName)
             color: Theme.textMuted
             wrapMode: Text.WordWrap

@@ -52,6 +52,20 @@ struct RoutingStatus {
     // The running engine's runtime control socket (M15/M16); empty when
     // routing is off or the engine has no control socket.
     QString controlSocket;
+
+    // M19 fail-closed routing. hasSafety: the helper reports "safety"
+    // (older helpers do not; the M14 fields above are then used alone).
+    // safety: off | arming | starting | ready-idle | processing | bypassed |
+    // failed | guard-lost | stopping | unavailable. Only "processing" means processed
+    // audio reaches the output; every state but off / bypassed is muted.
+    bool hasSafety{false};
+    QString safety;
+    QString failureStep;        // failed / guard-lost: E0-E4, engine, gate, guard, ...
+    QString failureDetail;
+    QString routingMode;        // "session", "persistent" or empty (off)
+    bool guardInstalled{false};
+    bool guardCurrent{false};
+    QStringList heldStreams;    // "stream → target": held silent (explicit other output)
 };
 
 RoutingStatus parseStatus(const QByteArray& json);

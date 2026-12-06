@@ -1,55 +1,67 @@
 #!/usr/bin/env python3
-"""ciayn-routing - control CiAYN system-wide audio routing (Milestone 13).
+"""ciayn-routing - control CiAYN system-wide audio routing (M13, fail-closed since M19).
 
-CiAYN runs as a WirePlumber 0.5 *smart filter* (`ciayn-audio --smart`):
-WirePlumber inserts it between applications and the current default output,
-never makes it the default device, and links applications directly to the
-output again when CiAYN stops or crashes. No WirePlumber or PipeWire
-configuration is written by this tool.
+While routing is enabled, every application stream without an explicit
+target is linked into CiAYN's *gate* (a lingering null sink, the main node of
+the "ciayn-audio" WirePlumber smart filter); the CiAYN engine
+(`ciayn-audio --smart`) captures the gate, processes and plays to the default
+output. If the engine is not running, not ready or fails, applications stay
+in the gate and are silent: they are never routed around CiAYN unprocessed.
+A WirePlumber hook (the gate guard, installed once with `guard install`)
+enforces this also while WirePlumber starts, and holds streams that target
+another output explicitly. Unprocessed audio happens only when you choose it:
+`bypass on`, or `disable`. The default output device is never changed.
 
 Commands
-  status [--json]           Routing state and graph health check. --json adds
-                            the PipeWire state, running preset, sample rate,
-                            DSP latency, the physical outputs and the runtime
-                            control socket (M15); exit 3 if
-                            PipeWire is unavailable.
-  enable [--persistent]     Start routing now. --persistent also starts it at
-                            every login (requires `install`).
-  disable                   Stop routing (and remove login autostart).
-                            Applications return to direct routing.
-  bypass on|off             Keep CiAYN running but let WirePlumber route around
-                            it (filters metadata, not persistent).
-  restart [--preset P]      Restart the transient routing unit with preset P
-                            (default: startup). Applications are routed
-                            directly to the output meanwhile.
+  status [--json]           Routing state ("safety"), guard, readiness and
+                            graph health. Exit 3 if PipeWire is unavailable.
+  enable [--persistent] [--preset P] [--preset-dir DIR]
+                            Turn routing on (E0-E4): check the guard, write the
+                            gate/engine units and the wireplumber.service
+                            drop-in, restart WirePlumber once (applications
+                            are muted for a moment; Bluetooth devices may
+                            reconnect), verify the guard, start the engine.
+                            --persistent: also at every login.
+  retry                     After a failure: reset the units and run the enable
+                            sequence again (same mode and preset).
+  disable                   Turn routing off: stop the engine, disarm the guard,
+                            remove the gate, the units and the drop-in.
+                            Applications are routed directly again.
+  bypass on|off             Explicitly let applications play unprocessed while
+                            the engine keeps running (filters metadata).
+  restart [--preset P]      Restart the engine with preset P (applications are
+                            muted, never unprocessed, meanwhile).
   preset-info [--preset P] [--rate HZ] [--values JSON]
-                            The preset's actual effect values as JSON (from an
-                            offline effect chain; the running process is not
-                            touched). --values applies parameter values on top
-                            (get_parameters format; used by the GUI to describe
-                            the values in effect).
-  install [--preset P]      Install the binary and a systemd user unit
-                            (does NOT start or enable anything).
+                            The preset's effect values as JSON (offline).
+  guard check|install|uninstall|status
+                            The WirePlumber gate guard: check compatibility,
+                            install / remove its two files (an explicit opt-in;
+                            inert unless routing is enabled), show its state.
+                            install --replace sets foreign files aside.
+  uninstall                 Remove a Milestone 13 installation (binary + unit).
 
-Presets (M17): P is neutral, demo, custom:<id> or startup (the default for
-enable / restart / install): the engine then reads the startup selection
-(startup.json) of the preset directory at every start, so a crash restart or
-a login start uses the current startup preset. The preset directory
-($XDG_CONFIG_HOME/CiAYN/presets, or --preset-dir) is always passed to
-ciayn-audio as an absolute path. Manage presets with ciayn-presets.
-  uninstall                 Stop, remove installed files, restore backups.
+Presets (M17): P is neutral, demo, custom:<id> or startup (the default): the
+engine reads the startup selection of the preset directory at every start.
 
-Testing only: `enable --target-sink NAME` restricts the filter to streams
-aimed at sink NAME (filter.smart.target), leaving all other audio untouched.
+Known limitation: links made by hand (pw-link, qpwgraph, Helvum or any tool
+that creates links directly) bypass WirePlumber and therefore the guard.
 
 Options
-  --binary PATH             ciayn-audio to use (default: installed copy, else
-                            the build next to this script).
-  --home DIR                Use DIR instead of $HOME for install/uninstall
-                            (isolated testing); implies --no-systemctl.
+  --binary PATH             ciayn-audio to use (default: next to this script,
+                            else the build tree).
+  --home DIR                Use DIR instead of $HOME (isolated testing);
+                            implies --no-systemctl.
   --no-systemctl            Do not call systemctl.
 
-Never changes the default output device.
+Testing only (live tests on a private PipeWire, never the real session):
+  --test-units PREFIX       Unit names PREFIX-{pw,wp,gate,engine,failed@}.service
+                            (PREFIX must start with "ciayn-test-"); the guarded
+                            profile is ciayn-test-guarded.
+  --test-runtime DIR        XDG_RUNTIME_DIR of the private PipeWire (PipeWire
+                            tools, unit environment, runtime state).
+  --test-env KEY=VALUE      Extra environment for the test units (repeatable).
+  --guard-source DIR        Directory with ciayn/gate-guard.lua and
+                            90-ciayn-gate-guard.conf.
 """
 
 import argparse
@@ -58,15 +70,17 @@ import hashlib
 import json
 import os
 import re
-import shutil
+import secrets
+import socket
 import subprocess
 import sys
 import time
 
 UNIT_NAME = "ciayn-audio.service"
-TRANSIENT_UNIT = "ciayn-audio-routing"
-MAIN_NODE = "ciayn-audio-sink"
+TRANSIENT_UNIT = "ciayn-audio-routing"     # M13-M18 session mode (migrated away)
+MAIN_NODE = "ciayn-audio-sink"             # the gate (M19); M13-M18: the engine's sink
 STREAM_NODE = "ciayn-audio-output"
+CAPTURE_NODE = "ciayn-audio-capture"
 LINK_GROUP = "ciayn-audio"
 MANIFEST_VERSION = 1
 UNIT_HEADER = "# Installed by ciayn-routing (CiAYN Audio)."
@@ -74,25 +88,91 @@ UNIT_HEADER = "# Installed by ciayn-routing (CiAYN Audio)."
 EXIT_ALREADY_RUNNING = 3
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 
+GUARD_VERSION = "2"
+GUARD_META = "ciayn-guard"
+GUARD_DROPIN = "50-ciayn-gate-guard.conf"
+GUARD_SCRIPT_REL = os.path.join("ciayn", "gate-guard.lua")
+GUARD_FRAGMENT = "90-ciayn-gate-guard.conf"
+SUPPORTED_WIREPLUMBER = ("0.5.19",)
+ROUTING_STATE_VERSION = 1
+
 
 # --------------------------------------------------------------------------
-# Paths
+# Names and paths
 # --------------------------------------------------------------------------
+
+class Names:
+    """systemd unit names; the test variant drives a private stack."""
+
+    def __init__(self, test_prefix=None):
+        self.test = test_prefix is not None
+        if self.test:
+            if not re.match(r"^ciayn-test-[A-Za-z0-9_.-]+$", test_prefix):
+                raise ValueError("--test-units PREFIX must start with 'ciayn-test-'")
+            p = test_prefix
+            self.pipewire, self.wireplumber = f"{p}-pw.service", f"{p}-wp.service"
+            self.gate, self.engine = f"{p}-gate.service", f"{p}-engine.service"
+            self.failed = f"{p}-failed@.service"
+            self.guarded_profile, self.wp_exec = "ciayn-test-guarded", "/usr/bin/wireplumber"
+        else:
+            self.pipewire, self.wireplumber = "pipewire.service", "wireplumber.service"
+            self.gate, self.engine = "ciayn-gate.service", UNIT_NAME
+            self.failed = "ciayn-audio-failed@.service"
+            self.guarded_profile, self.wp_exec = "ciayn-guarded", "/usr/bin/wireplumber"
+
+    def failed_instance(self):
+        return self.failed.replace("@.service", "@%n.service")
+
+    def ours(self):
+        return [self.gate, self.engine, self.failed]
+
 
 class Paths:
-    def __init__(self, home=None):
+    def __init__(self, home=None, test_runtime=None):
         isolated = home is not None
         home = os.path.abspath(home) if home else os.path.expanduser("~")
         env = {} if isolated else os.environ
         config = env.get("XDG_CONFIG_HOME") or os.path.join(home, ".config")
         data = env.get("XDG_DATA_HOME") or os.path.join(home, ".local", "share")
+        state = env.get("XDG_STATE_HOME") or os.path.join(home, ".local", "state")
+        runtime = env.get("XDG_RUNTIME_DIR") or os.path.join(home, ".cache", "ciayn-runtime")
         self.home = home
+        # Milestone 13 installation (migrated by `uninstall` / enable).
         self.unit = os.path.join(config, "systemd", "user", UNIT_NAME)
         self.lib_dir = os.path.join(home, ".local", "lib", "ciayn-audio")
         self.binary = os.path.join(self.lib_dir, "ciayn-audio")
         self.state_dir = os.path.join(data, "ciayn-audio")
         self.manifest = os.path.join(self.state_dir, "manifest.json")
         self.presets = os.path.join(config, "CiAYN", "presets")
+        # M19: units (session: runtime dir of the user manager, persistent: config).
+        self.session_units = os.path.join(runtime, "systemd", "user")
+        self.persistent_units = os.path.join(config, "systemd", "user")
+        # Guard files (the two user-level WirePlumber files) and their manifest.
+        self.guard_script = os.path.join(data, "wireplumber", "scripts", GUARD_SCRIPT_REL)
+        self.guard_fragment = os.path.join(config, "wireplumber", "wireplumber.conf.d", GUARD_FRAGMENT)
+        self.wp_fragment_dir = os.path.join(config, "wireplumber", "wireplumber.conf.d")
+        self.guard_state = GuardStore(os.path.join(data, "ciayn-audio"), "guard-manifest.json")
+        # Routing state: session -> runtime, persistent -> state dir. With
+        # --test-runtime, both in the private runtime dir.
+        pw_runtime = test_runtime or runtime
+        self.pw_runtime = pw_runtime
+        self.session_state = os.path.join(pw_runtime, "ciayn-audio", "routing.json")
+        self.persistent_state = os.path.join(pw_runtime if test_runtime else state, "ciayn-audio",
+                                             "routing-persistent.json")
+
+    def unit_dir(self, mode):
+        return self.persistent_units if mode == "persistent" else self.session_units
+
+    def state_file(self, mode):
+        return self.persistent_state if mode == "persistent" else self.session_state
+
+
+class GuardStore:
+    """Manifest location for the guard files (same rules as the M13 manifest)."""
+
+    def __init__(self, state_dir, name):
+        self.state_dir = state_dir
+        self.manifest = os.path.join(state_dir, name)
 
 
 PRESET_ID = re.compile(r"^[0-9a-f]{32}$")
@@ -384,7 +464,7 @@ def analyse_graph(dump):
                         "# or forget the selection: WirePlumber picks the best output")
     if len(main) > 1 or len(stream) > 1:
         issues.append("more than one CiAYN filter instance is running")
-    if inputs and not outputs and main:
+    if inputs and not outputs and main and stream:
         issues.append("applications feed CiAYN but its output is not connected")
 
     # Graph clock settings.
@@ -416,11 +496,12 @@ def analyse_graph(dump):
             if isinstance(pl, dict) and as_int(pl.get("rate")):
                 latency = as_int(pl.get("rate"))
 
-    # The process id is a property of the PipeWire client that owns the
-    # node (node "client.id" -> client "application.process.id").
+    # The engine's process id: the PipeWire client that owns its output
+    # stream (node "client.id" -> client "application.process.id"). The gate
+    # (M19) is owned by the server, so it has none.
     process_id = None
-    if main:
-        props = nodes.get(main[0], {})
+    if stream:
+        props = nodes.get(stream[0], {})
         owner = clients.get(as_int(props.get("client.id")), {})
         process_id = as_int(owner.get("application.process.id")) \
             or as_int(props.get("application.process.id"))
@@ -435,8 +516,11 @@ def analyse_graph(dump):
                              "is_default": p.get("node.name") == default_sink})
     current = next((o for o in physical if o["is_default"]), None)
 
+    gate_ids = sorted(i for i, p in nodes.items() if str(p.get("ciayn.gate")) == "1")
     return {
         "running": bool(main and stream),
+        "engine_running": bool(stream),
+        "gate_ids": gate_ids,
         "main_node_id": main[0] if main else None,
         "stream_node_id": stream[0] if stream else None,
         "bypassed": disabled,
@@ -462,13 +546,50 @@ def analyse_graph(dump):
 # System interaction
 # --------------------------------------------------------------------------
 
-def run(cmd, check=False):
-    return subprocess.run(cmd, capture_output=True, text=True, timeout=20, check=check)
+# Environment for PipeWire tools (pw-dump, pw-metadata, ciayn-audio --gate):
+# the private stack's runtime dir under --test-runtime, else unchanged.
+PW_ENV = None
+# --home without --test-runtime: an isolated HOME must never act on (or read)
+# the user's real PipeWire session (no gate removal, no metadata writes).
+PW_ISOLATED = False
+
+
+def set_pw_runtime(runtime):
+    global PW_ENV
+    if runtime:
+        PW_ENV = {k: v for k, v in os.environ.items()
+                  if k not in ("PIPEWIRE_REMOTE", "PIPEWIRE_RUNTIME_DIR", "PIPEWIRE_CORE", "PULSE_SERVER")}
+        PW_ENV["XDG_RUNTIME_DIR"] = runtime
+    else:
+        PW_ENV = None
+
+
+def run(cmd, check=False, timeout=20, pw=False):
+    if pw and PW_ISOLATED:
+        raise RuntimeError("PipeWire is not used with --home (isolated HOME)")
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=check,
+                          env=PW_ENV if pw else None)
+
+
+def sctl(*args, timeout=60):
+    try:
+        return run(["systemctl", "--user", *args], timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(args, 124, "", "systemctl timed out")
+
+
+def sctl_each(verb, *units):
+    """One systemctl call per unit: a multi-unit stop / reset-failed fails as a
+    whole when one unit is not loaded (e.g. its file was just removed)."""
+    rc = 0
+    for u in units:
+        rc |= sctl(verb, u).returncode
+    return rc
 
 
 def pw_dump():
     try:
-        r = run(["pw-dump"])
+        r = run(["pw-dump"], pw=True)
     except FileNotFoundError:
         raise RuntimeError("pw-dump not found (PipeWire tools are not installed)")
     if r.returncode != 0:
@@ -480,12 +601,35 @@ def pw_dump():
 
 
 def unit_state(unit):
-    r = run(["systemctl", "--user", "show", unit, "--property=ActiveState,UnitFileState,LoadState"])
-    props = dict(line.split("=", 1) for line in r.stdout.splitlines() if "=" in line)
-    return props
+    r = run(["systemctl", "--user", "show", unit,
+             "--property=ActiveState,UnitFileState,LoadState,SubState,Result,MainPID,NRestarts"])
+    return dict(line.split("=", 1) for line in r.stdout.splitlines() if "=" in line)
+
+
+def main_pid(unit):
+    try:
+        return int(unit_state(unit).get("MainPID", "0") or 0)
+    except ValueError:
+        return 0
+
+
+def active(unit):
+    return unit_state(unit).get("ActiveState") in ("active", "activating", "reloading")
+
+
+def stable_dir(directory):
+    """…/ciayn/versions/<v>/bin -> …/ciayn/current/bin (survives upgrade and
+    rollback, M19 install layout); anything else unchanged."""
+    parts = directory.split(os.sep)
+    if len(parts) >= 4 and parts[-4] == "ciayn" and parts[-3] == "versions":
+        return os.sep.join(parts[:-3] + ["current", parts[-1]])
+    return directory
 
 
 def default_binary(paths):
+    here = os.path.join(stable_dir(SCRIPT_DIR), "ciayn-audio")
+    if os.path.isfile(here) and os.access(here, os.X_OK):
+        return here
     if os.path.isfile(paths.binary):
         return paths.binary
     return os.path.join(os.path.dirname(SCRIPT_DIR), "build", "bin", "ciayn-audio")
@@ -510,7 +654,9 @@ def control_socket_from_argv(argv, environ=None):
     for i, a in enumerate(argv):
         if a == "--control-socket" and i + 1 < len(argv):
             return None if argv[i + 1] == "none" else argv[i + 1]
-    runtime = (environ if environ is not None else os.environ).get("XDG_RUNTIME_DIR", "")
+    if environ is None:
+        environ = PW_ENV if PW_ENV is not None else os.environ
+    runtime = environ.get("XDG_RUNTIME_DIR", "")
     if not runtime.startswith("/"):
         return None
     return os.path.join(runtime, "ciayn-audio", "control.sock")
@@ -532,55 +678,953 @@ def running_argv(pid):
         return None
 
 
+def engine_status(sock, timeout=1.0):
+    """get_status from the engine's control socket (protocol v1), or None."""
+    if not socket_present(sock):
+        return None
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as c:
+            c.settimeout(timeout)
+            c.connect(sock)
+            c.sendall(b'{"v":1,"id":1,"cmd":"get_status"}\n')
+            data = b""
+            while not data.endswith(b"\n"):
+                chunk = c.recv(65536)
+                if not chunk:
+                    break
+                data += chunk
+        reply = json.loads(data.decode())
+        return reply.get("result") if reply.get("ok") else None
+    except (OSError, ValueError):
+        return None
+
+
 def unavailable_report(error):
     return {"pipewire": "unavailable", "error": error, "running": False, "bypassed": False,
             "healthy": False, "issues": [], "recovery": [], "outputs": [], "current_output": None,
             "default_sink": None, "streams_into_ciayn": [], "ciayn_output_to": [],
             "sample_rate": None, "sample_rate_source": None, "graph_quantum": None,
             "latency_samples": None, "running_preset": None, "process_id": None,
-            "control_socket": None}
+            "control_socket": None, "gate_ids": [], "guard_meta": None, "unconfined": []}
 
 
-def cmd_status(args, paths):
+# --------------------------------------------------------------------------
+# Guard files (explicit opt-in; the M13 transactional file rules)
+# --------------------------------------------------------------------------
+
+def guard_source(args):
+    """Directory holding ciayn/gate-guard.lua and 90-ciayn-gate-guard.conf:
+    --guard-source, the install tree (<prefix>/share/ciayn-audio/wireplumber)
+    or the source tree (packaging/wireplumber)."""
+    candidates = [getattr(args, "guard_source", None),
+                  os.path.join(os.path.dirname(SCRIPT_DIR), "share", "ciayn-audio", "wireplumber"),
+                  os.path.join(os.path.dirname(SCRIPT_DIR), "packaging", "wireplumber")]
+    for c in candidates:
+        if c and os.path.isfile(os.path.join(c, GUARD_SCRIPT_REL)) and os.path.isfile(os.path.join(c, GUARD_FRAGMENT)):
+            return c
+    raise RuntimeError("the gate guard files were not found (expected share/ciayn-audio/wireplumber "
+                       "next to this tool, or --guard-source DIR)")
+
+
+def guard_targets(paths, src):
+    return [(paths.guard_script, os.path.join(src, GUARD_SCRIPT_REL)),
+            (paths.guard_fragment, os.path.join(src, GUARD_FRAGMENT))]
+
+
+def load_guard_manifest(paths):
+    try:
+        with open(paths.guard_state.manifest) as f:
+            m = json.load(f)
+        return m if m.get("version") == MANIFEST_VERSION else None
+    except (OSError, ValueError):
+        return None
+
+
+def guard_files_state(paths, src=None):
+    """{'installed': bool, 'version_ok': bool, 'files': {path: ok|missing|modified}}."""
+    m = load_guard_manifest(paths)
+    files = {}
+    for path in (paths.guard_script, paths.guard_fragment):
+        entry = (m or {}).get("files", {}).get(path)
+        if not os.path.isfile(path):
+            files[path] = "missing"
+        elif entry is None or not entry.get("sha256"):
+            files[path] = "foreign"
+        elif sha256(path) != entry["sha256"]:
+            files[path] = "modified"
+        else:
+            files[path] = "ok"
+    current = None
+    if src:
+        try:
+            current = all(os.path.isfile(p) and sha256(p) == sha256(s) for p, s in guard_targets(paths, src))
+        except OSError:
+            current = False
+    installed = m is not None and m.get("complete") and all(v == "ok" for v in files.values())
+    return {"installed": bool(installed), "current": current, "files": files,
+            "version": (m or {}).get("guard_version")}
+
+
+def guard_install(paths, src, replace=False, log=print):
+    """Places the two guard files. A foreign file at either path is refused,
+    or with replace=True set aside as a recorded backup (restored by
+    guard_uninstall). Our own unchanged files are upgraded in place; a file of
+    ours that was modified is kept as *.ciayn-modified."""
+    m = load_guard_manifest(paths)
+    old = (m or {}).get("files", {})
+    for path, source in guard_targets(paths, src):
+        if os.path.lexists(path) and path not in old and not _is_ours_without_manifest(path, open(source, "rb").read()):
+            if not replace:
+                raise RuntimeError(f"{path} exists and was not installed by CiAYN; not changed. "
+                                   "Use `guard install --replace` to set it aside (it is restored by "
+                                   "`guard uninstall`).")
+    manifest = {"version": MANIFEST_VERSION, "complete": False, "guard_version": GUARD_VERSION,
+                "installed": datetime.datetime.now().isoformat(timespec="seconds"), "files": dict(old)}
+    for path, source in guard_targets(paths, src):
+        with open(source, "rb") as f:
+            _place(paths.guard_state, path, f.read(), 0o644, manifest, old.get(path), log)
+    manifest["complete"] = True
+    _write_manifest(paths.guard_state, manifest)
+    return manifest
+
+
+def guard_uninstall(paths, log=print):
+    m = load_guard_manifest(paths)
+    if m is None:
+        log("the gate guard is not installed (no manifest)")
+        return False
+    for path, entry in m.get("files", {}).items():
+        if os.path.lexists(path):
+            if entry.get("sha256") and os.path.isfile(path) and sha256(path) == entry["sha256"]:
+                os.remove(path)
+                log(f"removed {path}")
+            else:
+                log(f"{path} was modified after installation; kept as {_set_aside(path)}")
+        if os.path.isfile(path + ".ciayn-tmp"):
+            os.remove(path + ".ciayn-tmp")
+        backup = entry.get("backup")
+        if backup and os.path.lexists(backup) and not os.path.lexists(path):
+            os.rename(backup, path)
+            log(f"restored {backup} -> {path}")
+    os.remove(paths.guard_state.manifest)
+    for d in (os.path.dirname(paths.guard_script), paths.guard_state.state_dir):
+        try:
+            os.rmdir(d)
+        except OSError:
+            pass
+    return True
+
+
+def wireplumber_version():
+    try:
+        r = run(["wireplumber", "--version"], timeout=10)
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        return None
+    m = re.search(r"libwireplumber (\d+\.\d+\.\d+)", r.stdout + r.stderr)
+    return m.group(1) if m else None
+
+
+def parse_exec_start(text):
+    """argv[] of the first ExecStart= entry in `systemctl show -p ExecStart` output."""
+    m = re.search(r"argv\[\]=([^;]*);", text)
+    return m.group(1).split() if m else []
+
+
+def guard_check(paths, names, src=None, own_dropins=()):
+    """E0, read-only. Returns a list of problems (empty: arming is possible)."""
+    problems = []
+    version = wireplumber_version()
+    if version not in SUPPORTED_WIREPLUMBER:
+        problems.append(f"WirePlumber {version or 'unknown'} is not supported by this CiAYN release "
+                        f"(tested: {', '.join(SUPPORTED_WIREPLUMBER)}); routing cannot be armed")
+    st = guard_files_state(paths, src)
+    if not st["installed"]:
+        bad = {p: v for p, v in st["files"].items() if v != "ok"}
+        problems.append("the gate guard is not installed (run `ciayn-routing guard install`)"
+                        + (f": {bad}" if any(v != "missing" for v in bad.values()) else ""))
+    elif st["current"] is False:
+        problems.append("the installed gate guard differs from this CiAYN release (run `ciayn-routing guard install`)")
+    # The WirePlumber unit: stock ExecStart, no foreign ExecStart override.
+    r = sctl("show", names.wireplumber, "-p", "ExecStart", "-p", "DropInPaths", "-p", "LoadState")
+    props = dict(line.split("=", 1) for line in r.stdout.splitlines() if "=" in line)
+    if props.get("LoadState") != "loaded":
+        problems.append(f"{names.wireplumber} is not available ({props.get('LoadState', 'unknown')})")
+    for d in props.get("DropInPaths", "").split():
+        if os.path.basename(d) == GUARD_DROPIN or d in own_dropins:
+            continue
+        try:
+            text = open(d).read()
+        except OSError:
+            continue
+        if re.search(r"^\s*ExecStart\s*=", text, re.M):
+            problems.append(f"{d} overrides the WirePlumber command line; CiAYN will not change it")
+    argv = parse_exec_start(r.stdout)
+    if argv and (argv[0] != names.wp_exec or ("-p" in argv[1:] and not names.test)):
+        if not any(os.path.basename(d) == GUARD_DROPIN for d in props.get("DropInPaths", "").split()):
+            problems.append(f"{names.wireplumber} runs a customised command ({' '.join(argv)}); "
+                            "CiAYN will not change it")
+    # Foreign fragments that define our profile or disable the linking hooks.
+    if os.path.isdir(paths.wp_fragment_dir):
+        for name in sorted(os.listdir(paths.wp_fragment_dir)):
+            p = os.path.join(paths.wp_fragment_dir, name)
+            if p == paths.guard_fragment or not name.endswith(".conf"):
+                continue
+            try:
+                text = open(p).read()
+            except OSError:
+                continue
+            text = re.sub(r"#[^\n]*", "", text)   # SPA-JSON comments
+            if re.search(r"(^|[\s{,])ciayn-guarded\s*[=:{]", text):
+                problems.append(f"{p} defines the ciayn-guarded profile")
+            if re.search(r"(hooks\.linking\.[\w.-]*|lib\.filter-utils|filter-utils)\s*=\s*disabled", text):
+                problems.append(f"{p} disables WirePlumber linking hooks the guard relies on")
+    return problems
+
+
+# --------------------------------------------------------------------------
+# Units and the WirePlumber drop-in (M19)
+# --------------------------------------------------------------------------
+
+def unit_env(test_env):
+    """Environment lines for test units (the private stack); none otherwise."""
+    if not test_env:
+        return ""
+    lines = "".join(f'Environment="{k}={v}"\n' for k, v in test_env.items())
+    return lines + ("UnsetEnvironment=DBUS_SESSION_BUS_ADDRESS DISPLAY WAYLAND_DISPLAY PULSE_SERVER "
+                    "PIPEWIRE_REMOTE PIPEWIRE_RUNTIME_DIR PIPEWIRE_CORE\n")
+
+
+def gate_unit_text(names, binary, test_env=None, test=False):
+    limit = "StartLimitIntervalSec=0\n" if test else "StartLimitIntervalSec=60\nStartLimitBurst=10\n"
+    return f"""{UNIT_HEADER} Removed by: ciayn-routing disable
+[Unit]
+Description=CiAYN Audio gate (applications are routed into it; silent until CiAYN is ready)
+Documentation=file://{os.path.dirname(SCRIPT_DIR)}/docs/architecture/system-routing.md
+BindsTo={names.pipewire}
+After={names.pipewire}
+Before={names.wireplumber}
+OnFailure={names.failed_instance()}
+{limit}
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# Creates the gate (a lingering node owned by PipeWire) or reuses it. While
+# PipeWire is not accepting connections yet (it was just (re)started) the
+# connection is retried for at most ~10 s; any other failure fails the unit
+# at once. WirePlumber and the engine start only after this unit succeeded.
+ExecStart={unit_quote(binary)} --gate ensure
+# 10 s connection budget + up to 10 s gate lock + 2 x 5 s answers.
+TimeoutStartSec=40
+{unit_env(test_env)}
+[Install]
+WantedBy={names.pipewire}
+"""
+
+
+def engine_unit_text(names, binary, preset, preset_dir, test_env=None, test=False):
+    # The production start limit also in test units (the live tests prove it).
+    limit = "StartLimitIntervalSec=120\nStartLimitBurst=8\n"
+    return f"""{UNIT_HEADER} Removed by: ciayn-routing disable
+[Unit]
+Description=CiAYN Audio engine (system-wide enhancement, fail-closed routing)
+Documentation=file://{os.path.dirname(SCRIPT_DIR)}/docs/architecture/system-routing.md
+Requires={names.gate}
+After={names.gate} {names.wireplumber}
+Wants={names.wireplumber}
+PartOf={names.pipewire}
+OnFailure={names.failed_instance()}
+# Bounded recovery: then "failed" (applications stay muted in the gate).
+{limit}
+[Service]
+Type=notify
+NotifyAccess=main
+ExecStart={unit_quote(binary)} --smart --preset {preset} --preset-dir {unit_quote(preset_dir)}
+# READY=1 only once the capture is linked to the gate and the output to a sink.
+TimeoutStartSec=30
+# A stalled engine (no WATCHDOG=1 for 3 s) is killed and restarted.
+WatchdogSec=3
+# Any exit but an explicit stop (also a clean exit after a stray SIGTERM)
+# restarts the engine; applications stay muted in the gate meanwhile.
+Restart=always
+# Constant, short delay (an isolated crash mutes for about a second); a crash
+# loop ends at the start limit above ("failed", muted, notification).
+RestartSec=1
+# Exit {EXIT_ALREADY_RUNNING}: another CiAYN instance is running; do not retry.
+RestartPreventExitStatus={EXIT_ALREADY_RUNNING}
+{unit_env(test_env)}
+[Install]
+WantedBy={names.pipewire}
+"""
+
+
+def failed_unit_text(names, test_env=None):
+    return f"""{UNIT_HEADER} Removed by: ciayn-routing disable
+[Unit]
+Description=CiAYN Audio failure notification (%i)
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'msg="%i failed: audio is muted. Open CiAYN Audio to retry or turn it off."; if command -v notify-send >/dev/null 2>&1; then notify-send -a "CiAYN Audio" -u critical "CiAYN Audio: audio muted" "$$msg" || logger -t ciayn-audio "$$msg"; else logger -t ciayn-audio "$$msg"; fi'
+{unit_env(test_env)}"""
+
+
+def dropin_text(names, nonce):
+    return f"""{UNIT_HEADER} Removed by: ciayn-routing disable
+# While CiAYN routing is enabled, WirePlumber runs the ciayn-guarded profile
+# (the stock profile plus CiAYN's gate guard) and starts only once the gate
+# exists. Turning CiAYN off removes this file.
+[Unit]
+Requires={names.gate}
+After={names.gate}
+OnFailure={names.failed_instance()}
+
+[Service]
+ExecStart=
+ExecStart={names.wp_exec} -p {names.guarded_profile}
+Environment="CIAYN_GATE_GUARD=1" "CIAYN_GATE_GUARD_NONCE={nonce}"
+"""
+
+
+def dropin_nonce(text):
+    m = re.search(r"CIAYN_GATE_GUARD_NONCE=([0-9a-f]+)", text or "")
+    return m.group(1) if m else None
+
+
+class Routing:
+    """Unit files and runtime state of one routing mode."""
+
+    def __init__(self, paths, names, mode):
+        self.paths, self.names, self.mode = paths, names, mode
+        self.dir = paths.session_units if names.test else paths.unit_dir(mode)
+        self.state_path = paths.state_file(mode)
+
+    def unit_path(self, name):
+        return os.path.join(self.dir, name)
+
+    def dropin_path(self):
+        return os.path.join(self.dir, self.names.wireplumber + ".d", GUARD_DROPIN)
+
+    def files(self):
+        return [self.unit_path(u) for u in self.names.ours()] + [self.dropin_path()]
+
+    def present(self):
+        """Enabled (possibly failed): CiAYN's WirePlumber drop-in is in place."""
+        try:
+            with open(self.dropin_path()) as f:
+                return f.read().startswith(UNIT_HEADER)
+        except OSError:
+            return False
+
+    def nonce(self):
+        try:
+            return dropin_nonce(open(self.dropin_path()).read())
+        except OSError:
+            return None
+
+    def state(self):
+        try:
+            with open(self.state_path) as f:
+                s = json.load(f)
+            return s if s.get("version") == ROUTING_STATE_VERSION else {}
+        except (OSError, ValueError):
+            return {}
+
+    def save_state(self, **fields):
+        s = self.state()
+        s.update(fields, version=ROUTING_STATE_VERSION, mode=self.mode,
+                 updated=datetime.datetime.now().isoformat(timespec="seconds"))
+        os.makedirs(os.path.dirname(self.state_path), mode=0o700, exist_ok=True)
+        tmp = self.state_path + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(s, f, indent=2)
+        os.replace(tmp, self.state_path)
+
+    def clear_state(self):
+        try:
+            os.remove(self.state_path)
+        except OSError:
+            pass
+
+    def _write(self, path, text):
+        existing = None
+        if os.path.lexists(path):
+            existing = open(path).read() if os.path.isfile(path) else ""
+            if not existing.startswith(UNIT_HEADER):
+                raise RuntimeError(f"{path} exists and was not written by CiAYN; not changed")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = path + ".ciayn-tmp"
+        with open(tmp, "w") as f:
+            f.write(text)
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, path)
+
+    def write(self, binary, preset, preset_dir, nonce, test_env=None):
+        n = self.names
+        self._write(self.unit_path(n.gate), gate_unit_text(n, binary, test_env, n.test))
+        self._write(self.unit_path(n.engine), engine_unit_text(n, binary, preset, preset_dir, test_env, n.test))
+        self._write(self.unit_path(n.failed), failed_unit_text(n, test_env))
+        self._write(self.dropin_path(), dropin_text(n, nonce))
+
+    def remove_dropin(self):
+        """Only CiAYN's WirePlumber drop-in (see cmd_disable)."""
+        path = self.dropin_path()
+        try:
+            if open(path).read().startswith(UNIT_HEADER):
+                os.remove(path)
+                return True
+        except OSError:
+            pass
+        return False
+
+    def remove(self):
+        removed = []
+        for path in self.files():
+            if os.path.isfile(path) and open(path).read().startswith(UNIT_HEADER):
+                os.remove(path)
+                removed.append(path)
+        try:
+            os.rmdir(os.path.dirname(self.dropin_path()))
+        except OSError:
+            pass
+        return removed
+
+
+def routings(paths, names):
+    return [Routing(paths, names, m) for m in ("session", "persistent")]
+
+
+def current_routing(paths, names):
+    """The enabled routing mode (drop-in or units present), or None."""
+    rs = routings(paths, names)
+    with_state = [r for r in rs if r.state()]
+    if with_state:
+        return with_state[0]      # the mode recorded by enable (also mid-enable)
+    found = [r for r in rs if r.present()]
+    return found[0] if found else None
+
+
+# --------------------------------------------------------------------------
+# Graph checks for the gate and the guard
+# --------------------------------------------------------------------------
+
+def graph_gates(dump):
+    return sorted(o["id"] for o in dump if str(o.get("type", "")).endswith(":Node")
+                  and str((o.get("info") or {}).get("props", {}).get("ciayn.gate")) == "1")
+
+
+def guard_meta(dump):
+    """{key: value, '_owner_pid': pid} of the guard's ciayn-guard metadata, or None."""
+    clients = {o["id"]: (o.get("info") or {}).get("props", {}) for o in dump
+               if str(o.get("type", "")).endswith(":Client")}
+    for o in dump:
+        if not str(o.get("type", "")).endswith(":Metadata") or o.get("props", {}).get("metadata.name") != GUARD_META:
+            continue
+        out = {i.get("key"): i.get("value") for i in o.get("metadata") or [] if i.get("subject") == 0}
+        cid = (o.get("info") or {}).get("props", {}).get("client.id") or o.get("props", {}).get("client.id")
+        try:
+            cid = int(cid)
+        except (TypeError, ValueError):
+            pass
+        out["_owner_pid"] = clients.get(cid, {}).get("application.process.id")
+        return out
+    return None
+
+
+def parse_held(text):
+    """'name(id)->target;…' -> [{'stream', 'id', 'target'}]."""
+    out = []
+    for item in (text or "").split(";"):
+        m = re.match(r"^(.*)\((\d+)\)->(.*)$", item.strip())
+        if m:
+            out.append({"stream": m.group(1), "id": int(m.group(2)), "target": m.group(3)})
+    return out
+
+
+def unconfined_streams(dump):
+    """Playback streams (not CiAYN's own) linked to any sink but the gate."""
+    nodes = {o["id"]: (o.get("info") or {}).get("props", {}) for o in dump if str(o.get("type", "")).endswith(":Node")}
+    gates = set(graph_gates(dump))
+    bad = []
+    for o in dump:
+        if not str(o.get("type", "")).endswith(":Link"):
+            continue
+        info = o.get("info") or {}
+        src, dst = nodes.get(info.get("output-node-id"), {}), info.get("input-node-id")
+        if src.get("media.class") == "Stream/Output/Audio" and src.get("node.link-group") != LINK_GROUP \
+                and dst not in gates and nodes.get(dst, {}).get("media.class", "").startswith("Audio/"):
+            bad.append(f"{src.get('node.name')} -> {nodes.get(dst, {}).get('node.name')}")
+    return sorted(set(bad))
+
+
+def guard_report(dump, nonce, wp_pid):
+    meta = guard_meta(dump)
+    active_nonce = str((meta or {}).get("active", "")).split(" ")[0] or None
+    owner = (meta or {}).get("_owner_pid")
+    owner_ok = owner is not None and str(owner) == str(wp_pid) and wp_pid not in (0, None)
+    armed = (meta or {}).get("state") == "armed"
+    return {"armed": armed, "nonce_ok": nonce is not None and active_nonce == nonce,
+            "owner_pid_ok": owner_ok, "effective": armed and nonce is not None and active_nonce == nonce and owner_ok,
+            "active": (meta or {}).get("active"), "state": (meta or {}).get("state"),
+            "held": parse_held((meta or {}).get("held"))}
+
+
+def guard_disarm():
+    return run(["pw-metadata", "-n", GUARD_META, "0", "disarm", "1", "Spa:String"], pw=True).returncode == 0
+
+
+TIMEOUT_SCALE = 1.0   # tests shorten every wait
+
+
+def wait_until(pred, timeout, interval=0.05):
+    deadline = time.monotonic() + timeout * TIMEOUT_SCALE
+    while True:
+        try:
+            if pred():
+                return True
+        except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired):
+            pass
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(interval)
+
+
+# --------------------------------------------------------------------------
+# Safety state (status) and enable / retry / disable
+# --------------------------------------------------------------------------
+
+def safety_state(report, routing, names, systemctl=True):
+    """Derives the routing safety state: off | arming | starting | ready-idle |
+    processing | bypassed | failed | guard-lost | stopping | unavailable.
+    Only "processing" means processed audio reaches the output; every state
+    but "off" and "bypassed" is muted."""
+    if routing is None:
+        if report.get("gate_ids"):
+            # A gate without routing (left by a ciayn-audio --smart started by
+            # hand, or an interrupted disable): applications are silent.
+            return "failed", {"step": "gate", "detail": "a CiAYN gate exists although routing is off, so "
+                              "applications are silent; `ciayn-routing disable` removes it"}
+        return "off", None
+    st = routing.state()
+    if st.get("phase") == "arming":
+        return "arming", None
+    if st.get("phase") == "stopping":
+        return "stopping", None             # turning off (muted until disarmed)
+    if st.get("failure"):
+        return "failed", st["failure"]
+    if report.get("pipewire") != "connected":
+        return "unavailable", {"step": "pipewire", "detail": report.get("error")}
+    if systemctl:
+        units = report.get("units", {})
+        for unit, step in ((names.gate, "gate"), (names.wireplumber, "wireplumber"), (names.engine, "engine")):
+            u = units.get(unit, {})
+            if u.get("ActiveState") == "failed":
+                return "failed", {"step": step, "detail": f"{unit}: {u.get('Result', 'failed')}"}
+        eng = units.get(names.engine, {})
+        if eng.get("ActiveState") in ("inactive", "deactivating") and eng.get("SubState") != "auto-restart":
+            return "failed", {"step": "engine", "detail": f"{names.engine} is not running"}
+        if units.get(names.wireplumber, {}).get("ActiveState") not in ("active", "reloading"):
+            return "failed", {"step": "wireplumber", "detail": f"{names.wireplumber} is "
+                              f"{units.get(names.wireplumber, {}).get('ActiveState', 'unknown')}"}
+    guard = report.get("guard") or {}
+    if not guard.get("effective"):
+        return "guard-lost", {"step": "guard", "detail": "the gate guard is not active in the running WirePlumber"}
+    if len(report.get("gate_ids") or []) != 1:
+        return "failed", {"step": "gate", "detail": f"{len(report.get('gate_ids') or [])} gates"}
+    if report.get("bypassed"):
+        return "bypassed", None
+    rd = (report.get("engine") or {})
+    if rd.get("state") == "processing" and (rd.get("readiness") or {}).get("r4_latch_open"):
+        return "processing", None
+    r = rd.get("readiness") or {}
+    if rd and r.get("r1_capture_linked") and r.get("r2_output_linked") \
+            and (rd.get("state") == "suspended" or not rd.get("observed_rate")):
+        return "ready-idle", None
+    return "starting", None
+
+
+def stable_binary(path):
+    """…/ciayn/versions/<id>/bin/X -> …/ciayn/current/bin/X when <id> is the
+    current version (the GUI passes its own, symlink-resolved directory), so
+    units survive an upgrade or rollback that later prunes <id>."""
+    parts = path.split(os.sep)
+    if len(parts) >= 5 and parts[-5] == "ciayn" and parts[-4] == "versions" and parts[-2] == "bin":
+        root = os.sep.join(parts[:-4])
+        current = os.path.join(root, "current")
+        if os.path.realpath(current) == os.path.realpath(os.sep.join(parts[:-2])):
+            return os.path.join(current, "bin", parts[-1])
+    return path
+
+
+def resolve_binary(args, paths):
+    binary = stable_binary(os.path.abspath(args.binary)) if args.binary else default_binary(paths)
+    if not os.path.isfile(binary) or not os.access(binary, os.X_OK):
+        raise RuntimeError(f"ciayn-audio not found or not executable: {binary}")
+    return binary
+
+
+def fail(routing, step, detail, log):
+    routing.save_state(phase="failed", failure={"step": step, "detail": detail})
+    log(f"CiAYN routing failed at {step}: {detail}")
+    log("Audio is muted (never routed around CiAYN). Run `ciayn-routing retry` or `ciayn-routing disable`.")
+    return 1
+
+
+def legacy_cleanup(paths, args, log):
+    """Milestone 13-18 routing: the transient unit and the installed unit."""
+    if active(TRANSIENT_UNIT + ".service"):
+        sctl("stop", TRANSIENT_UNIT + ".service")
+        log("stopped the Milestone 13 routing unit")
+    if load_manifest(paths) is not None:
+        sctl("disable", "--now", UNIT_NAME)
+        uninstall(paths, log=log)
+        sctl("daemon-reload")
+        log("migrated: the Milestone 13 installation was removed (backups restored)")
+
+
+def arm(args, paths, names, routing, preset, preset_dir, test_env, log=print, persistent=False):
+    """E1-E4. Every failure from E2 on leaves applications muted in the gate."""
+    binary = resolve_binary(args, paths)
+    nonce = secrets.token_hex(16)
+    routing.save_state(phase="arming", preset=preset, preset_dir=preset_dir, binary=binary,
+                       test_env=test_env or {}, failure=None)
+    # E1: units and the drop-in with a fresh nonce; daemon-reload; verified.
+    try:
+        routing.write(binary, preset, preset_dir, nonce, test_env)
+        if sctl("daemon-reload").returncode != 0:
+            raise RuntimeError("systemctl daemon-reload failed")
+        shown = sctl("show", names.wireplumber, "-p", "ExecStart", "-p", "Environment").stdout
+        if names.guarded_profile not in shown or nonce not in shown:
+            raise RuntimeError("the WirePlumber drop-in is not in effect")
+    except (OSError, RuntimeError) as e:
+        routing.remove()
+        sctl("daemon-reload")
+        routing.clear_state()
+        log(f"CiAYN routing could not be enabled (E1): {e}. Nothing was changed.")
+        return 1
+    if persistent:
+        r = sctl(*enable_verb("enable", names, persistent), names.gate)
+        if r.returncode != 0:
+            return fail(routing, "E1", "systemctl enable failed: " + r.stderr.strip(), log)
+    # E2: one controlled WirePlumber restart: the stock WirePlumber stops (its
+    # links go: silence), the gate unit runs (Requires=) while no WirePlumber
+    # runs, then the guarded WirePlumber starts.
+    old = main_pid(names.wireplumber)
+    sctl_each("reset-failed", names.gate, names.wireplumber)
+    sctl("restart", names.wireplumber)
+    if not wait_until(lambda: active(names.wireplumber) and main_pid(names.wireplumber) not in (0, old), 10):
+        if unit_state(names.gate).get("ActiveState") == "failed":
+            return fail(routing, "E2", "the gate could not be created (WirePlumber held back)", log)
+        return fail(routing, "E2", f"{names.wireplumber} did not start "
+                                   f"({unit_state(names.wireplumber).get('ActiveState')})", log)
+    wp_pid = main_pid(names.wireplumber)
+    # E3: one valid gate, the activation echo of this WirePlumber, confined.
+    if not wait_until(lambda: len(graph_gates(pw_dump())) == 1, 5):
+        return fail(routing, "E3", "expected exactly one gate", log)
+    if not wait_until(lambda: guard_report(pw_dump(), nonce, wp_pid)["effective"], 5):
+        return fail(routing, "E3", "the gate guard did not confirm activation (nonce / process)", log)
+    if not wait_until(lambda: not unconfined_streams(pw_dump()), 5):
+        return fail(routing, "E3", "streams still linked around the gate: "
+                                   + ", ".join(unconfined_streams(pw_dump())), log)
+    # E4: the engine; Type=notify: `start` returns once READY=1 (R1-R3).
+    sctl("reset-failed", names.engine)
+    r = sctl("start", names.engine, timeout=45)
+    if r.returncode != 0:
+        # Stop it: Restart= would otherwise start an engine that never became
+        # ready again and again. "failed" always means muted (gate kept,
+        # guard armed); retry starts it once more.
+        sctl("stop", names.engine)
+        return fail(routing, "E4", f"the engine did not become ready ({r.stderr.strip() or 'start failed'})", log)
+    # Only now (never before E3): PipeWire wants the engine, so it is started
+    # again after a PipeWire restart (the engine's Requires= on the gate stops
+    # it when PipeWire goes). Session mode: --runtime (gone at logout).
+    r = sctl(*enable_verb("enable", names, persistent), names.engine)
+    if r.returncode != 0:
+        return fail(routing, "E4", "systemctl enable failed: " + r.stderr.strip(), log)
+    routing.save_state(phase="enabled", failure=None)
+    return 0
+
+
+def enable_verb(verb, names, persistent):
+    """enable / disable: persistent mode in ~/.config (real units), otherwise
+    --runtime (session mode, and every test unit)."""
+    return [verb] if persistent and not names.test else [verb, "--runtime"]
+
+
+def cmd_enable(args, paths, names):
+    mode = "persistent" if args.persistent else "session"
+    current = current_routing(paths, names)
+    if current is not None:
+        if current.mode == mode and not current.state().get("failure"):
+            print(f"CiAYN routing is already enabled ({current.mode}).")
+            return 0
+        print(f"CiAYN routing is enabled in {current.mode} mode; run `ciayn-routing disable` first"
+              + (" or `ciayn-routing retry`." if current.state().get("failure") else "."), file=sys.stderr)
+        return 1
     try:
         report = analyse_graph(pw_dump())
+    except RuntimeError as e:
+        print(str(e), file=sys.stderr)
+        return 3
+    if not names.test:
+        legacy_cleanup(paths, args, lambda m: print(m, file=sys.stderr))
+    if report["stream_node_id"] is not None:
+        print("A ciayn-audio engine is already running outside CiAYN routing "
+              f"(node {report['stream_node_id']}). Stop it first.", file=sys.stderr)
+        return 1
+    # E0: guard and compatibility (read-only).
+    try:
+        src = guard_source(args)
+    except RuntimeError as e:
+        src = None
+        print(str(e), file=sys.stderr)
+    problems = guard_check(paths, names, src)
+    if problems:
+        print("CiAYN routing cannot be enabled; nothing was changed:", file=sys.stderr)
+        for p in problems:
+            print("  - " + p, file=sys.stderr)
+        return 2
+    print_default_warning(report, sys.stderr)
+    routing = Routing(paths, names, mode)
+    preset_dir = args.preset_dir or paths.presets
+    rc = arm(args, paths, names, routing, args.preset, preset_dir, test_env_of(args), persistent=args.persistent,
+             log=lambda m: print(m, file=sys.stderr))
+    if rc == 0:
+        print("CiAYN routing enabled" + (" (also at every login)" if args.persistent else " (until disabled or logout)")
+              + ". The default output device was not changed.")
+    return rc
+
+
+def cmd_retry(args, paths, names):
+    routing = current_routing(paths, names)
+    if routing is None:
+        print("CiAYN routing is not enabled.", file=sys.stderr)
+        return 1
+    st = routing.state()
+    problems = guard_check(paths, names, _source_or_none(args), own_dropins=(routing.dropin_path(),))
+    if problems:
+        for p in problems:
+            print("  - " + p, file=sys.stderr)
+        return fail(routing, "E0", "; ".join(problems), lambda m: print(m, file=sys.stderr))
+    sctl_each("reset-failed", names.gate, names.engine, names.wireplumber)
+    if not args.binary and st.get("binary"):
+        args.binary = st["binary"]
+    rc = arm(args, paths, names, routing, st.get("preset", "startup"), st.get("preset_dir") or paths.presets,
+             st.get("test_env") or test_env_of(args), persistent=routing.mode == "persistent",
+             log=lambda m: print(m, file=sys.stderr))
+    if rc == 0:
+        print("CiAYN routing enabled again.")
+    return rc
+
+
+def _source_or_none(args):
+    try:
+        return guard_source(args)
+    except RuntimeError:
+        return None
+
+
+def cmd_disable(args, paths, names, log=None):
+    """Turn off: engine stop (silence) -> disarm (direct) -> drop-in removed
+    and reloaded -> gate unit stopped, gate removed -> units removed. A
+    guarded WirePlumber that confirmed disarming keeps running (inert) and
+    starts with the stock profile next time; one that is not running is
+    started with the stock profile; one that did not confirm disarming is
+    restarted with it (else it would keep holding every stream)."""
+    log = log or print
+    rc = 0
+    old_main = None
+    try:
+        old_main = analyse_graph(pw_dump())["main_node_id"]
+    except RuntimeError:
+        pass
+    legacy_cleanup(paths, args, log) if not names.test else None
+    found = [r for r in routings(paths, names) if r.present() or r.state()]
+    for r in found:
+        if r.state():
+            r.save_state(phase="stopping")    # an explicit Stop, not a failure
+    sctl("stop", names.engine)
+    disarmed = False
+    try:
+        if guard_meta(pw_dump()) is not None:
+            disarmed = guard_disarm() and wait_until(lambda: (guard_meta(pw_dump()) or {}).get("state") == "disarmed", 3)
+            if not disarmed:
+                log("warning: the gate guard did not confirm disarming")
+    except RuntimeError:
+        pass
+    for r in found:
+        for u in ((names.gate, names.engine) if r.mode == "persistent" else (names.engine,)):
+            sctl(*enable_verb("disable", names, r.mode == "persistent"), u)
+    # The drop-in makes WirePlumber Require the gate unit, so stopping the
+    # gate unit with it loaded would stop WirePlumber as well (found by the
+    # ported M14 GUI live test: every disable restarted WirePlumber). Remove
+    # it and reload first; the running, disarmed WirePlumber is left alone.
+    for r in routings(paths, names):
+        r.remove_dropin()
+    sctl("daemon-reload")
+    sctl("stop", names.gate)
+    binary = None
+    for r in found:
+        binary = binary or r.state().get("binary")
+    binary = binary or (os.path.abspath(args.binary) if args.binary else default_binary(paths))
+    try:
+        if graph_gates(pw_dump()):
+            g = run([binary, "--gate", "remove"], pw=True, timeout=20)
+            if g.returncode != 0:
+                log("warning: the gate could not be removed: " + (g.stdout + g.stderr).strip())
+                rc = 1
+    except (RuntimeError, OSError) as e:
+        log(f"warning: gate removal: {e}")
+    for r in routings(paths, names):   # also leftovers of an interrupted enable
+        r.remove()
+        r.clear_state()
+    sctl("daemon-reload")
+    sctl_each("reset-failed", names.gate, names.engine, names.wireplumber)
+    if not active(names.wireplumber):
+        sctl("start", names.wireplumber)
+    elif not disarmed:
+        try:
+            still_guarded = guard_meta(pw_dump()) is not None
+        except RuntimeError:
+            still_guarded = False
+        if still_guarded:
+            # Armed without a gate it would hold every stream: back to the
+            # stock profile (the drop-in is gone).
+            log("the gate guard did not disarm: restarting WirePlumber with the stock profile")
+            sctl("restart", names.wireplumber)
+    # A leftover bypass entry for the old gate id (PipeWire drops it with the node).
+    if old_main is not None:
+        try:
+            g = pw_dump()
+            reused = any(o.get("id") == old_main and str(o.get("type", "")).endswith(":Node") for o in g)
+            stale = any(o.get("props", {}).get("metadata.name") == "filters"
+                        and any(i.get("subject") == old_main for i in o.get("metadata") or [])
+                        for o in g if str(o.get("type", "")).endswith(":Metadata"))
+            if stale and not reused:
+                run(["pw-metadata", "-n", "filters", "-d", str(old_main), "filter.smart.disabled"], pw=True)
+        except RuntimeError:
+            pass
+    log("CiAYN routing disabled; applications are routed directly to the output.")
+    return rc
+
+
+def cmd_restart(args, paths, names):
+    """New preset: rewrite the engine unit and restart it. Applications stay
+    in the gate (muted) meanwhile, never unprocessed."""
+    routing = current_routing(paths, names)
+    if routing is None or routing.state().get("failure") or not routing.present():
+        print("CiAYN routing is not enabled (or failed); use `ciayn-routing enable`.", file=sys.stderr)
+        return 1
+    st = routing.state()
+    binary = st.get("binary") or resolve_binary(args, paths)
+    preset_dir = args.preset_dir or st.get("preset_dir") or paths.presets
+    routing._write(routing.unit_path(names.engine),
+                   engine_unit_text(names, binary, args.preset, preset_dir, st.get("test_env"), names.test))
+    sctl("daemon-reload")
+    routing.save_state(preset=args.preset, preset_dir=preset_dir)
+    sctl("reset-failed", names.engine)
+    r = sctl("restart", names.engine, timeout=45)
+    if r.returncode != 0:
+        print(r.stderr.strip() or "the engine did not become ready", file=sys.stderr)
+        return 1
+    print(f"CiAYN engine restarted with preset {args.preset}.")
+    return 0
+
+
+def test_env_of(args):
+    env = {}
+    if getattr(args, "test_runtime", None):
+        env["XDG_RUNTIME_DIR"] = args.test_runtime
+    for kv in getattr(args, "test_env", None) or []:
+        k, _, v = kv.partition("=")
+        if not re.match(r"^[A-Z_][A-Z0-9_]*$", k):
+            raise RuntimeError(f"--test-env: invalid variable name {k!r}")
+        env[k] = v
+    return env
+
+
+def status_report(args, paths, names):
+    try:
+        dump = pw_dump()
+        report = analyse_graph(dump)
         report["pipewire"] = "connected"
     except (RuntimeError, ValueError, OSError, subprocess.TimeoutExpired) as e:
+        dump = None
         report = unavailable_report(str(e) or "pw-dump failed")
-        report["installed"] = load_manifest(paths) is not None
-        if args.json:
-            print(json.dumps(report, indent=2))
-        else:
-            print(f"PipeWire is not available: {report['error']}")
-        return 3
-    argv = running_argv(report["process_id"]) if report["running"] else None
-    report["running_preset"] = preset_from_argv(argv) if report["running"] else None
-    # Runtime control (M15): the socket of the running instance, if serving.
-    sock = control_socket_from_argv(argv)
-    report["control_socket"] = sock if socket_present(sock) else None
     report["installed"] = load_manifest(paths) is not None
-    if not args.no_systemctl:
-        report["service"] = unit_state(UNIT_NAME)
-        report["transient"] = unit_state(TRANSIENT_UNIT + ".service").get("ActiveState")
-    if args.json:
-        print(json.dumps(report, indent=2))
+    if dump is not None:
+        argv = running_argv(report["process_id"]) if report["process_id"] else None
+        report["running_preset"] = preset_from_argv(argv) if report["engine_running"] else None
+        sock = control_socket_from_argv(argv)
+        report["control_socket"] = sock if socket_present(sock) else None
+        eng = engine_status(report["control_socket"]) if report["control_socket"] else None
+        report["engine"] = {"state": eng.get("state"), "observed_rate": eng.get("observed_rate"),
+                            "readiness": eng.get("readiness")} if eng else None
     else:
-        print(f"CiAYN routing:   {'ACTIVE' if report['running'] and not report['bypassed'] else 'bypassed' if report['running'] else 'off'}")
-        print(f"Installed:       {'yes' if report['installed'] else 'no'}")
-        if "service" in report:
-            s = report["service"]
-            print(f"Service:         {s.get('ActiveState', '?')} (autostart: {s.get('UnitFileState', '?')}),"
-                  f" transient: {report['transient']}")
-        print(f"Default output:  {report['default_sink']}  (never changed by CiAYN)")
-        if report["running"]:
-            print(f"Filter nodes:    sink {report['main_node_id']}, output {report['stream_node_id']}")
-            print(f"Into CiAYN:      {', '.join(report['streams_into_ciayn']) or '(no streams)'}")
-            print(f"CiAYN output ->  {', '.join(report['ciayn_output_to']) or '(not linked)'}")
-            print(f"Control socket:  {report['control_socket'] or '(runtime control not available)'}")
-        print("Graph check:     " + ("OK" if report["healthy"] else "PROBLEMS"))
-        for issue in report["issues"]:
-            print("  - " + issue)
-        print_default_warning(report)
+        report["engine"] = None
+    routing = current_routing(paths, names)
+    report["routing_mode"] = routing.mode if routing else None
+    systemctl = not args.no_systemctl
+    if systemctl:
+        report["units"] = {u: unit_state(u) for u in (names.gate, names.engine, names.wireplumber)}
+        report["service"] = report["units"][names.engine]
+    nonce = routing.nonce() if routing else None
+    wp_pid = main_pid(names.wireplumber) if systemctl else 0
+    g = guard_report(dump, nonce, wp_pid) if dump is not None else {"effective": False, "held": []}
+    src = _source_or_none(args)
+    files = guard_files_state(paths, src)
+    g.update(installed=files["installed"], version_ok=files["current"] is not False and files["installed"],
+             wireplumber_version=None)
+    report["guard"] = g
+    safety, failure = safety_state(report, routing, names, systemctl)
+    report["safety"] = safety
+    report["failure"] = failure
+    report["held_streams"] = g.get("held", [])
+    report["preset"] = routing.state().get("preset") if routing else None
+    return report
+
+
+def cmd_status(args, paths, names):
+    report = status_report(args, paths, names)
+    if getattr(args, "json", False):
+        print(json.dumps(report, indent=2))
+        return 3 if report["pipewire"] != "connected" else (0 if report["healthy"] else 1)
+    if report["pipewire"] != "connected":
+        print(f"PipeWire is not available: {report['error']}")
+        print(f"CiAYN routing:   {report['safety']}")
+        return 3
+    text = {"off": "off (applications play directly)", "arming": "securing (applications muted)",
+            "stopping": "turning off (applications muted, then direct)",
+            "starting": "starting (applications muted until CiAYN is ready)",
+            "ready-idle": "ready (no audio playing)", "processing": "PROCESSING",
+            "bypassed": "bypassed (applications play unprocessed, by your choice)",
+            "failed": "FAILED (applications muted)", "guard-lost": "GUARD LOST (applications muted)",
+            "unavailable": "unavailable"}
+    print(f"CiAYN routing:   {text.get(report['safety'], report['safety'])}"
+          + (f" [{report['routing_mode']}]" if report["routing_mode"] else ""))
+    if report["failure"]:
+        print(f"  failure:       {report['failure']['step']}: {report['failure']['detail']}")
+    g = report["guard"]
+    print(f"Gate guard:      {'installed' if g['installed'] else 'not installed'}"
+          + (f", {'effective' if g['effective'] else 'not effective'}" if report["routing_mode"] else ""))
+    if report["held_streams"]:
+        print(f"Held streams:    {len(report['held_streams'])} (they target another output; "
+              "silent while CiAYN is on)")
+        for h in report["held_streams"]:
+            print(f"  - {h['stream']} -> {h['target']}")
+    if "service" in report:
+        s = report["service"]
+        print(f"Engine unit:     {s.get('ActiveState', '?')} (autostart: {s.get('UnitFileState', '?')})")
+    print(f"Default output:  {report['default_sink']}  (never changed by CiAYN)")
+    if report["gate_ids"]:
+        print(f"Gate:            node {', '.join(str(i) for i in report['gate_ids'])}")
+    if report["engine_running"]:
+        print(f"Into CiAYN:      {', '.join(report['streams_into_ciayn']) or '(no streams)'}")
+        print(f"CiAYN output ->  {', '.join(report['ciayn_output_to']) or '(not linked)'}")
+        print(f"Control socket:  {report['control_socket'] or '(runtime control not available)'}")
+    print("Graph check:     " + ("OK" if report["healthy"] else "PROBLEMS"))
+    for issue in report["issues"]:
+        print("  - " + issue)
+    print_default_warning(report)
     return 0 if report["healthy"] else 1
 
 
@@ -597,118 +1641,42 @@ def print_default_warning(report, stream=None):
           file=stream)
 
 
-def active(unit):
-    return unit_state(unit).get("ActiveState") in ("active", "activating", "reloading")
-
-
-def cmd_enable(args, paths):
-    installed = load_manifest(paths) is not None
-    if args.persistent and not installed:
-        print("--persistent requires `ciayn-routing install` first.", file=sys.stderr)
-        return 2
-    if installed and args.target_sink:
-        print("--target-sink is for testing with the transient unit only.", file=sys.stderr)
-        return 2
-    # Single instance: never start a second smart filter.
-    installed_active = active(UNIT_NAME)
-    transient_active = active(TRANSIENT_UNIT + ".service")
-    own = installed_active if installed else transient_active
-    other = transient_active if installed else installed_active
-    if other:
-        print("Another CiAYN routing unit is already running ("
-              + (TRANSIENT_UNIT if installed else UNIT_NAME)
-              + "). Run `ciayn-routing disable` first.", file=sys.stderr)
-        return 1
-    if own and not args.persistent:
-        print("CiAYN routing is already running.")
-        return 0
-    report = analyse_graph(pw_dump())
-    if report["main_node_id"] is not None and not own:
-        print("A ciayn-audio smart filter is already running outside systemd "
-              f"(node {report['main_node_id']}). Stop it first.", file=sys.stderr)
-        return 1
-    print_default_warning(report, sys.stderr)
-    if installed:
-        cmd = ["systemctl", "--user", "enable", "--now", UNIT_NAME] if args.persistent \
-            else ["systemctl", "--user", "start", UNIT_NAME]
-    else:
-        binary = args.binary or default_binary(paths)
-        if not os.access(binary, os.X_OK):
-            print(f"ciayn-audio not found: {binary}", file=sys.stderr)
-            return 2
-        cmd = ["systemd-run", "--user", f"--unit={TRANSIENT_UNIT}", "--collect",
-               "--property=Restart=on-failure", "--property=RestartSec=2",
-               f"--property=RestartPreventExitStatus={EXIT_ALREADY_RUNNING}",
-               "--property=StartLimitIntervalSec=60", "--property=StartLimitBurst=5",
-               binary, "--smart", "--preset", args.preset,
-               "--preset-dir", getattr(args, "preset_dir", None) or paths.presets]
-        if args.target_sink:
-            cmd += ["--smart-target", json.dumps({"node.name": args.target_sink})]
-    r = run(cmd)
-    if r.returncode != 0:
-        print(r.stderr.strip(), file=sys.stderr)
-        return 1
-    set_bypass(False, quiet=True)
-    print("CiAYN routing enabled" + (" (starts at login)" if args.persistent else " (until disabled or logout)")
-          + ". The default output device was not changed.")
-    return 0
-
-
-def cmd_disable(args, paths):
-    rc = 0
-    try:
-        old_main = analyse_graph(pw_dump())["main_node_id"]
-    except RuntimeError:
-        old_main = None
-    if load_manifest(paths) is not None:
-        rc |= run(["systemctl", "--user", "disable", "--now", UNIT_NAME]).returncode
-    if unit_state(TRANSIENT_UNIT + ".service").get("ActiveState") in ("active", "activating"):
-        rc |= run(["systemctl", "--user", "stop", TRANSIENT_UNIT + ".service"]).returncode
-    # Runtime bypass: PipeWire drops filters metadata with the node; clear any
-    # leftover entry afterwards (not before, which would briefly re-route
-    # applications through CiAYN), unless the id now belongs to another node.
-    if old_main is not None:
-        try:
-            g = pw_dump()
-            reused = any(o.get("id") == old_main and str(o.get("type", "")).endswith(":Node")
-                         for o in g)
-            stale = any(o.get("props", {}).get("metadata.name") == "filters"
-                        and any(i.get("subject") == old_main for i in o.get("metadata") or [])
-                        for o in g if str(o.get("type", "")).endswith(":Metadata"))
-            if stale and not reused:
-                run(["pw-metadata", "-n", "filters", "-d", str(old_main), "filter.smart.disabled"])
-        except RuntimeError:
-            pass
-    print("CiAYN routing disabled; applications are routed directly to the output.")
-    return 1 if rc else 0
-
-
-def cmd_restart(args, paths):
-    """Restarts the transient unit with a new preset (presets are start-up
-    configuration). Applications are routed directly while it restarts."""
-    if active(UNIT_NAME):
-        print("The installed ciayn-audio.service is in use; restart it with systemctl "
-              "(the GUI only manages the temporary routing unit).", file=sys.stderr)
-        return 1
-    was_running = active(TRANSIENT_UNIT + ".service")
-    if was_running:
-        r = run(["systemctl", "--user", "stop", TRANSIENT_UNIT + ".service"])
-        if r.returncode != 0:
-            print(r.stderr.strip() or "stopping the routing unit failed", file=sys.stderr)
-            return 1
-        deadline = time.monotonic() + 5.0
-        while time.monotonic() < deadline:
-            if analyse_graph(pw_dump())["main_node_id"] is None:
-                break
-            time.sleep(0.1)
+def cmd_guard(args, paths, names):
+    if args.guard_command == "check":
+        src = _source_or_none(args)
+        own = [r.dropin_path() for r in routings(paths, names)]
+        problems = guard_check(paths, names, src, own_dropins=own)
+        if args.json:
+            print(json.dumps({"ok": not problems, "problems": problems,
+                              "wireplumber_version": wireplumber_version()}, indent=2))
         else:
-            print("CiAYN did not stop within 5 s.", file=sys.stderr)
+            print("Gate guard check: " + ("OK" if not problems else "PROBLEMS"))
+            for p in problems:
+                print("  - " + p)
+        return 0 if not problems else 1
+    if args.guard_command == "status":
+        src = _source_or_none(args)
+        st = guard_files_state(paths, src)
+        print(json.dumps(st, indent=2) if args.json else
+              f"Gate guard: {'installed' if st['installed'] else 'not installed'}"
+              + ("" if st["current"] is not False else " (differs from this release)"))
+        return 0
+    if args.guard_command == "install":
+        src = guard_source(args)
+        print("Installing the CiAYN gate guard (two user-level WirePlumber files):\n"
+              f"  {paths.guard_script}\n  {paths.guard_fragment}\n"
+              "They define an extra WirePlumber profile and have no effect until CiAYN routing\n"
+              "is enabled. Your other WirePlumber settings are not changed.")
+        guard_install(paths, src, replace=args.replace)
+        print("Gate guard installed.")
+        return 0
+    if args.guard_command == "uninstall":
+        if current_routing(paths, names) is not None:
+            print("CiAYN routing is enabled; run `ciayn-routing disable` first.", file=sys.stderr)
             return 1
-    args.persistent = False
-    rc = cmd_enable(args, paths)
-    if rc == 0:
-        print(f"CiAYN routing {'restarted' if was_running else 'started'} with preset {args.preset}.")
-    return rc
+        guard_uninstall(paths)
+        return 0
+    return 2
 
 
 def preset_info_tool(args, paths):
@@ -744,15 +1712,15 @@ def set_bypass(on, quiet=False):
         return 1
     if on:
         r = run(["pw-metadata", "-n", "filters", str(main), "filter.smart.disabled", "true",
-                 "Spa:String:JSON"])
+                 "Spa:String:JSON"], pw=True)
     else:
-        r = run(["pw-metadata", "-n", "filters", "-d", str(main), "filter.smart.disabled"])
+        r = run(["pw-metadata", "-n", "filters", "-d", str(main), "filter.smart.disabled"], pw=True)
     if r.returncode != 0:
         if not quiet:
             print(r.stderr.strip(), file=sys.stderr)
         return 1
     if not quiet:
-        print("CiAYN bypassed (applications routed directly)." if on else "CiAYN bypass removed.")
+        print("CiAYN bypassed (applications play unprocessed)." if on else "CiAYN bypass removed.")
     return 0
 
 
@@ -762,6 +1730,10 @@ def main(argv=None):
     parser.add_argument("--home")
     parser.add_argument("--no-systemctl", action="store_true")
     parser.add_argument("--binary")
+    parser.add_argument("--guard-source")
+    parser.add_argument("--test-units", help=argparse.SUPPRESS)
+    parser.add_argument("--test-runtime", help=argparse.SUPPRESS)
+    parser.add_argument("--test-env", action="append", help=argparse.SUPPRESS)
     sub = parser.add_subparsers(dest="command", required=True)
     p = sub.add_parser("status")
     p.add_argument("--json", action="store_true")
@@ -769,51 +1741,75 @@ def main(argv=None):
     p.add_argument("--persistent", action="store_true")
     p.add_argument("--preset", default="startup", type=preset_choice)
     p.add_argument("--preset-dir", type=preset_dir_arg)
-    p.add_argument("--target-sink", help=argparse.SUPPRESS)   # testing: restrict to one sink
+    sub.add_parser("retry")
     sub.add_parser("disable")
     p = sub.add_parser("restart")
     p.add_argument("--preset", default="startup", type=preset_choice)
     p.add_argument("--preset-dir", type=preset_dir_arg)
-    p.add_argument("--target-sink", help=argparse.SUPPRESS)   # testing: restrict to one sink
     p = sub.add_parser("preset-info")
     p.add_argument("--preset", default="neutral", choices=["neutral", "demo"])
     p.add_argument("--rate", type=int, default=48000)
     p.add_argument("--values", help="JSON object of parameter values applied on top of the preset")
     p = sub.add_parser("bypass")
     p.add_argument("state", choices=["on", "off"])
-    p = sub.add_parser("install")
-    p.add_argument("--preset", default="startup", type=preset_choice)
-    p.add_argument("--preset-dir", type=preset_dir_arg)
+    p = sub.add_parser("guard")
+    gsub = p.add_subparsers(dest="guard_command", required=True)
+    for c in ("check", "status"):
+        gp = gsub.add_parser(c)
+        gp.add_argument("--json", action="store_true")
+    gp = gsub.add_parser("install")
+    gp.add_argument("--replace", action="store_true")
+    gsub.add_parser("uninstall")
+    sub.add_parser("install")
     sub.add_parser("uninstall")
     args = parser.parse_args(argv)
 
-    paths = Paths(args.home)
+    if (args.test_runtime or args.test_env) and not args.test_units:
+        print("--test-runtime / --test-env need --test-units", file=sys.stderr)
+        return 2
+    try:
+        names = Names(args.test_units)
+    except ValueError as e:
+        print(str(e), file=sys.stderr)
+        return 2
+    if args.test_runtime and not os.path.isabs(args.test_runtime):
+        print("--test-runtime must be absolute", file=sys.stderr)
+        return 2
+    set_pw_runtime(args.test_runtime)
+    paths = Paths(args.home, args.test_runtime)
     if args.home:
         args.no_systemctl = True
+        global PW_ISOLATED
+        PW_ISOLATED = not args.test_runtime
 
     try:
         if args.command == "status":
-            return cmd_status(args, paths)
+            return cmd_status(args, paths, names)
         if args.command == "preset-info":
             return cmd_preset_info(args, paths)
-        if args.command in ("enable", "disable", "restart") and args.no_systemctl:
+        if args.command == "guard":
+            if args.guard_command == "check" and args.no_systemctl:
+                print("`guard check` needs systemctl.", file=sys.stderr)
+                return 2
+            return cmd_guard(args, paths, names)
+        if args.command in ("enable", "disable", "restart", "retry") and args.no_systemctl:
             print(f"`{args.command}` needs systemctl.", file=sys.stderr)
             return 2
         if args.command == "enable":
-            return cmd_enable(args, paths)
+            return cmd_enable(args, paths, names)
+        if args.command == "retry":
+            return cmd_retry(args, paths, names)
         if args.command == "disable":
-            return cmd_disable(args, paths)
+            return cmd_disable(args, paths, names)
         if args.command == "restart":
-            return cmd_restart(args, paths)
+            return cmd_restart(args, paths, names)
         if args.command == "bypass":
             return set_bypass(args.state == "on")
         if args.command == "install":
-            source = args.binary or os.path.join(os.path.dirname(SCRIPT_DIR), "build", "bin", "ciayn-audio")
-            install(paths, source, args.preset, preset_dir=args.preset_dir)
-            if not args.no_systemctl:
-                run(["systemctl", "--user", "daemon-reload"])
-            print("Installed. Nothing was started; run `ciayn-routing enable [--persistent]`.")
-            return 0
+            print("`ciayn-routing install` (Milestone 13) was replaced: install CiAYN with ciayn-install,\n"
+                  "then `ciayn-routing guard install` and `ciayn-routing enable [--persistent]`.",
+                  file=sys.stderr)
+            return 2
         if args.command == "uninstall":
             if not args.no_systemctl and load_manifest(paths) is not None:
                 run(["systemctl", "--user", "disable", "--now", UNIT_NAME])

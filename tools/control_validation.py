@@ -4,6 +4,15 @@
 Usage: control_validation.py <ciayn-audio binary> <tools/ciayn-ctl> <work dir>
 Needs numpy (analysis). Exit status 0 when every check passes.
 
+M19: run it through tests/live/run_private.py, which points every PipeWire
+client of this script at a private PipeWire + WirePlumber and verifies the
+real session is unchanged afterwards:
+  tests/live/run_private.py --engine build/bin/ciayn-audio \
+      --presets build/bin/ciayn-presets -- tools/control_validation.py \
+      build/bin/ciayn-audio tools/ciayn-ctl <work dir>
+Phase M (smart mode creates CiAYN's lingering gate) runs only there; run
+directly, it is reported as NOT RUN (a failed check).
+
 Safe by construction (same rules as the M12/M13 validations):
   * The manual filter (no media.class, no autoconnect) is used for the
     measurements; pw-play / pw-record are created with node.autoconnect =
@@ -593,6 +602,16 @@ def phase_r(binary, tool, work):
 
 def phase_m(binary, work):
     print("\n== Phase M: smart mode, default socket path (private XDG_RUNTIME_DIR) ==", flush=True)
+    # M19: `ciayn-audio --smart` creates CiAYN's lingering gate (a smart
+    # filter sink that outlives the engine by design), which must never be
+    # left on the real session. This phase therefore runs only on a private
+    # PipeWire + WirePlumber: tests/live/run_private.py runs this whole
+    # script there and sets CIAYN_VALIDATION_PRIVATE_PIPEWIRE=1 (with
+    # PIPEWIRE_RUNTIME_DIR pointing at the private server).
+    if os.environ.get("CIAYN_VALIDATION_PRIVATE_PIPEWIRE") != "1":
+        check(False, "smart-mode phase NOT RUN: it needs a private PipeWire - run this script through "
+              "tests/live/run_private.py")
+        return
     if not rv.startup_guard():
         check(False, "no leftovers before the smart-mode phase")
         return
