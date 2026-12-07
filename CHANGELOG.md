@@ -3,6 +3,56 @@
 All notable changes to CiAYN Audio. Versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [1.1.0] - unreleased (release candidate)
+
+Effect controls. See
+[docs/release/RELEASE-NOTES-1.1.0.md](docs/release/RELEASE-NOTES-1.1.0.md).
+At default settings the output is bit-identical to 1.0.0.
+
+### Added
+- A live, click-free **on/off switch for each effect**
+  (`equalizer.enabled`, `clarity.enabled`, `surround.enabled`,
+  `reverb.enabled`, `limiter.enabled`): a 20 ms crossfade; an effect that
+  is off is skipped with latency compensation, so the chain latency never
+  changes; turning on restarts the effect fresh (re-arm, warm-up,
+  crossfade). `get_status` reports each stage's state (`on`, `off`,
+  `turning_on`, `turning_off`).
+- Master limiter: `limiter.output_gain_db` (−12 … +12 dB) and
+  `limiter.output_pan` (balance), applied before the peak detector so the
+  ceiling still holds. The ceiling is labelled "Threshold limit".
+- Differential surround: `surround.delay_ms` (0 … 20 ms, side only),
+  `surround.reverse` (L/R image swap), `surround.mix` (wet/dry) and
+  `surround.lp_cutoff_hz` (2nd-order Butterworth low-pass on the side
+  signal; 0 = off). L + R is preserved for every setting.
+- Registry: the `boolean` parameter type and `off_value` (32 parameters).
+  `ciayn-ctl set` accepts `on`/`off`/`true`/`false`.
+- GUI: a switch in each effect page header, the new limiter and surround
+  controls in the existing cards, wet/dry and mix shown in %, and the
+  warning "No peak limiting — output gain and pan are inactive while this
+  effect is disabled." while the limiter is off. No new pages or cards.
+- Tests: bit-exact render comparison with 1.0.0 (`ciayn_v10_render_test`),
+  real 1.0.0 preset fixtures (`ciayn_v10_compat_test`), the 32-combination
+  switch matrix, effect-control unit tests, a CPU benchmark
+  (`ciayn_bench`), a 1 h private-stack switching soak
+  (`tests/live/switch_soak.py`); `live_gui_controls.py` covers the limiter
+  switch, output gain and surround reverse in the audio.
+
+### Changed
+- Preset files are written as **schema 2**. Schema-1 (1.0) presets,
+  exports and backups load as `upgraded` and are not rewritten on load.
+  After a rollback to 1.0, presets saved by 1.1 are listed as
+  `incompatible` and left untouched.
+- Version 1.1.0.
+- README: repository URL and clone instructions; the install example
+  matches the user guide. User guide: `pipewire-utils` is a runtime
+  requirement. `.gitignore`: two stray heredoc lines removed.
+
+### Fixed
+- A 1.0 whole-library backup could not be verified or restored by a newer
+  schema: an older-schema preset recorded as `ok` is now accepted when it
+  parses as `upgraded` (the recorded status stays covered by the
+  manifest).
+
 ## [1.0.0] - 2026-12-07
 
 First release. Licensed GPL-3.0-or-later. See

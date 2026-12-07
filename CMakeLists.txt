@@ -2,7 +2,7 @@
 cmake_minimum_required(VERSION 3.24)
 
 project(CiAYN_Audio
-    VERSION 1.0.0
+    VERSION 1.1.0
     DESCRIPTION "Independent, real-time audio enhancement application"
     LANGUAGES CXX
 )
@@ -482,6 +482,7 @@ if(BUILD_TESTING)
     ciayn_add_control_test(ciayn_parameter_registry_test tests/unit/parameter_registry_test.cpp)
     ciayn_add_control_test(ciayn_protocol_test tests/unit/protocol_test.cpp)
     ciayn_add_control_test(ciayn_effect_controls_test tests/unit/effect_controls_test.cpp)
+    ciayn_add_control_test(ciayn_combination_matrix_test tests/unit/combination_matrix_test.cpp)
     ciayn_add_control_test(ciayn_control_stress_test tests/unit/control_stress_test.cpp)
     ciayn_add_control_test(ciayn_load_config_test tests/unit/load_config_test.cpp)
     target_link_libraries(ciayn_load_config_test PRIVATE ciayn_presets)   # M18 probe tests
@@ -588,6 +589,26 @@ if(BUILD_TESTING)
                 $<TARGET_FILE:ciayn-presets>
                 $<TARGET_FILE:ciayn-control-sim>
         )
+
+        # Bit-exact comparison with CiAYN 1.0.0 (test only, never installed):
+        # ciayn_render renders through the effect chain; the same source
+        # builds against the v1.0.0 tree (CIAYN_V100_RENDER).
+        add_executable(ciayn_render tests/tools/ciayn_render.cpp)
+        target_link_libraries(ciayn_render PRIVATE ciayn_control)
+        set_target_properties(ciayn_render PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+        # CPU measurement (test only, never installed; not a CTest).
+        add_executable(ciayn_bench tests/tools/ciayn_bench.cpp)
+        target_link_libraries(ciayn_bench PRIVATE ciayn_control)
+        set_target_properties(ciayn_bench PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+        set(CIAYN_V100_RENDER "" CACHE FILEPATH "ciayn_render built from CiAYN 1.0.0, for the bit-exact comparison")
+        add_test(
+            NAME ciayn_v10_render_test
+            COMMAND Python3::Interpreter -I
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/v10_render_compare.py
+                $<TARGET_FILE:ciayn_render>
+                "${CIAYN_V100_RENDER}"
+        )
+        set_tests_properties(ciayn_v10_render_test PROPERTIES TIMEOUT 600)
 
         # v1.1 against real CiAYN 1.0.0 preset files (tests/fixtures/v1.0);
         # with CIAYN_V100_PRESETS_TOOL (a ciayn-presets 1.0.0 binary) also

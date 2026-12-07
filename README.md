@@ -23,9 +23,11 @@ An independent, cross-platform audio enhancement application.
 
 ## Current status
 
-**Release 1.0.0** (Milestone 20: real-device validation and release). See
+**Version 1.1.0**: an on/off switch for each effect, limiter output gain
+and pan, surround delay, reverse, wet/dry mix and low-pass. See
 [CHANGELOG.md](CHANGELOG.md), the
-[release notes](docs/release/RELEASE-NOTES-1.0.0.md) (including known
+[1.1.0 release notes](docs/release/RELEASE-NOTES-1.1.0.md), the
+[1.0.0 release notes](docs/release/RELEASE-NOTES-1.0.0.md) (including known
 limitations), the [user guide](docs/user-guide.md) and the
 [real-device validation report](docs/validation/m20-real-device-report.md).
 
@@ -68,11 +70,23 @@ ctest --test-dir build
 The GUI tests run headless (`QT_QPA_PLATFORM=offscreen`). They include
 qmllint, which fails on any warning.
 
-## Installation (M19)
+## Getting the source
 
 ```bash
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCIAYN_BUILD_PIPEWIRE=ON -DCIAYN_BUILD_GUI=ON
-cmake --build build
+git clone https://github.com/redpandabytes1/CiAYN-Audio.git
+cd CiAYN-Audio
+```
+
+Releases (source archive, checksums): <https://github.com/redpandabytes1/CiAYN-Audio/releases>.
+
+## Installation (M19)
+
+The same steps as the [user guide](docs/user-guide.md#2-build-and-install):
+
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCIAYN_BUILD_GUI=ON -DCIAYN_BUILD_PIPEWIRE=ON
+cmake --build build -j"$(nproc)"
+tools/ciayn-install check   --build build   # read-only: can this build be installed?
 tools/ciayn-install install --build build   # ~/.local/lib/ciayn, launchers in ~/.local/bin, desktop entry
 ciayn-doctor                                # read-only diagnosis
 ciayn-install rollback | verify | uninstall # presets in ~/.config/CiAYN are always kept

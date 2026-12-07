@@ -22,6 +22,9 @@ Pay particular attention to the Bluetooth note in this guide.
   WirePlumber internals. With any other version, `enable` refuses to turn
   routing on, and `ciayn-doctor` tells you why.
 - A systemd user session (`systemctl --user`).
+- **`pipewire-utils`** (`pw-dump`, `pw-metadata`): routing and
+  `ciayn-doctor` use them. Fedora Workstation installs it by default;
+  check with `command -v pw-dump pw-metadata`.
 - No root access is needed to install, use or uninstall. Nothing is
   written outside your HOME and `$XDG_RUNTIME_DIR`.
 
@@ -39,7 +42,7 @@ sudo dnf install gcc-c++ cmake make pkgconf-pkg-config \
 From the release archive (or a checkout):
 
 ```sh
-tar xf ciayn-audio-1.0.0.tar.gz && cd ciayn-audio-1.0.0
+tar xf ciayn-audio-1.1.0.tar.gz && cd ciayn-audio-1.1.0
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCIAYN_BUILD_GUI=ON -DCIAYN_BUILD_PIPEWIRE=ON
 cmake --build build -j"$(nproc)"
 ctest --test-dir build -j"$(nproc)"          # optional; all tests should pass
@@ -61,7 +64,7 @@ your WirePlumber configuration. Make sure `~/.local/bin` is in your `PATH`.
 
 ```sh
 ciayn-install verify       # every installed file against its manifest
-ciayn-routing --version    # ciayn-routing 1.0.0
+ciayn-routing --version    # ciayn-routing 1.1.0
 ciayn-doctor               # read-only diagnosis
 ```
 
@@ -175,6 +178,55 @@ including after live changes:
 
 `startup_preset` is the preset the engine started with.
 
+### Effect switches and the 1.1 controls
+
+Each effect page has an **on/off switch** in its header
+(`<effect>.enabled`). Switching is live and click-free (a 20 ms
+crossfade). An effect that is off is skipped, but the total latency does
+not change: CiAYN delays the signal by what the effect would have added,
+so nothing in the audio graph has to renegotiate. Turning an effect on
+again starts it fresh (no old reverb tail comes back).
+
+> **Limiter off means no peak limiting.** The output can then exceed
+> 0 dBFS and clip at the output device. The limiter's output gain and pan
+> are inactive while it is off; the page says so. They take effect again
+> when you turn it back on.
+
+| Control | Parameter | Range | Default |
+|---|---|---|---|
+| Limiter: output gain | `limiter.output_gain_db` | −12 … +12 dB | 0 dB |
+| Limiter: output pan (balance) | `limiter.output_pan` | L100 … R100 (−1 … +1) | centre |
+| Limiter: threshold limit | `limiter.ceiling_db` (unchanged) | −12 … 0 dBFS | −1 dBFS |
+| Surround: delay | `surround.delay_ms` | 0 … 20 ms | 0 |
+| Surround: reverse | `surround.reverse` | on / off | off |
+| Surround: wet/dry mix | `surround.mix` | 0 … 100 % | 100 % |
+| Surround: low-pass | `surround.lp_cutoff_hz` | Off, or 200 … 20000 Hz | Off |
+
+- The limiter's output gain and pan are applied **before** the limiter,
+  so the ceiling still holds: +12 dB makes the music louder and limited,
+  never above the ceiling.
+- The surround controls act on the side (stereo-difference) signal only;
+  the centre is never delayed or filtered, so a mono downmix is
+  unchanged. Reverse swaps the left and right parts of the stereo image.
+- The reverb page shows wet and dry as percentages; the values are the
+  same as in 1.0.
+
+From the command line:
+
+```sh
+ciayn-ctl set limiter.enabled=off            # also: on, true, false
+ciayn-ctl set surround.lp_cutoff_hz=0        # 0 = low-pass off
+ciayn-ctl set limiter.output_gain_db=3 limiter.output_pan=-0.2
+```
+
+At their defaults the new controls sound exactly like 1.0 (bit-identical
+output in the release tests).
+
+**Presets.** 1.1 saves presets as schema 2. Presets from 1.0 load
+unchanged (shown as *upgraded*) and are not rewritten until you save
+them. **After rolling back to 1.0, presets saved with 1.1 cannot be
+loaded until you upgrade again; they are not deleted or changed.**
+
 ## 6. Bluetooth
 
 CiAYN follows the default output, including Bluetooth headphones. In the
@@ -263,6 +315,11 @@ Two different builds always get different ids.
 
 **Applying an upgrade or rollback.** If routing is on, the running engine
 keeps the old binary until `ciayn-routing restart`.
+
+**Rolling back from 1.1 to 1.0.** Presets saved with 1.1 (schema 2) are
+listed by 1.0 as *incompatible*: they cannot be loaded until you upgrade
+again, but they are not deleted or changed. Presets that 1.1 only read
+stay schema 1 and keep working in 1.0.
 
 **What uninstall removes:**
 - the installed versions, the launchers, the desktop entry and the icon;

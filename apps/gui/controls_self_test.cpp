@@ -741,6 +741,34 @@ int runLiveControlsSelfTest(QObject* root, CiaynController& controller, EngineCo
         return true;
     };
 
+    // v1.1: a switch (an effect's header switch or a boolean parameter's
+    // switch) set through the UI, then held like a step.
+    const auto switchStep = [&](const QString& name, int page, const QString& id, bool want) {
+        QObject* pg = d.page(page);
+        QObject* sw = nullptr;
+        if (id.endsWith(QStringLiteral(".enabled"))) {
+            sw = find(pg, QStringLiteral("effectSwitch"));
+        } else {
+            QObject* control = find(pg, QStringLiteral("param:") + id);
+            sw = control != nullptr ? find(control, QStringLiteral("switch")) : nullptr;
+        }
+        if (sw == nullptr) {
+            d.fail(QStringLiteral("%1: switch missing").arg(id));
+            return false;
+        }
+        if (sw->property("checked").toBool() != want)
+            d.toggle(sw);
+        if (!d.waitUi(id, QStringLiteral("applied"), 15000)) {
+            d.fail(QStringLiteral("%1 = %2 not applied").arg(id).arg(want));
+            return false;
+        }
+        pump(300);
+        d.log(QStringLiteral("state %1 %2=%3 latency=%4").arg(name, id, want ? QStringLiteral("on") : QStringLiteral("off"))
+                  .arg(engine.latencySamples()));
+        pump(holdMs);
+        return true;
+    };
+
     d.log(QStringLiteral("state ready instance=%1 preset=%2 latency=%3")
               .arg(engine.instanceId(), engine.preset()).arg(engine.latencySamples()));
     pump(holdMs);
@@ -751,6 +779,13 @@ int runLiveControlsSelfTest(QObject* root, CiaynController& controller, EngineCo
     ok = ok && step(QStringLiteral("width1"), 3, QStringLiteral("surround.width"), QStringLiteral("1"));
     ok = ok && step(QStringLiteral("wet"), 4, QStringLiteral("reverb.wet"), QStringLiteral("0.3"));
     ok = ok && step(QStringLiteral("dry-wet0"), 4, QStringLiteral("reverb.wet"), QStringLiteral("0"));
+    // v1.1: limiter output gain, limiter switch, surround reverse.
+    ok = ok && step(QStringLiteral("lim-gain12"), 5, QStringLiteral("limiter.output_gain_db"), QStringLiteral("12"));
+    ok = ok && switchStep(QStringLiteral("lim-off"), 5, QStringLiteral("limiter.enabled"), false);
+    ok = ok && switchStep(QStringLiteral("lim-on"), 5, QStringLiteral("limiter.enabled"), true);
+    ok = ok && step(QStringLiteral("lim-gain0"), 5, QStringLiteral("limiter.output_gain_db"), QStringLiteral("0"));
+    ok = ok && switchStep(QStringLiteral("reverse"), 3, QStringLiteral("surround.reverse"), true);
+    ok = ok && switchStep(QStringLiteral("reverse-off"), 3, QStringLiteral("surround.reverse"), false);
     ok = ok && step(QStringLiteral("lookahead"), 5, QStringLiteral("limiter.lookahead_ms"), QStringLiteral("2"));
     if (ok) {
         // Preset through the Dashboard tile (confirmation: needs a reconfiguration).

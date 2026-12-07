@@ -22,6 +22,8 @@ original M16 one; changes are marked "M19 port".
   2. `ciayn-audio-gui --self-test-live-controls` changes, through its UI:
      limiter ceiling -10 dB and back, an EQ band (+6 dB at 1 kHz) added and
      removed, surround width 0 and back, reverb wet 0.3 and back to 0,
+     (v1.1) limiter output gain +12 dB, the limiter switched off and on,
+     gain back to 0, surround reverse on and off,
      limiter lookahead 5 -> 2 ms (reconfiguration, confirmed in the dialog)
      and the demo preset (live load, confirmed). It waits for the engine's
      "Applied" each time and holds while this script measures.
@@ -224,6 +226,7 @@ def main():
             return lag, rho
 
         base_lag, _ = lag_at("ready")
+        base_lag_name = "ready"
         print(f"    output delay at start: {base_lag} samples")
         # Segments from the recorded input itself (the recording starts after
         # the player): 10 ms blocks, by input peak.
@@ -286,6 +289,51 @@ def main():
                 check(gap_rms > -70, f"reverb wet 0.3: tail in the gaps ({gap_rms:.1f} dBFS RMS)")
             else:
                 check(gap_rms < -100, f"reverb wet 0: the gaps are silent again ({gap_rms:.1f} dBFS RMS)")
+        # v1.1: limiter output gain +12 dB (limited at the -1 dBFS ceiling),
+        # limiter switched off (no limiting; the gain is inactive: unity),
+        # on again (gain active and limited), surround reverse (L/R swap).
+        def rms_gain(name):
+            w = window(name)
+            lag, _ = lag_at(name)
+            act = mask(active_b, w)
+            i = inp[w][act]
+            o = out[w.start + lag:w.stop + lag][act]
+            return db(np.sqrt(np.mean(o ** 2))) - db(np.sqrt(np.mean(i ** 2))), w
+        for name, active in (("lim-gain12", True), ("lim-off", False), ("lim-on", True)):
+            if window(name) is None:
+                check(False, f"{name}: no measurement window")
+                continue
+            g, w = rms_gain(name)
+            peak_out = db(np.max(np.abs(out[w])))
+            if active:
+                # Input peaks at about -3 dBFS: +12 dB drives the limiter, so
+                # the peak sits at the -1 dBFS ceiling and the level rises.
+                check(-1.1 <= peak_out <= -1.0 + 0.01 and g > 1.0,
+                      f"{name}: output gain +12 dB active and limited: peak {peak_out:.2f} dBFS at the -1 "
+                      f"ceiling, level {g:+.2f} dB")
+            else:
+                check(abs(g) < 0.1, f"{name}: limiter off, output gain inactive: level {g:+.3f} dB "
+                                    f"(peak {peak_out:.2f} dBFS, no limiting)")
+        for name, swapped in (("reverse", True), ("reverse-off", False)):
+            w = window(name)
+            if w is None:
+                check(False, f"{name}: no measurement window")
+                continue
+            lag = base_lag   # constant latency (checked below); lag_at() correlates L with L
+            i = inp[w]
+            o = out[w.start + lag:w.stop + lag]
+            act = mask(active_b, w)
+            src = 1 if swapped else 0
+            rho = float(np.corrcoef(o[act, 0], i[act, src])[0, 1])
+            check(rho > 0.999, f"surround reverse {'on' if swapped else 'off'}: output L follows input "
+                               f"{'R' if swapped else 'L'} (correlation {rho:.5f})")
+        lat = {n: latency(n) for n in ("dry-wet0", "lim-gain12", "lim-off", "lim-on", "reverse", "reverse-off")}
+        delays = {n: lag_at(n)[0] for n in lat if n in states and n != "reverse"}
+        delays[base_lag_name] = base_lag
+        check(len(set(v for v in lat.values() if v is not None)) == 1 and len(set(delays.values())) == 1,
+              f"effect switches and new controls: reported latency {set(lat.values())}, output delay "
+              f"{set(delays.values())} samples, unchanged")
+
         # Latency: the output delay changes by the reported change.
         for before, after in (("dry-wet0", "lookahead"), ("lookahead", "preset")):
             lb, la = latency(before), latency(after)

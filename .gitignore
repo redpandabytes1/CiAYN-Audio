@@ -1,4 +1,3 @@
-cat > .gitignore <<'EOF'
 # Build directories
 /build/
 /cmake-build-*/
@@ -31,7 +30,6 @@ CTestTestfile.cmake
 # Operating system
 .DS_Store
 Thumbs.db
-EOF
 
 # Python cache files
 __pycache__/
