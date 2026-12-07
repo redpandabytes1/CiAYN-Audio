@@ -684,6 +684,7 @@ std::vector<LiveUpdate> LiveController::live_updates(const ChainConfig& c,
 {
     const std::uint32_t fs = bridge_.prepared_rate();
     bool limiter_ceiling = false, limiter_release = false, width = false, depth = false;
+    bool limiter_output = false, surround_extra = false;
     bool boosts = false, detector = false, mix = false, decay = false;
     std::array<bool, effect_stage_count> switches{};
     for (const auto& [id, value] : writes) {
@@ -692,6 +693,12 @@ std::vector<LiveUpdate> LiveController::live_updates(const ChainConfig& c,
         case ParamId::limiter_ceiling:        limiter_ceiling = true; break;
         case ParamId::limiter_release:        limiter_release = true; break;
         case ParamId::surround_width:         width = true; break;
+        case ParamId::limiter_output_gain:
+        case ParamId::limiter_output_pan:     limiter_output = true; break;
+        case ParamId::surround_delay:
+        case ParamId::surround_reverse:
+        case ParamId::surround_mix:
+        case ParamId::surround_lp_cutoff:     surround_extra = true; break;
         case ParamId::surround_depth:         depth = true; break;
         case ParamId::clarity_intensity:
         case ParamId::clarity_presence_boost:
@@ -724,8 +731,19 @@ std::vector<LiveUpdate> LiveController::live_updates(const ChainConfig& c,
         add(LiveTarget::limiter_ceiling).v[0] = MasterLimiter::ceiling_linear_for(c.limiter.ceiling_db);
     if (limiter_release)
         add(LiveTarget::limiter_release).v[0] = MasterLimiter::release_alpha_for(c.limiter.release_ms, fs);
+    if (limiter_output) {
+        LiveUpdate& u = add(LiveTarget::limiter_output);
+        MasterLimiter::output_factors_for(c.limiter.output_gain_db, c.limiter.output_pan, u.v[0], u.v[1]);
+    }
     if (width)
         add(LiveTarget::surround_width).v[0] = c.surround.width;
+    if (surround_extra) {
+        LiveUpdate& u = add(LiveTarget::surround_extra);
+        u.v[0] = c.surround.delay_ms;
+        u.v[1] = c.surround.reverse ? 1.0 : 0.0;
+        u.v[2] = c.surround.mix;
+        u.v[3] = c.surround.lp_cutoff_hz;
+    }
     if (depth) {
         LiveUpdate& u = add(LiveTarget::surround_depth);
         u.v[0] = c.surround.depth;

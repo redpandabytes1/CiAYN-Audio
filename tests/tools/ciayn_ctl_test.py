@@ -118,9 +118,9 @@ def protocol_tests(sim_bin, tool, d):
               "get_status: processing at 48 kHz, latency 751")
         p = c.req("get_parameters")["result"]["parameters"]
         ids = [x["id"] for x in p]
-        check(len(p) == 26 and "limiter.ceiling_db" in ids and "equalizer.bands" in ids
+        check(len(p) == 32 and "limiter.ceiling_db" in ids and "equalizer.bands" in ids
               and all(x["state"] == "applied" for x in p),
-              "get_parameters: 26 parameters with value/state")
+              "get_parameters: 32 parameters with value/state")
         cls = {x["id"]: x["class"] for x in p}
         check(cls["limiter.ceiling_db"] == "live_ramped" and cls["limiter.lookahead_ms"] == "reconfigure"
               and cls["reverb.room_size"] == "reconfigure" and cls["clarity.attack_ms"] == "live",

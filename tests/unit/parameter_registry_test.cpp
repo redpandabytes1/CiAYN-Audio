@@ -36,7 +36,7 @@ void table()
         names = names && seen.insert(t[i].name).second;
         lookup = lookup && find_parameter(t[i].name) == t[i].id;
     }
-    check(t.size() == 26 && ids && names && lookup, "26 parameters, unique ids/names, lookup round trip");
+    check(t.size() == 32 && ids && names && lookup, "32 parameters, unique ids/names, lookup round trip");
     check(!find_parameter("limiter.ceiling") && !find_parameter("") && !find_parameter("Limiter.ceiling_db"),
           "unknown / differently cased names are not found");
 

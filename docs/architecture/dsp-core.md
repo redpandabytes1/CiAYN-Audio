@@ -1815,6 +1815,70 @@ control-thread-only in Debug builds). See
 - Master Limiter: true-peak (oversampled) detection, a guarantee-preserving
   attack ramp, live lookahead, block-minimum metering.
 
+## 1.1 additions
+
+### Effect switches (AudioProcessorChain)
+
+Every stage has a live on/off switch. It has four states:
+
+| State | Output of the stage |
+|---|---|
+| `on` | The stage processes, on the unchanged v1 path. A compensation ring with a length equal to the stage latency is kept current. |
+| `off` | The stage is not processed. Its input leaves through the compensation ring, which delays it by exactly the stage latency (EQ (taps−1)/2, limiter lookahead, 0 otherwise). The chain latency is the same for all 32 combinations, with one arrival only. |
+| `turning_off` | `out = g·wet + (1−g)·dry_delayed`, with g falling from 1 to 0. |
+| `turning_on` | First `rearm_rt()`, a bounded reset; the reverb clears in chunks and fades its input back in. Next a warm-up of `warmup_frames()` (EQ: taps−1; limiter: lookahead; surround: decay of its slowest all-pass, LP and delay), with the output still dry. Then g rises from 0 to 1. |
+
+**Crossfade.** g follows a C1 S-curve: a 15 ms linear ramp smoothed by a
+5 ms moving average, 20 ms in total, ending exactly on 0 or 1.
+- A reversal continues from the current g.
+- While off, a stage runs `settle_rt()` once per block, which completes
+  its pending ramps and retires an EQ crossfade slot.
+
+### Master Limiter: output gain and balance
+
+The input is scaled by two factors **before** the detector:
+```
+xL' = G·bL·xL      xR' = G·bR·xR      G = 10^(gain_dB/20)
+p ≤ 0: bL = 1, bR = 1 + p          p ≥ 0: bL = 1 − p, bR = 1
+```
+- The detector and the delay line both see the scaled samples, so
+  `|out| ≤ c·(1 + 1e−6)` still holds on every sample, for any gain, pan,
+  and simultaneous ramps.
+- The factors ramp linearly over 20 ms.
+- When both factors are exactly 1 (the defaults), the v1 loop runs
+  unchanged.
+- Scaled samples saturate to the finite float range, so the detector never
+  sees inf.
+
+### Differential Surround: delay, reverse, mix and low-pass
+
+All four act on the side signal. The mid is never processed, so
+`L_out + R_out = L + R` for every setting:
+```
+S_d = S[n − D]                    D = round(delay_ms·fs/1000)
+S_a = A8…A1(S_d)                  all-pass, as in v1
+S_f = S_a + l·(LP(S_a) − S_a)     2nd-order Butterworth, TPT state-variable form
+S_w = r·width·S_f                 r = +1, or −1 with reverse
+S'  = S + m·(S_w − S)             m = wet/dry; the dry side is undelayed
+L = M + S'                        R = M − S'
+```
+- **LP filter.** The TPT state-variable form (trapezoidal integrators,
+  k = √2) gives `g = tan(π·fc/fs)`, so the response is −3 dB exactly at
+  fc. It stays stable while the cutoff is modulated.
+- **Delay changes.** Two read taps are crossfaded over 20 ms. A change that
+  arrives during a fade is queued.
+- **Reverse, mix and LP on/off.** Each ramps over 20 ms. The cutoff ramps
+  in ln(fc) over 50 ms, with the coefficients recomputed every 32 frames.
+- **Reverse as a swap.** At width 1, depth 0, delay 0, LP off and mix 1,
+  reverse is an exact L/R swap. With mix 0 the output is exactly dry.
+- **Defaults.** At delay 0, reverse off, mix 1 and LP off, the v1 code
+  runs unchanged. The neutral configuration is still an exact bypass.
+- **Memory.** The delay line (20 ms) is allocated in `prepare()`. It is
+  zeroed when the extended path starts, and on re-arm (bounded).
+- **Comb filtering.** Mixing the undelayed dry side with a delayed wet
+  side causes comb filtering, which is the intended effect. The mid stays
+  untouched.
+
 ## Portability
 
 The DSP core must not directly depend on PipeWire, Qt,

@@ -40,7 +40,31 @@ checksummed file, and a transactional **restore** with crash recovery. See
 `ldd` of `ciayn-audio`, `ciayn-control-sim`, `ciayn-preset-info` and
 `ciayn-presets` shows no Qt.
 
-## Preset file format (schema v1)
+## Preset file format (schema v2 since 1.1)
+
+**Schema 2** (CiAYN 1.1) adds 11 parameters: the five `<effect>.enabled`
+switches, `limiter.output_gain_db`, `limiter.output_pan`,
+`surround.delay_ms`, `surround.reverse`, `surround.mix` and
+`surround.lp_cutoff_hz`. Each is listed in `added_parameters()` with
+`since_schema` 2.
+- **Schema-1 files from 1.0.** They load as `upgraded`. Every 1.0 value is
+  kept, and each new parameter gets the default that sounds exactly like
+  1.0: switches on, gain 0 dB, centre, no delay, reverse off, mix 1, LP
+  off.
+- **Reading never rewrites a file.** Only an explicit save writes, always
+  in schema 2.
+- **1.0 backups.** A 1.0 backup records `ok` for its schema-1 files. 1.1
+  reads them as `upgraded`, and this specific difference is accepted.
+  Every other status mismatch is still refused.
+- **Rollback to 1.0.** CiAYN 1.0 lists a schema-2 preset as `incompatible`
+  and never loads or changes it. Presets saved by 1.1 are usable again
+  after upgrading.
+- **Tests.** `tests/tools/v10_compat_test.py` checks all of this against
+  real files written by `ciayn-presets` 1.0.0 (`tests/fixtures/v1.0`).
+  With `CIAYN_V100_PRESETS_TOOL` it also checks the 1.0.0 binary.
+
+The format below is shown as written by 1.0 (schema 1). Schema 2 differs
+only in `schema_version` and the added parameters.
 
 Directory: `$XDG_CONFIG_HOME/CiAYN/presets/`, else
 `~/.config/CiAYN/presets/`. Every tool accepts `--preset-dir DIR`; the GUI

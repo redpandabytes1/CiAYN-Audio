@@ -398,8 +398,8 @@ private slots:
         Other other(s);
         const RuntimeResponse r = other.call(QStringLiteral("get_parameters"));
         const QJsonArray params = r.result.value(QStringLiteral("parameters")).toArray();
-        QCOMPARE(params.size(), 26);
-        QCOMPARE(e.parameterIds().size(), 26);
+        QCOMPARE(params.size(), 32);
+        QCOMPARE(e.parameterIds().size(), 32);
         for (const QJsonValue& v : params) {
             const QJsonObject p = v.toObject();
             const QString id = p.value(QStringLiteral("id")).toString();

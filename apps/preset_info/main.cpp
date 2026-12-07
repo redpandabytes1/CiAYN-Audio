@@ -145,6 +145,10 @@ std::string surround_json(const EffectChain& chain)
     const auto& cfg = sr.config();
     std::string s = "{\"active\": " + boolean(!sr.is_bypassed())
                     + ", \"width\": " + num(cfg.width) + ", \"depth\": " + num(cfg.depth)
+                    + ", \"delay_ms\": " + num(cfg.delay_ms)
+                    + ", \"delay_samples\": " + std::to_string(sr.delay_frames())
+                    + ", \"reverse\": " + boolean(cfg.reverse) + ", \"mix\": " + num(cfg.mix)
+                    + ", \"lp_cutoff_hz\": " + num(cfg.lp_cutoff_hz)
                     + ", \"allpass_active\": " + boolean(sr.allpass_active())
                     + ", \"latency_samples\": " + std::to_string(sr.latency_samples())
                     + ", \"break_frequencies_hz\": [";
@@ -178,6 +182,8 @@ std::string limiter_json(const EffectChain& chain)
            + ", \"ceiling_linear\": " + num(l.ceiling_linear())
            + ", \"lookahead_ms\": " + num(cfg.lookahead_ms)
            + ", \"release_ms\": " + num(cfg.release_ms)
+           + ", \"output_gain_db\": " + num(cfg.output_gain_db)
+           + ", \"output_pan\": " + num(cfg.output_pan)
            + ", \"latency_samples\": " + std::to_string(l.latency_samples()) + "}";
 }
 

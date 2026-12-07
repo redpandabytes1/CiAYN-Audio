@@ -10,6 +10,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <vector>
 
 namespace ciayn::dsp {
 
@@ -18,6 +19,14 @@ struct DifferentialSurroundConfig {
     static constexpr double max_width = 2.0;
     static constexpr double min_depth = 0.0;
     static constexpr double max_depth = 1.0;
+    static constexpr double min_delay_ms = 0.0;
+    static constexpr double max_delay_ms = 20.0;
+    static constexpr double min_mix = 0.0;
+    static constexpr double max_mix = 1.0;
+    static constexpr double min_lp_cutoff_hz = 200.0;
+    static constexpr double max_lp_cutoff_hz = 20000.0;
+    static constexpr double lp_off = 0.0;                 // lp_cutoff_hz value meaning "off"
+    static constexpr double max_lp_fraction = 0.45;       // cutoff < 0.45 x sample rate
 
     // Side gain: 0 = mono, 1 = unchanged, 2 = double the side component.
     double width{1.0};
@@ -25,6 +34,17 @@ struct DifferentialSurroundConfig {
     // All-pass phase dispersion of the side component: 0 = none (exact
     // bypass of the all-pass network), 1 = maximum.
     double depth{0.0};
+
+    // v1.1 (all defaults preserve the v1 sound exactly):
+    // Delay of the processed side only, in milliseconds (whole samples).
+    double delay_ms{0.0};
+    // Inverts the processed side: swaps the left/right parts of the image,
+    // the centre (mid) is unchanged.
+    bool reverse{false};
+    // Wet/dry of the side: 0 = the input unchanged, 1 = fully processed.
+    double mix{1.0};
+    // 2nd-order Butterworth low-pass on the processed side; 0 = off.
+    double lp_cutoff_hz{0.0};
 };
 
 enum class SurroundError {
@@ -32,6 +52,10 @@ enum class SurroundError {
     sample_rate_invalid,
     width_invalid,
     depth_invalid,
+    delay_invalid,
+    mix_invalid,
+    lp_cutoff_invalid,
+    lp_cutoff_above_limit,
 };
 
 [[nodiscard]]
@@ -56,11 +80,24 @@ SurroundError validate_config(const DifferentialSurroundConfig& config) noexcept
 // Each all-pass section is H(z) = (c + z^-1) / (1 + c z^-1), |c| <= 0.9999:
 // unit magnitude, stable, one state variable.
 //
+// v1.1 extends the side path (the mid stays untouched, so L_out + R_out =
+// L + R still holds for every setting):
+//   S_d = S[n - D]                       side delay, D = round(delay_ms fs / 1000)
+//   S_a = A_8(... A_1(S_d))              all-pass (as above)
+//   S_f = S_a + l (LP(S_a) - S_a)        LP: TPT state-variable Butterworth,
+//                                        l = 0..1 crossfades off <-> on
+//   S_w = r * width * S_f                r = +1, or -1 with reverse
+//   S'  = S + m (S_w - S)                m = wet/dry mix (dry = undelayed S)
+// Delay changes crossfade two read taps over 20 ms; reverse, mix and the
+// LP on/off ramp over 20 ms; the cutoff ramps in the log domain over
+// 50 ms with the coefficients recomputed every 32 frames. At the defaults
+// (delay 0, reverse off, mix 1, LP off) the v1 code path runs unchanged.
+//
 // At the default configuration (width 1, depth 0) process() is an exact
 // bypass and does not touch the buffers.
 //
 // Threading: set_config(), prepare() and reset() run on a control thread
-// while processing is stopped. There is no live parameter change in v1.
+// while processing is stopped; live changes arrive through apply_live().
 class DifferentialSurround final : public AudioProcessor {
 public:
     static constexpr std::size_t section_count = 8;
@@ -76,6 +113,9 @@ public:
     // States below this magnitude (~ -600 dB) are flushed to zero to avoid
     // subnormal arithmetic. Deterministic per sample.
     static constexpr double flush_threshold = 1.0e-30;
+    // LP cutoff coefficients are recomputed every this many frames while
+    // the cutoff ramps.
+    static constexpr std::uint32_t lp_update_interval = 32;
 
 
     explicit DifferentialSurround(DifferentialSurroundConfig config = {}) noexcept;
@@ -104,6 +144,7 @@ public:
     //   depth 0 switches it off after the ramp. The bypass flag is
     //   re-evaluated only after every ramp has finished.
     //   break_frequencies() keeps reporting the prepared values.
+    //   surround_extra (v1.1): delay (tap crossfade), reverse, mix, LP.
     void apply_live(const LiveUpdate& update) noexcept;
 
     // Audio-thread view (or while stopped).
@@ -113,6 +154,12 @@ public:
     {
         return width_ramp_.active() || depth_remaining_ != 0;
     }
+    // True while the v1.1 side path runs (a non-default delay, reverse, mix
+    // or LP, or a ramp of one of them).
+    [[nodiscard]] bool extended() const noexcept { return extended_; }
+    // Current side delay in frames (the tap being faded to, if fading).
+    [[nodiscard]] std::uint32_t delay_frames() const noexcept { return delay_fading_ ? delay_b_ : delay_a_; }
+    [[nodiscard]] bool lp_active() const noexcept { return lp_active_; }
 
     // Result of the most recent set_config() or prepare().
     [[nodiscard]]
@@ -167,6 +214,16 @@ private:
     void run(const AudioBlock& block) noexcept;
     void finish_ramps() noexcept;
 
+    // v1.1 side path.
+    void run_extended(const AudioBlock& block) noexcept;
+    void finish_extended() noexcept;
+    void update_extended() noexcept;
+    void clear_extended_state() noexcept;
+    void set_lp_cutoff(double hz) noexcept;
+    void start_delay_fade(std::uint32_t frames) noexcept;
+    [[nodiscard]] std::uint32_t delay_frames_for(double ms) const noexcept;
+    [[nodiscard]] double clamp_lp(double hz) const noexcept;
+
     ControlOwned<DifferentialSurroundConfig> config_;
     SurroundError last_error_{SurroundError::none};
 
@@ -188,6 +245,30 @@ private:
     std::uint32_t depth_remaining_{0};
     std::array<double, section_count> coef_step_{};
     std::array<double, section_count> coef_target_{};
+
+    // v1.1 side path state (allocated in prepare()).
+    bool extended_{false};
+    double rate_{48000.0};            // the rate being prepared / prepared
+    std::uint32_t extra_ramp_frames_{1};
+    std::uint32_t lp_ramp_frames_{1};
+    std::vector<double> side_ring_;   // max delay + 1 frames
+    std::uint32_t ring_pos_{0};
+    std::uint32_t delay_a_{0};        // current tap
+    std::uint32_t delay_b_{0};        // tap being faded to
+    bool delay_fading_{false};
+    std::int64_t delay_pending_{-1};  // queued tap while fading (-1 = none)
+    ParamRamp delay_fade_;            // 0 -> 1
+    ParamRamp reverse_ramp_;          // +1 / -1
+    ParamRamp mix_ramp_;
+    bool lp_active_{false};           // the filter runs (on, or fading out)
+    ParamRamp lp_mix_ramp_;           // 0 = unfiltered, 1 = filtered
+    ParamRamp lp_log_ramp_;           // ln(cutoff Hz)
+    std::uint32_t lp_counter_{0};
+    double lp_a1_{0.0};
+    double lp_a2_{0.0};
+    double lp_a3_{0.0};
+    double lp_ic1_{0.0};
+    double lp_ic2_{0.0};
 };
 
 } // namespace ciayn::dsp

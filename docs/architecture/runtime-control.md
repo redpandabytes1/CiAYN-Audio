@@ -296,6 +296,32 @@ The startup hold is described in
   - `hold_discarded_frames`: held frames dropped, fail-closed;
   - `hold_overflow`: cycles too large for the ring, muted as before.
 
+### Additions in 1.1 (protocol still v1)
+
+- **Booleans.** Parameter metadata may have `"type": "boolean"`. There is
+  no `min` or `max`. Values are JSON `true` / `false`; a number or a string
+  is `invalid_value`.
+- **`off_value`.** A number parameter may publish `off_value`: a value
+  outside `[min, max]` that means "off". It is accepted exactly, and is
+  exempt from the rate limit. It is used by `surround.lp_cutoff_hz`, where
+  0 means off.
+- **Effect switches.** `<effect>.enabled` exists for the equalizer, clarity,
+  surround, reverb and limiter.
+  - An effect that is off is skipped, and its input passes a delay equal
+    to the effect's latency, so the chain latency never changes.
+  - Switching is a live, click-free 20 ms crossfade. Switching on re-arms
+    the effect (no stale state or reverb tail), and warms it up before the
+    crossfade.
+- **`get_status.stages`.** Reported as
+  `{equalizer|clarity|surround|reverb|limiter: {enabled, state}}`, where:
+  - `enabled` is the configured value;
+  - `state` is the engine's actual state: `on`, `off`, `turning_on` or
+    `turning_off`.
+- **Limiter output gain and pan.** They are applied **before** the peak
+  detector, so the ceiling still bounds the output.
+- **Surround extensions.** Delay, reverse, wet/dry mix and a low-pass act
+  on the side signal only, so `L + R` is never changed.
+
 ## Parameters
 
 | Parameter | Unit | Range | Class |
@@ -321,6 +347,13 @@ The startup hold is described in
 | `limiter.ceiling_db` | dBFS | −12 – 0 | live, ramp 50 ms |
 | `limiter.lookahead_ms` | ms | 0 – 20 | reconfigure (latency changes) |
 | `limiter.release_ms` | ms | 1 – 2000 | live |
+| `equalizer.enabled`, `clarity.enabled`, `surround.enabled`, `reverb.enabled`, `limiter.enabled` | boolean | true / false | live (20 ms crossfade; re-arm and warm-up when switched on) |
+| `limiter.output_gain_db` | dB | −12 – +12 | live, ramp 20 ms (before the detector) |
+| `limiter.output_pan` | - | −1 – +1 (balance) | live, ramp 20 ms |
+| `surround.delay_ms` | ms | 0 – 20 (whole samples) | live (20 ms tap crossfade) |
+| `surround.reverse` | boolean | true / false | live, ramp 20 ms |
+| `surround.mix` | - | 0 – 1 | live, ramp 20 ms |
+| `surround.lp_cutoff_hz` | Hz | 0 = off, or 200 – 20000 (< 0.45·fs) | live (cutoff ramp 50 ms, log domain; on/off crossfade 20 ms) |
 
 **How live values are derived and ramped:**
 - Derived values (coefficients, thresholds, linear gains) are computed on

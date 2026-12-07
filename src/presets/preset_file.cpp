@@ -34,12 +34,18 @@ std::span<const AddedParameter> added_parameters() noexcept
     // A parameter introduced after schema 1 is listed here as
     // {"effect.name", N}: a file of an older schema gets its default (chosen
     // so the older preset sounds exactly as before) and loads as "upgraded".
-    static constexpr std::array<AddedParameter, 5> added{{
+    static constexpr std::array<AddedParameter, 11> added{{
         {"equalizer.enabled", 2},
         {"clarity.enabled", 2},
         {"surround.enabled", 2},
         {"reverb.enabled", 2},
         {"limiter.enabled", 2},
+        {"limiter.output_gain_db", 2},
+        {"limiter.output_pan", 2},
+        {"surround.delay_ms", 2},
+        {"surround.reverse", 2},
+        {"surround.mix", 2},
+        {"surround.lp_cutoff_hz", 2},
     }};
     return added;
 }

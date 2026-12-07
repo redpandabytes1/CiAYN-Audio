@@ -21,6 +21,10 @@ struct MasterLimiterConfig {
     static constexpr double max_lookahead_ms = 20.0;
     static constexpr double min_release_ms = 1.0;
     static constexpr double max_release_ms = 2000.0;
+    static constexpr double min_output_gain_db = -12.0;
+    static constexpr double max_output_gain_db = 12.0;
+    static constexpr double min_output_pan = -1.0;
+    static constexpr double max_output_pan = 1.0;
 
     // Highest supported sample rate (bounds lookahead memory).
     static constexpr std::uint32_t max_sample_rate = 768000;
@@ -34,6 +38,12 @@ struct MasterLimiterConfig {
     // Release time constant tau in milliseconds: the gain deficit decays
     // as exp(-t / tau).
     double release_ms{100.0};
+
+    // v1.1: output gain (dB) and balance, applied before the peak detector,
+    // so the ceiling also bounds them. Balance p attenuates the opposite
+    // side: p <= 0: left x1, right x(1 + p); p >= 0: left x(1 - p), right x1.
+    double output_gain_db{0.0};
+    double output_pan{0.0};
 };
 
 enum class LimiterError {
@@ -42,6 +52,8 @@ enum class LimiterError {
     ceiling_invalid,
     lookahead_invalid,
     release_invalid,
+    output_gain_invalid,
+    output_pan_invalid,
 };
 
 [[nodiscard]]
@@ -55,8 +67,9 @@ LimiterError validate_config(const MasterLimiterConfig& config) noexcept;
 //
 // Per stereo frame n (c = linear ceiling, L = lookahead frames,
 // g = gain, initially 1):
-//   1. Sanitise: non-finite samples become 0.
-//      p[n] = max(|left[n]|, |right[n]|).
+//   1. Sanitise: non-finite samples become 0. v1.1: scale by the output
+//      factors (gain x balance; skipped when both are exactly 1, the v1
+//      path). p[n] = max(|left[n]|, |right[n]|).
 //   2. P = max of p over the inclusive window [n-L, n]
 //      (monotonic deque of (peak, frame index)).
 //   3. req = (P > c) ? c / P : 1.
@@ -97,15 +110,21 @@ public:
     // ---- derivation helpers (shared by prepare() and live updates) ----
     [[nodiscard]] static double ceiling_linear_for(double ceiling_db) noexcept;
     [[nodiscard]] static double release_alpha_for(double release_ms, std::uint32_t sample_rate) noexcept;
+    // Output factors for gain (dB) and balance: left = G * bL, right = G * bR.
+    static void output_factors_for(double gain_db, double pan, double& left, double& right) noexcept;
 
-    // Real-time: applies limiter_ceiling / limiter_release. Other targets
-    // are ignored.
+    // Real-time: applies limiter_ceiling / limiter_release /
+    // limiter_output (factors ramped over 20 ms). Other targets are ignored.
     void apply_live(const LiveUpdate& update) noexcept;
 
     // Audio-thread view (or while stopped): ramp target and whether a
     // ceiling ramp is in progress.
     [[nodiscard]] double ceiling_target() const noexcept { return ceiling_ramp_.target(); }
     [[nodiscard]] bool ceiling_ramping() const noexcept { return ceiling_ramp_.active(); }
+    [[nodiscard]] double output_left_target() const noexcept { return out_left_ramp_.target(); }
+    [[nodiscard]] double output_right_target() const noexcept { return out_right_ramp_.target(); }
+    // True while the input is scaled (factors not both exactly 1, or ramping).
+    [[nodiscard]] bool output_scaled() const noexcept { return scaled_; }
 
     // Result of the most recent set_config() or prepare().
     [[nodiscard]]
@@ -140,7 +159,7 @@ public:
     // Stage switch hooks (audio thread, see AudioProcessorChain).
     // rearm_rt(): forgets the detector window and the gain (the delay line
     // is flushed by the warm-up of warmup_frames() = lookahead frames).
-    // settle_rt(): while switched off, completes a ceiling ramp.
+    // settle_rt(): while switched off, completes the ceiling and output ramps.
     void rearm_rt() noexcept;
     void settle_rt() noexcept;
     [[nodiscard]] std::uint32_t warmup_frames() const noexcept { return lookahead_; }
@@ -150,6 +169,10 @@ private:
                     std::uint32_t max_frames) override;
 
     void do_process(const AudioBlock& block) noexcept override;
+
+    template <bool Scaled>
+    void run(const AudioBlock& block) noexcept;
+    void update_scaled() noexcept;
 
     // Monotonic (strictly decreasing) deque in preallocated ring arrays.
     void window_push(float peak) noexcept;
@@ -163,6 +186,10 @@ private:
     std::uint32_t lookahead_{0};
     std::uint32_t ceiling_ramp_frames_{1};
     ParamRamp ceiling_ramp_;
+    ParamRamp out_left_ramp_;
+    ParamRamp out_right_ramp_;
+    std::uint32_t output_ramp_frames_{1};
+    bool scaled_{false};
 
     // Audio-thread state (allocated in prepare()).
     std::vector<float> delay_left_;

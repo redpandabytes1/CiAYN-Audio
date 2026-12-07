@@ -113,6 +113,25 @@ constexpr std::array<ParamInfo, param_count> table{{
      stage_switch_ramp_ms, "", "effect on/off (off: skipped; no stale tail when switched on)"},
     {ParamId::limiter_enabled, "limiter.enabled", ParamType::boolean, "", 0, 1, ParamClass::live_ramped,
      stage_switch_ramp_ms, "", "effect on/off (off: no peak limiting; latency kept)"},
+    // v1.1 limiter output: before the peak detector, so the ceiling bounds it.
+    {ParamId::limiter_output_gain, "limiter.output_gain_db", ParamType::number, "dB", LC::min_output_gain_db,
+     LC::max_output_gain_db, ParamClass::live_ramped, limiter_output_ramp_ms, "",
+     "output gain, applied before limiting (the ceiling still holds)"},
+    {ParamId::limiter_output_pan, "limiter.output_pan", ParamType::number, "", LC::min_output_pan,
+     LC::max_output_pan, ParamClass::live_ramped, limiter_output_ramp_ms, "",
+     "balance: -1 = left only, 0 = centre (unchanged), 1 = right only"},
+    // v1.1 surround extensions (side path only; L + R is never changed).
+    {ParamId::surround_delay, "surround.delay_ms", ParamType::number, "ms", SC::min_delay_ms,
+     SC::max_delay_ms, ParamClass::live_ramped, surround_extra_ramp_ms, "",
+     "delay of the processed side (whole samples)"},
+    {ParamId::surround_reverse, "surround.reverse", ParamType::boolean, "", 0, 1, ParamClass::live_ramped,
+     surround_extra_ramp_ms, "", "inverts the processed side (swaps the stereo image; centre kept)"},
+    {ParamId::surround_mix, "surround.mix", ParamType::number, "", SC::min_mix, SC::max_mix,
+     ParamClass::live_ramped, surround_extra_ramp_ms, "", "wet/dry: 0 = unprocessed, 1 = fully processed"},
+    {ParamId::surround_lp_cutoff, "surround.lp_cutoff_hz", ParamType::number, "Hz", SC::min_lp_cutoff_hz,
+     SC::max_lp_cutoff_hz, ParamClass::live_ramped, surround_lp_ramp_ms, "",
+     "low-pass on the processed side (< 0.45 x sample rate); 0 = off", 0.0, ParamParity::none,
+     SC::max_lp_fraction, true, SC::lp_off},
 }};
 
 bool finite_in(double v, double lo, double hi) noexcept
@@ -247,6 +266,12 @@ ParamValue get_value(const ChainConfig& c, ParamId id)
     case ParamId::limiter_enabled:
         v.number = c.enabled[static_cast<std::size_t>(*enabled_stage(id))] ? 1.0 : 0.0;
         break;
+    case ParamId::limiter_output_gain:    v.number = c.limiter.output_gain_db; break;
+    case ParamId::limiter_output_pan:     v.number = c.limiter.output_pan; break;
+    case ParamId::surround_delay:         v.number = c.surround.delay_ms; break;
+    case ParamId::surround_reverse:       v.number = c.surround.reverse ? 1.0 : 0.0; break;
+    case ParamId::surround_mix:           v.number = c.surround.mix; break;
+    case ParamId::surround_lp_cutoff:     v.number = c.surround.lp_cutoff_hz; break;
     case ParamId::count:                  break;
     }
     return v;
@@ -284,6 +309,12 @@ void set_value(ChainConfig& c, ParamId id, const ParamValue& v)
     case ParamId::limiter_enabled:
         c.enabled[static_cast<std::size_t>(*enabled_stage(id))] = x != 0.0;
         break;
+    case ParamId::limiter_output_gain:    c.limiter.output_gain_db = x; break;
+    case ParamId::limiter_output_pan:     c.limiter.output_pan = x; break;
+    case ParamId::surround_delay:         c.surround.delay_ms = x; break;
+    case ParamId::surround_reverse:       c.surround.reverse = x != 0.0; break;
+    case ParamId::surround_mix:           c.surround.mix = x; break;
+    case ParamId::surround_lp_cutoff:     c.surround.lp_cutoff_hz = x; break;
     case ParamId::count:                  break;
     }
 }
@@ -361,6 +392,9 @@ std::string check_config(const ChainConfig& c, std::uint32_t sample_rate)
     if (sample_rate != 0) {
         if (!(c.reverb.damping_frequency_hz < info(ParamId::reverb_damping).max_rate_fraction * sample_rate))
             return std::string("reverb: ") + to_string(ReverbError::damping_above_limit);
+        if (c.surround.lp_cutoff_hz != SC::lp_off
+            && !(c.surround.lp_cutoff_hz < info(ParamId::surround_lp_cutoff).max_rate_fraction * sample_rate))
+            return std::string("surround: ") + to_string(SurroundError::lp_cutoff_above_limit);
         // Memory limit: a scratch reverb prepared with the candidate
         // configuration (control thread; allocates at most 4 MiB briefly).
         StereoReverb scratch(c.reverb);

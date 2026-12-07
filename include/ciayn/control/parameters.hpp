@@ -64,6 +64,13 @@ enum class ParamId : std::uint8_t {
     surround_enabled,
     reverb_enabled,
     limiter_enabled,
+    // v1.1 limiter output and surround extensions
+    limiter_output_gain,
+    limiter_output_pan,
+    surround_delay,
+    surround_reverse,
+    surround_mix,
+    surround_lp_cutoff,
     count,
 };
 

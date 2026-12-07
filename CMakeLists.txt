@@ -481,6 +481,7 @@ if(BUILD_TESTING)
     ciayn_add_control_test(ciayn_fir_slot_test tests/unit/fir_slot_test.cpp)
     ciayn_add_control_test(ciayn_parameter_registry_test tests/unit/parameter_registry_test.cpp)
     ciayn_add_control_test(ciayn_protocol_test tests/unit/protocol_test.cpp)
+    ciayn_add_control_test(ciayn_effect_controls_test tests/unit/effect_controls_test.cpp)
     ciayn_add_control_test(ciayn_control_stress_test tests/unit/control_stress_test.cpp)
     ciayn_add_control_test(ciayn_load_config_test tests/unit/load_config_test.cpp)
     target_link_libraries(ciayn_load_config_test PRIVATE ciayn_presets)   # M18 probe tests

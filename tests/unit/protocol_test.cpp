@@ -153,7 +153,7 @@ void commands()
               && res->find("counters")->find("processed") != nullptr,
           "get_status: state, latency, counters");
     json::Value p = r.call(R"({"v":1,"cmd":"get_parameters"})");
-    check(is_ok(p) && p.find("result")->find("parameters")->items().size() == 26, "get_parameters: 26 entries");
+    check(is_ok(p) && p.find("result")->find("parameters")->items().size() == 32, "get_parameters: 32 entries");
 
     // set_parameters forms.
     auto set = [&](const std::string& changes, const char* extra = "") {
@@ -292,6 +292,8 @@ struct Meta {
     // bands
     double max_bands{0}, gain_min{0}, gain_max{0}, bw_min{0}, bw_max{0};
     bool freq_below_nyquist{false};
+    bool has_off{false};   // v1.1 off_value
+    double off_value{0};
     bool known{true};   // false: metadata this validator does not understand
 };
 
@@ -303,7 +305,7 @@ Meta meta_of(const json::Value& o)
         static const char* known_keys[] = {"id", "type", "unit", "min", "max", "step", "parity",
                                            "max_exclusive_rate_fraction", "max_bands", "band",
                                            "max_combined_gain_db", "default", "class", "ramp_ms",
-                                           "group", "description", "value", "state"};
+                                           "group", "description", "value", "state", "off_value"};
         bool ok = false;
         for (const char* kk : known_keys)
             ok = ok || k == kk;
@@ -315,6 +317,10 @@ Meta meta_of(const json::Value& o)
     m.rate_fraction = num_or(o, "max_exclusive_rate_fraction", 0);
     if (const json::Value* p = o.find("parity"))
         m.parity = p->as_string();
+    if (const json::Value* off = o.find("off_value"); off != nullptr && off->is_number()) {
+        m.has_off = true;
+        m.off_value = off->as_number();
+    }
     if (m.type == "bands") {
         m.max_bands = num_or(o, "max_bands", 0);
         const json::Value& band = *o.find("band");
@@ -346,6 +352,10 @@ bool reference_ok(const Meta& m, const ParamValue& v, double rate)
         return true;
     }
     const double x = v.number;
+    if (m.type == "boolean")
+        return x == 0.0 || x == 1.0;
+    if (m.has_off && x == m.off_value)
+        return true;   // "off": outside the range by design, no rate limit
     if (!std::isfinite(x) || x < m.min || x > m.max)
         return false;
     if (m.type == "integer" && x != std::floor(x))
@@ -414,6 +424,12 @@ void metadata_matches_validation()
                 values.push_back(ParamValue{x, {}});
             if (m.type == "integer" || m.step > 0)
                 for (const double x : {m.min + 0.5, m.min + 1.0, m.min + 2.0, m.max - 1.0, m.min + 0.5 * m.step})
+                    values.push_back(ParamValue{x, {}});
+            if (m.type == "boolean")
+                for (const double x : {0.0, 1.0, 0.5, 2.0, -1.0})
+                    values.push_back(ParamValue{x, {}});
+            if (m.has_off)
+                for (const double x : {m.off_value, m.off_value + 1e-9, m.off_value - 1e-9, m.min - 1.0})
                     values.push_back(ParamValue{x, {}});
             if (m.rate_fraction > 0)
                 for (const double rate : {44100.0, 48000.0, 96000.0})

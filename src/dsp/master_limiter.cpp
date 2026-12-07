@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <utility>
 
 namespace ciayn::dsp {
@@ -21,6 +22,14 @@ float sanitise(float sample) noexcept
     return std::isfinite(sample) ? sample : 0.0F;
 }
 
+// Scaled sample, saturated to the finite float range (only reachable for
+// inputs near FLT_MAX with gain > 1), so the detector never sees inf.
+float scaled(float sample, double factor) noexcept
+{
+    constexpr auto limit = static_cast<double>(std::numeric_limits<float>::max());
+    return static_cast<float>(std::clamp(static_cast<double>(sample) * factor, -limit, limit));
+}
+
 } // namespace
 
 const char* to_string(LimiterError error) noexcept
@@ -31,6 +40,8 @@ const char* to_string(LimiterError error) noexcept
     case LimiterError::ceiling_invalid:     return "ceiling invalid";
     case LimiterError::lookahead_invalid:   return "lookahead invalid";
     case LimiterError::release_invalid:     return "release invalid";
+    case LimiterError::output_gain_invalid: return "output gain invalid";
+    case LimiterError::output_pan_invalid:  return "output pan invalid";
     }
     return "unknown";
 }
@@ -45,6 +56,12 @@ LimiterError validate_config(const MasterLimiterConfig& config) noexcept
 
     if (!in_range(config.release_ms, Config::min_release_ms, Config::max_release_ms))
         return LimiterError::release_invalid;
+
+    if (!in_range(config.output_gain_db, Config::min_output_gain_db, Config::max_output_gain_db))
+        return LimiterError::output_gain_invalid;
+
+    if (!in_range(config.output_pan, Config::min_output_pan, Config::max_output_pan))
+        return LimiterError::output_pan_invalid;
 
     return LimiterError::none;
 }
@@ -76,6 +93,19 @@ double MasterLimiter::release_alpha_for(double release_ms, std::uint32_t sample_
     return std::exp(-1.0 / (release_ms / 1000.0 * fs));
 }
 
+void MasterLimiter::output_factors_for(double gain_db, double pan, double& left, double& right) noexcept
+{
+    const double g = gain_db == 0.0 ? 1.0 : std::pow(10.0, gain_db / 20.0);
+    left = pan > 0.0 ? g * (1.0 - pan) : g;
+    right = pan < 0.0 ? g * (1.0 + pan) : g;
+}
+
+void MasterLimiter::update_scaled() noexcept
+{
+    scaled_ = out_left_ramp_.active() || out_right_ramp_.active() || out_left_ramp_.value() != 1.0
+           || out_right_ramp_.value() != 1.0;
+}
+
 void MasterLimiter::apply_live(const LiveUpdate& update) noexcept
 {
     switch (update.target) {
@@ -86,6 +116,15 @@ void MasterLimiter::apply_live(const LiveUpdate& update) noexcept
         break;
     case LiveTarget::limiter_release:
         alpha_ = update.v[0];
+        break;
+    case LiveTarget::limiter_output:
+        if (!std::isfinite(update.v[0]) || !std::isfinite(update.v[1]))
+            break;
+        if (update.v[0] != out_left_ramp_.target())
+            out_left_ramp_.start(update.v[0], output_ramp_frames_);
+        if (update.v[1] != out_right_ramp_.target())
+            out_right_ramp_.start(update.v[1], output_ramp_frames_);
+        update_scaled();
         break;
     default:
         break;
@@ -126,6 +165,11 @@ void MasterLimiter::settle_rt() noexcept
     if (ceiling_ramp_.active())
         ceiling_ramp_.set(ceiling_ramp_.target());
     ceiling_ = ceiling_ramp_.value();
+    if (out_left_ramp_.active())
+        out_left_ramp_.set(out_left_ramp_.target());
+    if (out_right_ramp_.active())
+        out_right_ramp_.set(out_right_ramp_.target());
+    update_scaled();
     metered_gain_.store(1.0F, std::memory_order_relaxed);
 }
 
@@ -167,6 +211,13 @@ bool MasterLimiter::on_prepare(std::uint32_t sample_rate,
     alpha_ = alpha;
     ceiling_ramp_.set(ceiling);
     ceiling_ramp_frames_ = ramp_frames(limiter_ceiling_ramp_ms, sample_rate);
+    double out_left = 1.0;
+    double out_right = 1.0;
+    output_factors_for(config.output_gain_db, config.output_pan, out_left, out_right);
+    out_left_ramp_.set(out_left);
+    out_right_ramp_.set(out_right);
+    output_ramp_frames_ = ramp_frames(limiter_output_ramp_ms, sample_rate);
+    update_scaled();
 
     reset();
     return true;
@@ -209,7 +260,20 @@ void MasterLimiter::window_push(float peak) noexcept
 void MasterLimiter::do_process(const AudioBlock& block) noexcept
 {
     // Preconditions are guaranteed by the caller (see AudioProcessor).
-    // With no ceiling ramp in progress this is exactly the v1 algorithm.
+    // Output factors both exactly 1 (the default): the v1 path.
+    if (scaled_) {
+        run<true>(block);
+        update_scaled();
+    } else {
+        run<false>(block);
+    }
+}
+
+template <bool Scaled>
+void MasterLimiter::run(const AudioBlock& block) noexcept
+{
+    // With no ceiling ramp in progress and Scaled false this is exactly the
+    // v1 algorithm.
     const bool ramping = ceiling_ramp_.active();
     double ceiling = ceiling_;
     const double alpha = alpha_;
@@ -219,9 +283,15 @@ void MasterLimiter::do_process(const AudioBlock& block) noexcept
         if (ramping)
             ceiling = ceiling_ramp_.next();   // instantaneous ceiling c[n]
 
-        // 1. Sanitised linked peak.
-        const float left = sanitise(block.left_channel[i]);
-        const float right = sanitise(block.right_channel[i]);
+        // 1. Sanitised (v1.1: scaled) linked peak. The detector and the
+        //    delay line see the same scaled samples, so the ceiling bounds
+        //    the output gain and balance too.
+        float left = sanitise(block.left_channel[i]);
+        float right = sanitise(block.right_channel[i]);
+        if constexpr (Scaled) {
+            left = scaled(left, out_left_ramp_.next());
+            right = scaled(right, out_right_ramp_.next());
+        }
         const float peak = std::max(std::fabs(left), std::fabs(right));
 
         // 2. Maximum over the inclusive window [frame - L, frame].

@@ -33,10 +33,12 @@ void EffectChain::apply_live(const LiveUpdate& update) noexcept
     switch (update.target) {
     case LiveTarget::limiter_ceiling:
     case LiveTarget::limiter_release:
+    case LiveTarget::limiter_output:
         limiter_.apply_live(update);
         break;
     case LiveTarget::surround_width:
     case LiveTarget::surround_depth:
+    case LiveTarget::surround_extra:
         surround_.apply_live(update);
         break;
     case LiveTarget::clarity_boosts:
