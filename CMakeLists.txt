@@ -538,6 +538,11 @@ if(BUILD_TESTING)
 
         # Reproducible binaries (1.0.0): no installed executable may embed the
         # source or build directory (two builds of one commit must be equal).
+        # Checked for the build types without debug info (Release, the type
+        # the release script and the installation use, MinSizeRel, none):
+        # Debug / RelWithDebInfo binaries carry absolute source paths in their
+        # DWARF data by design, so that debuggers find the sources.
+        if(NOT CMAKE_BUILD_TYPE MATCHES "^(Debug|RelWithDebInfo)$")
         set(ciayn_installed_binaries $<TARGET_FILE:ciayn-presets> $<TARGET_FILE:ciayn-preset-info>)
         if(CIAYN_BUILD_PIPEWIRE)
             list(APPEND ciayn_installed_binaries $<TARGET_FILE:ciayn-audio>)
@@ -552,6 +557,7 @@ if(BUILD_TESTING)
                 ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_BINARY_DIR}
                 ${ciayn_installed_binaries}
         )
+        endif()
 
         # Doctor (M19): read-only diagnosis.
         add_test(
