@@ -258,8 +258,22 @@ def check_presets(rep, args):
         rep.add("presets", "ok", f"preset directory readable ({n} preset file(s)): {d}")
 
 
+def tool_version():
+    """The version of the tree this tool belongs to: share/ciayn-audio/
+    build-info.json next to its bin/ directory (install tree, or a build tree,
+    which mirrors that layout). A plain source checkout has no build info."""
+    here = os.path.dirname(os.path.realpath(os.path.abspath(__file__)))
+    info = os.path.join(os.path.dirname(here), "share", "ciayn-audio", "build-info.json")
+    try:
+        with open(info) as f:
+            return str(json.load(f).get("version") or "unknown")
+    except (OSError, ValueError, AttributeError):
+        return "unknown (no build-info.json: not an installed or built tree)"
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="ciayn-doctor", description=__doc__.splitlines()[0])
+    ap.add_argument("--version", action="version", version=f"ciayn-doctor {tool_version()}")
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--home", help="isolated HOME (testing): no journal, ciayn-routing --home")
     ap.add_argument("--routing", help="ciayn-routing to use (default: next to this tool)")

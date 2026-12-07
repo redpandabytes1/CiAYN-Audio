@@ -204,6 +204,7 @@ target_link_libraries(ciayn-preset-info
 )
 
 ciayn_enable_warnings(ciayn-preset-info)
+target_compile_definitions(ciayn-preset-info PRIVATE CIAYN_VERSION="${PROJECT_VERSION}")
 
 set_target_properties(ciayn-preset-info PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
@@ -222,6 +223,7 @@ target_link_libraries(ciayn-presets
 )
 
 ciayn_enable_warnings(ciayn-presets)
+target_compile_definitions(ciayn-presets PRIVATE CIAYN_VERSION="${PROJECT_VERSION}")
 
 set_target_properties(ciayn-presets PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
@@ -312,6 +314,7 @@ if(CIAYN_BUILD_PIPEWIRE)
     )
 
     ciayn_enable_warnings(ciayn-audio)
+    target_compile_definitions(ciayn-audio PRIVATE CIAYN_VERSION="${PROJECT_VERSION}")
 
     if(CIAYN_TEST_HOOKS)
         target_compile_definitions(ciayn-audio PRIVATE CIAYN_TEST_HOOKS=1)

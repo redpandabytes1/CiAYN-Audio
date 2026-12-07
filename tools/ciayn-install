@@ -617,8 +617,22 @@ def cmd_uninstall(args, paths, log):
     return 0
 
 
+def tool_version():
+    """The version of the tree this tool belongs to: share/ciayn-audio/
+    build-info.json next to its bin/ directory (install tree, or a build tree,
+    which mirrors that layout). A plain source checkout has no build info."""
+    here = os.path.dirname(os.path.realpath(os.path.abspath(__file__)))
+    info = os.path.join(os.path.dirname(here), "share", "ciayn-audio", "build-info.json")
+    try:
+        with open(info) as f:
+            return str(json.load(f).get("version") or "unknown")
+    except (OSError, ValueError, AttributeError):
+        return "unknown (no build-info.json: not an installed or built tree)"
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="ciayn-install", description=__doc__.splitlines()[0])
+    ap.add_argument("--version", action="version", version=f"ciayn-install {tool_version()}")
     ap.add_argument("--home")
     sub = ap.add_subparsers(dest="command", required=True)
     # From a source tree: <source>/build. From an installed tree there is no

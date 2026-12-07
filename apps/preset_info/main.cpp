@@ -34,6 +34,10 @@
 #include <string>
 #include <vector>
 
+#ifndef CIAYN_VERSION
+#define CIAYN_VERSION "unknown"
+#endif
+
 namespace {
 
 using ciayn::backend::Preset;
@@ -177,7 +181,7 @@ std::string limiter_json(const EffectChain& chain)
 
 int usage(const char* argv0)
 {
-    std::fprintf(stderr, "Usage: %s [--preset neutral|demo] [--rate HZ] [--values JSON]\n", argv0);
+    std::fprintf(stderr, "Usage: %s [--preset neutral|demo] [--rate HZ] [--values JSON] | --version\n", argv0);
     return 2;
 }
 
@@ -208,6 +212,10 @@ int main(int argc, char** argv)
     unsigned long rate = 48000;
     const char* values = nullptr;
     for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--version") == 0) {
+            std::printf("ciayn-preset-info %s\n", CIAYN_VERSION);
+            return 0;
+        }
         if (std::strcmp(argv[i], "--preset") == 0 && i + 1 < argc) {
             if (!ciayn::backend::parse_preset(argv[++i], preset))
                 return usage(argv[0]);

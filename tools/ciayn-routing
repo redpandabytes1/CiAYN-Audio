@@ -1752,9 +1752,23 @@ def set_bypass(on, quiet=False):
     return 0
 
 
+def tool_version():
+    """The version of the tree this tool belongs to: share/ciayn-audio/
+    build-info.json next to its bin/ directory (install tree, or a build tree,
+    which mirrors that layout). A plain source checkout has no build info."""
+    here = os.path.dirname(os.path.realpath(os.path.abspath(__file__)))
+    info = os.path.join(os.path.dirname(here), "share", "ciayn-audio", "build-info.json")
+    try:
+        with open(info) as f:
+            return str(json.load(f).get("version") or "unknown")
+    except (OSError, ValueError, AttributeError):
+        return "unknown (no build-info.json: not an installed or built tree)"
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="ciayn-routing", description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--version", action="version", version=f"ciayn-routing {tool_version()}")
     parser.add_argument("--home")
     parser.add_argument("--no-systemctl", action="store_true")
     parser.add_argument("--binary")

@@ -120,7 +120,9 @@ def main():
         cur = ci.link_target(paths.current)
         tree = os.path.join(paths.versions, cur or "?")
         bins = sorted(os.listdir(os.path.join(tree, "bin"))) if cur else []
-        check(cur and cur.startswith("0.1.0-") and os.path.isdir(tree), f"current -> versions/{cur}")
+        with open(os.path.join(build, "ciayn-build-info.json")) as f:
+            version = json.load(f)["version"]
+        check(cur and cur.startswith(version + "-") and os.path.isdir(tree), f"current -> versions/{cur} ({version})")
         check(set(bins) >= {"ciayn-audio", "ciayn-routing", "ciayn-ctl", "ciayn-doctor", "ciayn-install",
                             "ciayn-presets", "ciayn-preset-info"}
               and not [b for b in bins if b.endswith("_test") or b in ("ciayn-control-sim", "ciayn_pw_filter",
@@ -128,6 +130,18 @@ def main():
               f"install tree: production executables only ({bins})")
         info = json.load(open(os.path.join(tree, "share", "ciayn-audio", "build-info.json"))) if cur else {}
         check(info.get("test_hooks") is False, "build-info: test_hooks false")
+        # Every installed executable reports the project version.
+        reported = {}
+        for b in ("ciayn-audio", "ciayn-presets", "ciayn-preset-info", "ciayn-routing", "ciayn-ctl",
+                  "ciayn-doctor", "ciayn-install"):
+            exe = os.path.join(tree, "bin", b)
+            argv = [sys.executable, "-I", exe] if b in ("ciayn-routing", "ciayn-ctl", "ciayn-doctor",
+                                                         "ciayn-install") else [exe]
+            r = subprocess.run(argv + ["--version"], capture_output=True, text=True, timeout=30)
+            reported[b] = (r.returncode, r.stdout.strip())
+        check(info.get("version") == version
+              and all(rc == 0 and out == f"{b} {version}" for b, (rc, out) in reported.items()),
+              f"--version: every installed executable reports {version} ({reported})")
         rc, out, err = run("verify")
         check(rc == 0, "verify: every file matches")
         stage = os.path.join(tmp, "stage")

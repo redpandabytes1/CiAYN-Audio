@@ -40,6 +40,7 @@ Options
   --preset-dir DIR            Preset directory for ciayn-presets.
   --presets-tool PATH         ciayn-presets to use (default: next to the
                               installed engine, else the build).
+  --version                   Print the version and exit (alone).
 
 Exit status
   0  ok (with --wait: the ticket was applied)
@@ -292,6 +293,19 @@ def presets_error(out, err):
     return err or "ciayn-presets failed"
 
 
+def tool_version():
+    """The version of the tree this tool belongs to: share/ciayn-audio/
+    build-info.json next to its bin/ directory (install tree, or a build tree,
+    which mirrors that layout). A plain source checkout has no build info."""
+    here = os.path.dirname(os.path.realpath(os.path.abspath(__file__)))
+    info = os.path.join(os.path.dirname(here), "share", "ciayn-audio", "build-info.json")
+    try:
+        with open(info) as f:
+            return str(json.load(f).get("version") or "unknown")
+    except (OSError, ValueError, AttributeError):
+        return "unknown (no build-info.json: not an installed or built tree)"
+
+
 def main(argv):
     path = default_socket()
     allow = False
@@ -302,6 +316,9 @@ def main(argv):
     wait = None
     as_json = False
     args = []
+    if argv[:1] == ["--version"]:
+        print(f"ciayn-ctl {tool_version()}")
+        return 0
     i = 0
     while i < len(argv):
         a = argv[i]

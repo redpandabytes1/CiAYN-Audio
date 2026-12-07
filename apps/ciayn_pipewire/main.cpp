@@ -39,6 +39,10 @@
 #include <optional>
 #include <string>
 
+#ifndef CIAYN_VERSION
+#define CIAYN_VERSION "unknown"
+#endif
+
 namespace {
 
 using ciayn::backend::CallbackStatus;
@@ -342,6 +346,7 @@ void print_usage(const char* program)
                 "                    Prints one JSON object. Exit 1 when PipeWire is\n"
                 "                    unavailable or the operation failed.\n"
                 "  --help            Show this help.\n"
+                "  --version         Print the version and exit.\n"
                 "\n"
                 "System-wide routing is normally controlled with tools/ciayn-routing.\n",
                 program, program);
@@ -391,6 +396,10 @@ int main(int argc, char* argv[])
         }
         if (std::strcmp(argv[i], "--help") == 0) {
             print_usage(argv[0]);
+            return 0;
+        }
+        if (std::strcmp(argv[i], "--version") == 0) {
+            std::printf("ciayn-audio %s\n", CIAYN_VERSION);
             return 0;
         }
         if (std::strcmp(argv[i], "--preset") == 0 && i + 1 < argc

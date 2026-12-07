@@ -54,6 +54,10 @@
 #include <unistd.h>
 #include <vector>
 
+#ifndef CIAYN_VERSION
+#define CIAYN_VERSION "unknown"
+#endif
+
 namespace {
 
 namespace json = ciayn::control::json;
@@ -68,6 +72,7 @@ int usage(const std::string& why = {})
         std::cerr << "ciayn-presets: " << why << "\n\n";
     std::cerr <<
         "usage: ciayn-presets [--preset-dir DIR] [--json] <command> ...\n"
+        "       ciayn-presets --version\n"
         "\n"
         "  list\n"
         "  show ID|NAME|neutral|demo\n"
@@ -907,6 +912,10 @@ int main(int argc, char** argv)
         const std::string a = argv[i];
         if (a == "--help" || a == "-h") {
             usage();
+            return 0;
+        }
+        if (a == "--version") {
+            std::printf("ciayn-presets %s\n", CIAYN_VERSION);
             return 0;
         }
         if (a == "--json") {
