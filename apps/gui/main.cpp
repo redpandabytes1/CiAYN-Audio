@@ -8,7 +8,8 @@
 //
 // Options:
 //   --helper PATH     ciayn-routing to use ($CIAYN_ROUTING_HELPER; default:
-//                     next to this binary, else the source tree's tools/)
+//                     next to this binary: the install tree, or the build
+//                     tree's bin/, where CMake copies tools/ciayn-routing)
 //   --binary PATH     ciayn-audio passed to the helper ($CIAYN_AUDIO_BINARY;
 //                     default: next to this binary)
 //   --settings FILE   use an INI file for GUI preferences (tests)
@@ -76,9 +77,6 @@
 
 Q_IMPORT_QML_PLUGIN(CiAYN_GuiPlugin)
 
-#ifndef CIAYN_SOURCE_DIR
-#define CIAYN_SOURCE_DIR ""
-#endif
 #ifndef CIAYN_VERSION
 #define CIAYN_VERSION "0.0.0"
 #endif
@@ -526,9 +524,7 @@ int main(int argc, char* argv[])
     const QString helper = parser.isSet(helperOpt) ? parser.value(helperOpt)
                            : !qEnvironmentVariableIsEmpty("CIAYN_ROUTING_HELPER")
                                ? qEnvironmentVariable("CIAYN_ROUTING_HELPER")
-                               : firstExecutable({appDir + QStringLiteral("/ciayn-routing"),
-                                                  QStringLiteral(CIAYN_SOURCE_DIR)
-                                                      + QStringLiteral("/tools/ciayn-routing")});
+                               : firstExecutable({appDir + QStringLiteral("/ciayn-routing")});
     const QString binary = parser.isSet(binaryOpt) ? parser.value(binaryOpt)
                            : !qEnvironmentVariableIsEmpty("CIAYN_AUDIO_BINARY")
                                ? qEnvironmentVariable("CIAYN_AUDIO_BINARY")

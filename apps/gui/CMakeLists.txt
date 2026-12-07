@@ -98,7 +98,6 @@ target_link_libraries(ciayn-audio-gui
 target_compile_definitions(ciayn-audio-gui
     PRIVATE
         CIAYN_VERSION="${PROJECT_VERSION}"
-        CIAYN_SOURCE_DIR="${PROJECT_SOURCE_DIR}"
 )
 
 ciayn_enable_warnings(ciayn-audio-gui)

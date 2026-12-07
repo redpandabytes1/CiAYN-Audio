@@ -346,6 +346,19 @@ if(CIAYN_BUILD_PIPEWIRE)
 endif()
 install(PROGRAMS tools/ciayn-routing tools/ciayn-ctl tools/ciayn-doctor tools/ciayn-install
     DESTINATION ${CMAKE_INSTALL_BINDIR})
+
+# The build tree mirrors the install layout for the routing helper, so that
+# build/bin/ciayn-audio-gui finds bin/ciayn-routing next to itself (as in the
+# install tree) and the helper finds its gate guard files and build info under
+# share/ciayn-audio. No absolute source path is compiled into any binary:
+# builds of the same commit in different directories are identical.
+configure_file(tools/ciayn-routing ${CMAKE_BINARY_DIR}/bin/ciayn-routing COPYONLY)
+configure_file(packaging/wireplumber/90-ciayn-gate-guard.conf
+    ${CMAKE_BINARY_DIR}/share/ciayn-audio/wireplumber/90-ciayn-gate-guard.conf COPYONLY)
+configure_file(packaging/wireplumber/ciayn/gate-guard.lua
+    ${CMAKE_BINARY_DIR}/share/ciayn-audio/wireplumber/ciayn/gate-guard.lua COPYONLY)
+configure_file(${CMAKE_BINARY_DIR}/ciayn-build-info.json
+    ${CMAKE_BINARY_DIR}/share/ciayn-audio/build-info.json COPYONLY)
 install(FILES packaging/wireplumber/90-ciayn-gate-guard.conf
     DESTINATION ${CMAKE_INSTALL_DATADIR}/ciayn-audio/wireplumber)
 install(FILES packaging/wireplumber/ciayn/gate-guard.lua
@@ -515,6 +528,23 @@ if(BUILD_TESTING)
                     ${CMAKE_BINARY_DIR}
             )
         endif()
+
+        # Reproducible binaries (1.0.0): no installed executable may embed the
+        # source or build directory (two builds of one commit must be equal).
+        set(ciayn_installed_binaries $<TARGET_FILE:ciayn-presets> $<TARGET_FILE:ciayn-preset-info>)
+        if(CIAYN_BUILD_PIPEWIRE)
+            list(APPEND ciayn_installed_binaries $<TARGET_FILE:ciayn-audio>)
+        endif()
+        if(CIAYN_BUILD_GUI)
+            list(APPEND ciayn_installed_binaries $<TARGET_FILE:ciayn-audio-gui>)
+        endif()
+        add_test(
+            NAME ciayn_no_build_paths_test
+            COMMAND Python3::Interpreter -I
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/no_build_paths_test.py
+                ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_BINARY_DIR}
+                ${ciayn_installed_binaries}
+        )
 
         # Doctor (M19): read-only diagnosis.
         add_test(
