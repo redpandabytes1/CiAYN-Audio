@@ -464,8 +464,14 @@ void EngineControl::onTicket(const QJsonObject& t, const QString& instance)
                             : engineState() == QStringLiteral("suspended")
                                 ? tr("Pending — nothing is playing; applies when audio resumes")
                                 : tr("Pending");
+        // The control and monitor connections drop separately: after one of
+        // them is lost (onClientLost marked these Unknown, connected() is
+        // false) a poll answered on the other must not make them look
+        // pending again. They stay Unknown until the engine is reachable;
+        // the ticket is kept and polled again after the reconnect.
         for (const QString& id : mine)
-            setUi(id, Ui::Pending, msg);
+            if (connected() || params_.value(id).ui != Ui::Unknown)
+                setUi(id, Ui::Pending, msg);
         bump();
         return;
     }

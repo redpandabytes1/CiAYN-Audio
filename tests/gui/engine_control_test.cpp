@@ -142,7 +142,11 @@ public:
 // GUI connection at a chosen moment (10b) and stop accepting connections.
 class DropProxy : public QObject {
 public:
-    enum class Arm { None, BeforeForward, AfterResponse };
+    // DropOthersDelayResponse: when this connection sends the command, every
+    // other GUI connection is dropped and this command's response (with the
+    // ones after it, in order) is delivered 300 ms later: an answer in flight
+    // across a lost connection.
+    enum class Arm { None, BeforeForward, AfterResponse, DropOthersDelayResponse };
 
     DropProxy(const QString& path, const QString& upstream) : path_(path), upstream_(upstream)
     {
@@ -179,6 +183,7 @@ public:
     int maxOutstandingMutations{0};
     bool fired{false};
     bool upstreamAnswered{false};
+    bool delayedDelivered{false};
 
 private:
     struct Pair {
@@ -188,13 +193,16 @@ private:
         QByteArray upBuf;
         QByteArray held;              // requests before upstream connected
         qint64 dropOnId{-1};
+        qint64 delayId{-1};
+        bool delaying{false};
+        QByteArray delayed;           // responses held in order
         QList<qint64> mutationIds;
     };
 
     void onNew()
     {
         while (QLocalSocket* down = server_.nextPendingConnection()) {
-            auto* p = new Pair{down, new QLocalSocket(this), {}, {}, {}, -1, {}};
+            auto* p = new Pair{down, new QLocalSocket(this), {}, {}, {}, -1, -1, false, {}, {}};
             pairs_.append(p);
             connect(p->up, &QLocalSocket::connected, this, [p] {
                 p->up->write(p->held);
@@ -226,7 +234,15 @@ private:
                     closePair(p);
                     return;
                 }
-                p->dropOnId = id;
+                if (a == Arm::DropOthersDelayResponse) {
+                    const auto others = pairs_;
+                    for (Pair* o : others)
+                        if (o != p)
+                            closePair(o);
+                    p->delayId = id;
+                } else {
+                    p->dropOnId = id;
+                }
             }
             if (cmd == QStringLiteral("set_parameters") || cmd == QStringLiteral("load_preset")
                 || cmd == QStringLiteral("load_config")) {
@@ -254,6 +270,24 @@ private:
                 upstreamAnswered = true;   // the engine accepted and answered
                 closePair(p);              // ...but the GUI never sees it
                 return;
+            }
+            if (id == p->delayId) {
+                // Hold this response and every later one (the client
+                // expects them in request order), then release them.
+                p->delayId = -1;
+                p->delaying = true;
+                QTimer::singleShot(300, this, [this, p] {
+                    if (!pairs_.contains(p))
+                        return;
+                    p->delaying = false;
+                    p->down->write(p->delayed);
+                    p->delayed.clear();
+                    delayedDelivered = true;
+                });
+            }
+            if (p->delaying) {
+                p->delayed += line;
+                continue;
             }
             p->down->write(line);
         }
@@ -708,6 +742,52 @@ private slots:
         QVERIFY(waitConnected(e, 8000));
         QVERIFY(e.instanceId() != oldInstance);
         QCOMPARE(num(e, QStringLiteral("reverb.wet")), 0.0);   // the new engine's value
+    }
+
+    // 10c. One connection lost, the other still answers: a ticket poll that
+    // was in flight on the monitor connection when the control connection
+    // dropped must not turn the "unknown" outcome back into "pending" while
+    // the engine is not connected (found by the v1.0.0 regression under
+    // parallel load).
+    void ticketAnswerAfterControlLost()
+    {
+        const QString s = sock();
+        const QString px = sock();
+        auto sim = std::make_unique<Sim>(s);
+        QVERIFY(sim->start());
+        DropProxy proxy(px, s);
+        QVERIFY(proxy.listen());
+        EngineControl e(fast());
+        e.setSocketPath(px);
+        QVERIFY(waitConnected(e));
+        {
+            Other other(s);
+            QVERIFY(other.call(QStringLiteral("sim_suspend")).ok);
+        }
+        const QStringList abc{QStringLiteral("reverb.wet"), QStringLiteral("surround.width"),
+                              QStringLiteral("clarity.intensity")};
+        const double vals[3] = {0.3, 0.6, 0.9};
+        for (int i = 0; i < 3; ++i) {
+            e.setValue(abc[i], vals[i]);
+            QVERIFY(waitUi(e, abc[i], QStringLiteral("pending")));
+        }
+        proxy.stopAccepting();   // nothing reconnects during the check
+        QStringList afterLoss;   // every state change while not connected
+        connect(&e, &EngineControl::paramStateChanged, this, [&](const QString& id, const QString& st) {
+            if (!e.connected())
+                afterLoss << id + QLatin1Char('=') + st;
+        });
+        proxy.arm(DropProxy::Arm::DropOthersDelayResponse, QStringLiteral("get_ticket"));
+        QTRY_VERIFY_WITH_TIMEOUT(proxy.fired, 5000);
+        QTRY_VERIFY_WITH_TIMEOUT(!e.connected(), 3000);
+        for (const QString& id : abc)
+            QCOMPARE(ui(e, id), QStringLiteral("unknown"));
+        QTRY_VERIFY_WITH_TIMEOUT(proxy.delayedDelivered, 3000);
+        QTest::qWait(200);   // the late "pending" answer has been processed
+        QVERIFY(!e.connected());
+        for (const QString& id : abc)
+            QCOMPARE(ui(e, id), QStringLiteral("unknown"));
+        QVERIFY2(afterLoss.filter(QStringLiteral("=pending")).isEmpty(), qPrintable(afterLoss.join(u' ')));
     }
 
     // 10a. Ticket ids of a new process are never matched to old tickets.
