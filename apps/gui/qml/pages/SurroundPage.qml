@@ -62,6 +62,8 @@ ScrollView {
             stage: qsTr("Stage 3 of 5")
             title: root.title
             activeInPreset: root.s !== undefined && root.s.active
+            switchParam: "surround.enabled"
+            presetEnabled: root.s === undefined || root.s.enabled !== false
             summary: qsTr("Mid/Side processing: the mid (L+R) is never touched, so mono stays mono and L+R is preserved. Only existing stereo differences are widened and phase-dispersed.")
         }
 
@@ -79,15 +81,35 @@ ScrollView {
                 FlowBox { heading: "S = ½(L−R)"; detail: qsTr("side") }
                 Arrow {}
                 FlowBox {
+                    heading: qsTr("Delay")
+                    detail: root.s && root.s.delay_ms !== undefined
+                            ? (root.s.delay_ms > 0 ? qsTr("%1 ms").arg(Theme.fmt(root.s.delay_ms, 1)) : qsTr("none")) : "—"
+                    highlight: root.s !== undefined && root.s.delay_ms > 0
+                }
+                Arrow {}
+                FlowBox {
                     heading: qsTr("All-pass ×8")
                     detail: root.s ? (root.s.allpass_active ? qsTr("depth %1").arg(Theme.fmt(root.s.depth, 2)) : qsTr("skipped (depth 0)")) : "—"
                     highlight: root.s !== undefined && root.s.allpass_active
                 }
                 Arrow {}
                 FlowBox {
+                    heading: qsTr("Low-pass")
+                    detail: root.s && root.s.lp_cutoff_hz !== undefined
+                            ? (root.s.lp_cutoff_hz > 0 ? Theme.fmtHz(root.s.lp_cutoff_hz) : qsTr("off")) : "—"
+                    highlight: root.s !== undefined && root.s.lp_cutoff_hz > 0
+                }
+                Arrow {}
+                FlowBox {
                     heading: qsTr("× width")
-                    detail: root.s ? Theme.fmt(root.s.width, 2) : "—"
-                    highlight: root.s !== undefined && root.s.width !== 1
+                    detail: root.s ? Theme.fmt(root.s.width, 2) + (root.s.reverse ? qsTr(" · reversed") : "") : "—"
+                    highlight: root.s !== undefined && (root.s.width !== 1 || root.s.reverse === true)
+                }
+                Arrow {}
+                FlowBox {
+                    heading: qsTr("Mix")
+                    detail: root.s && root.s.mix !== undefined ? qsTr("%1 % wet").arg(Math.round(root.s.mix * 100)) : "—"
+                    highlight: root.s !== undefined && root.s.mix !== undefined && root.s.mix !== 1
                 }
                 Arrow {}
                 FlowBox { heading: "M ± S′"; detail: qsTr("L′, R′ output") }
@@ -144,6 +166,32 @@ ScrollView {
                     paramId: "surround.depth"
                     label: qsTr("Depth (phase dispersion, 0 = off)")
                     fallbackText: root.s ? Theme.fmt(root.s.depth, 2) : "—"
+                }
+                ParamControl {
+                    paramId: "surround.delay_ms"
+                    label: qsTr("Delay (processed side)")
+                    decimals: 1
+                    fallbackText: root.s && root.s.delay_ms !== undefined ? Theme.fmt(root.s.delay_ms, 1) + " ms" : "—"
+                }
+                ParamControl {
+                    paramId: "surround.reverse"
+                    label: qsTr("Reverse (swap left and right)")
+                    fallbackText: root.s && root.s.reverse !== undefined ? (root.s.reverse ? qsTr("on") : qsTr("off")) : "—"
+                }
+                ParamControl {
+                    paramId: "surround.mix"
+                    label: qsTr("Wet/dry mix (0 % = unprocessed)")
+                    displayScale: 100
+                    decimals: 0
+                    unitText: "%"
+                    fallbackText: root.s && root.s.mix !== undefined ? Math.round(root.s.mix * 100) + " %" : "—"
+                }
+                ParamControl {
+                    paramId: "surround.lp_cutoff_hz"
+                    label: qsTr("Low-pass cutoff (processed side)")
+                    onDefault: 8000
+                    fallbackText: root.s && root.s.lp_cutoff_hz !== undefined
+                                  ? (root.s.lp_cutoff_hz > 0 ? Theme.fmtHz(root.s.lp_cutoff_hz) : qsTr("off")) : "—"
                 }
             }
 

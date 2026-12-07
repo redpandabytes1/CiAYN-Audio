@@ -342,6 +342,11 @@ ScrollView {
                         required property var modelData
                         required property int index
                         readonly property var e: root.fx ? root.fx[modelData.key] : undefined
+                        // v1.1: the live switch (get_status.stages) or the preset's.
+                        readonly property var st: EngineControl.connected && EngineControl.status.stages !== undefined
+                                                  ? EngineControl.status.stages[modelData.key] : undefined
+                        readonly property bool switchedOff: st !== undefined ? st.enabled === false
+                                                            : e !== undefined && e.enabled === false
                         objectName: "effectCard_" + modelData.key
                         Layout.fillWidth: true
                         implicitHeight: effectCol.implicitHeight + 2 * Theme.s3
@@ -367,10 +372,11 @@ ScrollView {
                             }
                             StatusPill {
                                 text: effectCard.e === undefined ? qsTr("unknown")
+                                    : effectCard.switchedOff ? qsTr("switched off")
                                     : !root.running ? (effectCard.e.active ? qsTr("on at next start") : qsTr("off in preset"))
                                     : CiaynController.bypassed ? qsTr("bypassed")
                                     : effectCard.e.active ? qsTr("active") : qsTr("off in preset")
-                                kind: effectCard.e === undefined ? "off"
+                                kind: effectCard.e === undefined || effectCard.switchedOff ? "off"
                                     : root.running && CiaynController.bypassed ? "warn"
                                     : effectCard.e.active ? (root.running ? "ok" : "info") : "off"
                             }

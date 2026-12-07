@@ -684,3 +684,41 @@ through `CIAYN_GUI_TEST_UNITS` / `CIAYN_GUI_TEST_RUNTIME`. Changes:
   NOT RUN without one, never passed;
 - every script ends by checking the real session unchanged and no test
   unit left.
+
+## Effect controls (1.1)
+
+No new page, sidebar entry, card or plot. The layout and theme are
+unchanged.
+
+| Where | Addition |
+|---|---|
+| `EffectPageHeader` (all five pages) | A compact switch in the title row, bound to `<effect>.enabled`. It shows the engine's value, or the requested one while a change is in flight, with the usual marker. It is editable only with a live engine; without one it shows the preset's value. "Turning on…" / "Turning off…" come from `get_status.stages`. While the effect is off, the pill reads "Off (switched off)". |
+| Master Limiter | The ceiling is relabelled "Threshold limit (ceiling)". New controls: Output gain (before limiting) and Output pan (balance, shown L100 … centre … R100). While the limiter is off: a warning note in the Settings card and a "No peak limiting" pill. The gain and pan controls are marked *inactive* but stay editable, and the transfer plot shows the bypass line. |
+| Differential Surround | The "Stereo image" card gets Delay, Reverse (switch), Wet/dry mix (%) and Low-pass cutoff. The cutoff has an inline On switch; the slider is disabled while it is off. The signal-flow boxes list Delay, Low-pass and Mix. |
+| Stereo Reverb | Wet and dry are shown as %. Nothing else changes. |
+| Dashboard | An effect card shows "switched off", from the live switch or the preset. |
+
+The limiter warning text is exactly: "No peak limiting — output gain and pan
+are inactive while this effect is disabled."
+
+**Generic additions to `ParamControl`:**
+- boolean parameters render as a switch;
+- a parameter with `off_value` gets an inline On switch, and returns to its
+  last value, or `onDefault`, when switched on;
+- `displayScale` shows the value scaled (e.g. × 100 for %);
+- `inactive` dims the control and labels it.
+
+`ControlNote` accepts a specific `message`, and `warning` styling.
+
+**Tests.** `--self-test-controls`
+(`ciayn_gui_qml_controls_test`) now also:
+- toggles every boolean switch;
+- switches the LP cutoff on, then sets it;
+- types the % fields;
+- for each header switch, turns it off and on, and checks that the engine
+  state follows;
+- checks the exact limiter warning text and its visibility, and that gain
+  and pan are marked inactive.
+
+It covers 26 parameter controls and 5 effect switches. `qmllint` reports
+0 warnings.

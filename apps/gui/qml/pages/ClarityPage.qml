@@ -35,6 +35,8 @@ ScrollView {
             stage: qsTr("Stage 2 of 5")
             title: root.title
             activeInPreset: root.c !== undefined && root.c.active
+            switchParam: "clarity.enabled"
+            presetEnabled: root.c === undefined || root.c.enabled !== false
             summary: qsTr("Adaptive spectral clarity: presence and detail are lifted only when louder low-mid content masks them. It never attenuates any frequency.")
         }
 

@@ -46,6 +46,8 @@ ScrollView {
             stage: qsTr("Stage 1 of 5")
             title: root.title
             activeInPreset: root.eq !== undefined && root.eq.active
+            switchParam: "equalizer.enabled"
+            presetEnabled: root.eq === undefined || root.eq.enabled !== false
             // No bands: the FIR still runs, as a flat pure delay.
             inactiveText: qsTr("Flat in %1 (pure delay)")
             summary: qsTr("Linear-phase FIR equalizer: every frequency is delayed equally, so the tonal changes add no phase distortion.")

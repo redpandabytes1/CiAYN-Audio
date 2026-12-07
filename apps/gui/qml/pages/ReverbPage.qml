@@ -25,6 +25,8 @@ ScrollView {
             stage: qsTr("Stage 4 of 5")
             title: root.title
             activeInPreset: root.r !== undefined && root.r.active
+            switchParam: "reverb.enabled"
+            presetEnabled: root.r === undefined || root.r.enabled !== false
             summary: qsTr("Hybrid algorithmic reverb: pre-delay, early reflections and an 8-line feedback delay network. The dry path is not delayed.")
         }
 
@@ -127,13 +129,19 @@ ScrollView {
                 Layout.fillHeight: true
                 ParamControl {
                     paramId: "reverb.wet"
-                    label: qsTr("Wet (0 with dry 1 = exact bypass)")
-                    fallbackText: root.r ? Theme.fmt(root.r.wet, 2) : "—"
+                    label: qsTr("Wet (0 % with dry 100 % = exact bypass)")
+                    displayScale: 100
+                    decimals: 0
+                    unitText: "%"
+                    fallbackText: root.r ? Math.round(root.r.wet * 100) + " %" : "—"
                 }
                 ParamControl {
                     paramId: "reverb.dry"
                     label: qsTr("Dry")
-                    fallbackText: root.r ? Theme.fmt(root.r.dry, 2) : "—"
+                    displayScale: 100
+                    decimals: 0
+                    unitText: "%"
+                    fallbackText: root.r ? Math.round(root.r.dry * 100) + " %" : "—"
                 }
                 ParamControl {
                     paramId: "reverb.stereo_width"

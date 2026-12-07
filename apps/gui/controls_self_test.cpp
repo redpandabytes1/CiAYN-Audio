@@ -137,6 +137,13 @@ public:
         QMetaObject::invokeMethod(button, "clicked");
         pump(30);
     }
+    // A Switch toggled as by the user: checked flips, then toggled().
+    void toggle(QObject* sw)
+    {
+        sw->setProperty("checked", !sw->property("checked").toBool());
+        QMetaObject::invokeMethod(sw, "toggled");
+        pump(30);
+    }
 
     QString ui(const QString& id) { return engine_.param(id).value(QStringLiteral("ui")).toString(); }
     bool waitUi(const QString& id, const QString& state, int ms = 8000)
@@ -194,8 +201,11 @@ double probeValue(QObject* control, const QVariantMap& meta, double current)
     const double lo = meta.value(QStringLiteral("min")).toDouble();
     const double hi = meta.value(QStringLiteral("max")).toDouble();
     const int places = control->property("places").toInt();
+    // Displayed = value x displayScale (v1.1, e.g. %): the grid is in display units.
+    const double scale = control->property("displayScale").toDouble() > 0
+                             ? control->property("displayScale").toDouble() : 1.0;
     for (double t : {0.3, 0.6, 0.45}) {
-        const double k = std::pow(10.0, places);
+        const double k = std::pow(10.0, places) * scale;
         double v = std::round((lo + t * (hi - lo)) * k) / k;
         QVariant snapped;
         QMetaObject::invokeMethod(control, "snap", Q_RETURN_ARG(QVariant, snapped), Q_ARG(QVariant, v));
@@ -366,6 +376,39 @@ int runControlsSelfTest(QObject* root, CiaynController& controller, EngineContro
                 d.fail(QStringLiteral("%1: no engine metadata").arg(id));
                 continue;
             }
+            // v1.1 boolean parameter: its switch, toggled twice.
+            if (meta.value(QStringLiteral("type")).toString() == QStringLiteral("boolean")) {
+                QObject* sw = find(control, QStringLiteral("switch"));
+                bool ok = sw != nullptr && sw->property("visible").toBool() && sw->property("enabled").toBool();
+                for (int round = 0; ok && round < 2; ++round) {
+                    const bool want = !d.ctlGet(id).toBool();
+                    d.toggle(sw);
+                    ok = d.waitUi(id, QStringLiteral("applied"), 10000) && d.ctlGet(id).toBool() == want
+                         && sw->property("checked").toBool() == want;
+                }
+                if (!ok)
+                    d.fail(QStringLiteral("%1: switch missing, disabled or not applied (%2)").arg(id, d.ui(id)));
+                else
+                    d.log(QStringLiteral("%1: switch toggled on/off, applied (ciayn-ctl: %2)").arg(id).arg(d.ctlGet(id).toBool()));
+                covered << id;
+                continue;
+            }
+            // v1.1 parameter with an "off" value: switch it on first.
+            if (meta.contains(QStringLiteral("off_value")) && control->property("isOff").toBool()) {
+                QObject* sw = find(control, QStringLiteral("offSwitch"));
+                const double on = control->property("onDefault").toDouble();
+                if (sw == nullptr || !sw->property("enabled").toBool()) {
+                    d.fail(QStringLiteral("%1: On switch missing or disabled").arg(id));
+                    continue;
+                }
+                d.toggle(sw);
+                if (!d.waitUi(id, QStringLiteral("applied"), 10000) || d.ctlGet(id).toDouble() != on
+                    || control->property("isOff").toBool()) {
+                    d.fail(QStringLiteral("%1: switching on did not apply %2 (%3)").arg(id).arg(on).arg(d.ui(id)));
+                    continue;
+                }
+                d.log(QStringLiteral("%1: switched on (%2)").arg(id).arg(on));
+            }
             QObject* field = find(control, QStringLiteral("field"));
             // A previous control may have started a reconfiguration, which
             // disables every field until it completes: wait for it.
@@ -382,10 +425,12 @@ int runControlsSelfTest(QObject* root, CiaynController& controller, EngineContro
                        + QStringLiteral(" rev=%1").arg(engine.revision()));
                 continue;
             }
-            const double before = meta.value(QStringLiteral("engineValue")).toDouble();
+            const double before = engine.param(id).value(QStringLiteral("engineValue")).toDouble();
             const double v = probeValue(control, meta, before);
             const int places = control->property("places").toInt();
-            const QString text = QString::number(v, 'f', places);
+            const double scale = control->property("displayScale").toDouble() > 0
+                                     ? control->property("displayScale").toDouble() : 1.0;
+            const QString text = QString::number(v * scale, 'f', places);
             d.type(field, text);
             if (meta.value(QStringLiteral("reconfigure")).toBool()) {
                 if (!d.waitUi(id, QStringLiteral("staged"), 2000)) {
@@ -428,11 +473,68 @@ int runControlsSelfTest(QObject* root, CiaynController& controller, EngineContro
             }
             const QString marker = d.markerText(control);
             const double got = d.ctlGet(id).toDouble();
-            if (!marker.startsWith(QStringLiteral("Applied")) || std::fabs(got - v) > 1e-9)
+            if (!marker.startsWith(QStringLiteral("Applied")) || std::fabs(got - v) > 1e-9 * std::max(1.0, scale))
                 d.fail(QStringLiteral("%1: marker \"%2\", ciayn-ctl %3, expected %4").arg(id, marker).arg(got).arg(v));
             else
                 d.log(QStringLiteral("%1 = %2 applied (ciayn-ctl: %3; marker: %4)").arg(id, text).arg(got).arg(marker));
             covered << id;
+        }
+    }
+
+    // v1.1: the effect switch in each page header, off and on again; the
+    // engine's state follows; the limiter shows its exact warning while off.
+    int switches = 0;
+    {
+        const char* keys[] = {"equalizer", "clarity", "surround", "reverb", "limiter"};
+        const QString warning = QStringLiteral("No peak limiting — output gain and pan are inactive while this "
+                                               "effect is disabled.");
+        for (int i = 0; i < 5; ++i) {
+            const QString key = QString::fromLatin1(keys[i]);
+            const QString id = key + QStringLiteral(".enabled");
+            QObject* pg = d.page(i + 1);
+            QObject* sw = pg != nullptr ? find(pg, QStringLiteral("effectSwitch")) : nullptr;
+            if (sw == nullptr || !sw->property("visible").toBool() || !sw->property("enabled").toBool()) {
+                d.fail(QStringLiteral("%1: header switch missing or disabled").arg(key));
+                continue;
+            }
+            const auto stageState = [&] {
+                return engine.status().value(QStringLiteral("stages")).toMap().value(key).toMap()
+                    .value(QStringLiteral("state")).toString();
+            };
+            d.toggle(sw);
+            const bool off = d.waitUi(id, QStringLiteral("applied"), 10000) && d.ctlGet(id).toBool() == false
+                             && waitUntil([&] { return stageState() == QStringLiteral("off"); }, 8000)
+                             && !sw->property("checked").toBool();
+            bool noteOk = true;
+            if (key == QStringLiteral("limiter")) {
+                QObject* note = find(pg, QStringLiteral("limiterOffNote"));
+                QObject* pill = find(pg, QStringLiteral("offWarningPill"));
+                QObject* gain = find(pg, QStringLiteral("param:limiter.output_gain_db"));
+                noteOk = note != nullptr && note->property("visible").toBool()
+                         && note->property("text").toString() == warning && pill != nullptr
+                         && pill->property("visible").toBool() && gain != nullptr
+                         && gain->property("inactive").toBool();
+                d.log(QStringLiteral("limiter off: note \"%1\" visible=%2, warning pill visible=%3")
+                          .arg(note != nullptr ? note->property("text").toString() : QStringLiteral("(missing)"))
+                          .arg(note != nullptr && note->property("visible").toBool())
+                          .arg(pill != nullptr && pill->property("visible").toBool()));
+            }
+            d.toggle(sw);
+            const bool on = d.waitUi(id, QStringLiteral("applied"), 10000) && d.ctlGet(id).toBool() == true
+                            && waitUntil([&] { return stageState() == QStringLiteral("on"); }, 8000)
+                            && sw->property("checked").toBool();
+            bool hidden = true;
+            if (key == QStringLiteral("limiter")) {
+                QObject* note = find(pg, QStringLiteral("limiterOffNote"));
+                hidden = note != nullptr && !note->property("visible").toBool();
+            }
+            if (!off || !on || !noteOk || !hidden)
+                d.fail(QStringLiteral("%1 switch: off %2, on %3, limiter warning %4/%5 (state %6, ui %7)")
+                           .arg(key).arg(off).arg(on).arg(noteOk).arg(hidden).arg(stageState(), d.ui(id)));
+            else {
+                d.log(QStringLiteral("%1 switch: off then on, engine state followed (%2)").arg(key, stageState()));
+                ++switches;
+            }
         }
     }
 
@@ -543,9 +645,13 @@ int runControlsSelfTest(QObject* root, CiaynController& controller, EngineContro
             d.log(QStringLiteral("engine stopped: banner shown, controls disabled; marker: %1").arg(d.markerText(control)));
     }
 
-    d.log(QStringLiteral("controls covered: %1").arg(covered.size()));
-    if (covered.size() != 20)   // every parameter but equalizer.bands (above)
-        d.fail(QStringLiteral("expected 20 parameter controls, covered %1: %2").arg(covered.size()).arg(covered.join(QLatin1Char(' '))));
+    d.log(QStringLiteral("controls covered: %1, effect switches: %2").arg(covered.size()).arg(switches));
+    // Every parameter but equalizer.bands (above) and the five effect
+    // switches (in the page headers, above).
+    if (covered.size() != 26)
+        d.fail(QStringLiteral("expected 26 parameter controls, covered %1: %2").arg(covered.size()).arg(covered.join(QLatin1Char(' '))));
+    if (switches != 5)
+        d.fail(QStringLiteral("expected 5 effect switches, %1 passed").arg(switches));
     return finish(d, warnings);
 }
 
