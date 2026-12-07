@@ -50,6 +50,12 @@ void EffectChain::apply_live(const LiveUpdate& update) noexcept
     case LiveTarget::eq_switch:
         equalizer_.apply_live(update);
         break;
+    case LiveTarget::stage_enable: {
+        const double stage = update.v[0];
+        if (stage >= 0.0 && stage < static_cast<double>(effect_stage_count))
+            chain_.set_enabled_live(static_cast<std::size_t>(stage), update.v[1] != 0.0);
+        break;
+    }
     case LiveTarget::none:
         break;
     }

@@ -404,6 +404,63 @@ void restore_planning()
     }
 }
 
+// A backup made by CiAYN 1.0 (preset schema 1) recorded "ok" for its own
+// files; this version reads those bytes as "upgraded". The archive still
+// verifies. The same mismatch for a current-schema file is still refused.
+void older_schema_backup()
+{
+    Lib l;
+    make_mixed(l, false);
+    std::string text;
+    static_cast<void>(make_backup(l.store, text));
+    const VerifyResult base_v = verify_backup(text);
+    std::size_t i = 0;
+    while (i < base_v.backup.entries.size() && base_v.backup.entries[i].id != l.a.id)
+        ++i;
+    check(i < base_v.backup.entries.size(), "older schema: entry for Alpha found");
+    if (i >= base_v.backup.entries.size())
+        return;
+
+    // Turn Alpha into a schema-1 file: no v1.1 switches, schema_version 1.
+    json::Value doc;
+    json::ParseError e;
+    static_cast<void>(json::parse(base_v.backup.entries[i].content, doc, e));
+    json::Value params = json::Value::object();
+    for (const auto& [k, v] : doc.find("parameters")->members())
+        if (k.find(".enabled") == std::string::npos)
+            params.set(k, v);
+    doc.set("parameters", params);
+    doc.set("schema_version", 1);
+    const std::string old_bytes = doc.dump() + "\n";
+
+    const auto with_entry = [&](const std::string& bytes, const char* status) {
+        Backup b = base_v.backup;
+        b.entries[i].content = bytes;
+        b.entries[i].sha256 = sha256_hex(bytes);
+        b.entries[i].status = std::string(status) == "ok" ? Status::ok : Status::upgraded;
+        const std::string manifest = manifest_digest(b);
+        return tamper(text, [&](json::Value& d) {
+            json::Value& en = entry(d, i);
+            en.set("content", base64_encode(bytes));
+            en.set("bytes", static_cast<std::uint64_t>(bytes.size()));
+            en.set("sha256", sha256_hex(bytes));
+            en.set("status", status);
+            d.set("manifest_sha256", manifest);
+        });
+    };
+
+    const VerifyResult v = verify_backup(with_entry(old_bytes, "ok"));
+    check(v.ok, ("schema-1 file recorded ok (a 1.0 backup) verifies: " + v.error).c_str());
+    check(v.ok && v.backup.entries[i].status == Status::ok, "the recorded status is kept (manifest-covered)");
+
+    // Current schema recorded as "upgraded": still a mismatch, still refused.
+    const VerifyResult w = verify_backup(with_entry(base_v.backup.entries[i].content, "upgraded"));
+    check(!w.ok, ("current-schema file recorded upgraded -> refused: " + w.error).c_str());
+    // A schema-1 file recorded "invalid": refused.
+    const std::string bad = tamper(with_entry(old_bytes, "ok"), [&](json::Value& d) { entry(d, i).set("status", "invalid"); });
+    check(!verify_backup(bad).ok, "schema-1 file recorded invalid -> refused");
+}
+
 } // namespace
 
 int main()
@@ -414,6 +471,7 @@ int main()
     base = tmpl;
     contents();
     verification();
+    older_schema_backup();
     restore_planning();
     std::error_code ec;
     fs::remove_all(base, ec);

@@ -31,9 +31,17 @@ const char* to_string(Status s) noexcept
 
 std::span<const AddedParameter> added_parameters() noexcept
 {
-    // Schema 1 is the first schema: nothing was added after it yet. A
-    // parameter introduced later is listed here as {"effect.name", N}.
-    return {};
+    // A parameter introduced after schema 1 is listed here as
+    // {"effect.name", N}: a file of an older schema gets its default (chosen
+    // so the older preset sounds exactly as before) and loads as "upgraded".
+    static constexpr std::array<AddedParameter, 5> added{{
+        {"equalizer.enabled", 2},
+        {"clarity.enabled", 2},
+        {"surround.enabled", 2},
+        {"reverb.enabled", 2},
+        {"limiter.enabled", 2},
+    }};
+    return added;
 }
 
 namespace {

@@ -9,8 +9,9 @@
 // local check accepts may still be refused by the engine (for example the
 // cross-band combined EQ gain limit or the reverb memory limit), and that
 // error is shown as the engine reports it. Description texts are never
-// parsed: only type, min, max, step, parity, max_exclusive_rate_fraction,
-// max_bands and the band field ranges are used. Metadata this code does not
+// parsed: only type (number, integer, bands, boolean), min, max, step,
+// parity, max_exclusive_rate_fraction, off_value, max_bands and the band
+// field ranges are used. Metadata this code does not
 // understand disables the local check for that parameter (the engine
 // decides) instead of guessing.
 

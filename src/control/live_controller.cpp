@@ -685,6 +685,7 @@ std::vector<LiveUpdate> LiveController::live_updates(const ChainConfig& c,
     const std::uint32_t fs = bridge_.prepared_rate();
     bool limiter_ceiling = false, limiter_release = false, width = false, depth = false;
     bool boosts = false, detector = false, mix = false, decay = false;
+    std::array<bool, effect_stage_count> switches{};
     for (const auto& [id, value] : writes) {
         static_cast<void>(value);
         switch (id) {
@@ -703,6 +704,13 @@ std::vector<LiveUpdate> LiveController::live_updates(const ChainConfig& c,
         case ParamId::reverb_width:           mix = true; break;
         case ParamId::reverb_decay:
         case ParamId::reverb_damping:         decay = true; break;
+        case ParamId::eq_enabled:
+        case ParamId::clarity_enabled:
+        case ParamId::surround_enabled:
+        case ParamId::reverb_enabled:
+        case ParamId::limiter_enabled:
+            switches[static_cast<std::size_t>(*enabled_stage(id))] = true;
+            break;
         default:                              break;   // reconfigure-class no-ops, EQ
         }
     }
@@ -754,6 +762,14 @@ std::vector<LiveUpdate> LiveController::live_updates(const ChainConfig& c,
             u.v[i] = g[i];
             u.v[g.size() + i] = a[i];
         }
+    }
+    // Switches last: an effect switched on starts from the values above.
+    for (std::size_t i = 0; i < switches.size(); ++i) {
+        if (!switches[i])
+            continue;
+        LiveUpdate& u = add(LiveTarget::stage_enable);
+        u.v[0] = static_cast<double>(i);
+        u.v[1] = c.enabled[i] ? 1.0 : 0.0;
     }
     return out;
 }

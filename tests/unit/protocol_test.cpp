@@ -153,7 +153,7 @@ void commands()
               && res->find("counters")->find("processed") != nullptr,
           "get_status: state, latency, counters");
     json::Value p = r.call(R"({"v":1,"cmd":"get_parameters"})");
-    check(is_ok(p) && p.find("result")->find("parameters")->items().size() == 21, "get_parameters: 21 entries");
+    check(is_ok(p) && p.find("result")->find("parameters")->items().size() == 26, "get_parameters: 26 entries");
 
     // set_parameters forms.
     auto set = [&](const std::string& changes, const char* extra = "") {
@@ -710,9 +710,87 @@ void fuzz()
 
 } // namespace
 
+// v1.1: effect switches through the protocol (live, ticketed, reported in
+// get_status "stages"; booleans only; latency unchanged).
+void effect_switches()
+{
+    Rig r;
+    const json::Value all = r.call(R"({"v":1,"cmd":"get_parameters"})");
+    const json::Value* params = all.find("result")->find("parameters");
+    bool meta = params != nullptr;
+    int switches = 0;
+    for (const json::Value& o : params != nullptr ? params->items() : std::vector<json::Value>{}) {
+        const std::string id = o.find("id")->as_string();
+        if (id.size() > 8 && id.substr(id.size() - 8) == ".enabled") {
+            ++switches;
+            meta = meta && o.find("type")->as_string() == "boolean" && o.find("default")->is_bool()
+                   && o.find("default")->as_bool() && o.find("value")->as_bool() && o.find("min") == nullptr
+                   && o.find("class")->as_string() == "live_ramped" && o.find("ramp_ms")->as_number() == 20.0;
+        }
+    }
+    check(meta && switches == 5, "get_parameters: five *.enabled switches, boolean, default true, live_ramped 20 ms");
+
+    // Separate left/right outputs: the chain refuses aliased channels.
+    std::vector<float> in(256, 0.1F), out_l(256), out_r(256);
+    auto audio = [&] {
+        static_cast<void>(r.bridge.process(PortBuffer{in.data(), 256}, PortBuffer{in.data(), 256},
+                                           PortBuffer{out_l.data(), 256}, PortBuffer{out_r.data(), 256}, 256, 1,
+                                           48000));
+    };
+    auto stage = [&](const char* key) {
+        const json::Value s = r.call(R"({"v":1,"cmd":"get_status"})");
+        const json::Value* st = s.find("result")->find("stages");
+        const json::Value* e = st != nullptr ? st->find(key) : nullptr;
+        if (e == nullptr)
+            return std::string("missing");
+        return std::string(e->find("enabled")->as_bool() ? "1:" : "0:") + e->find("state")->as_string();
+    };
+    check(stage("equalizer") == "1:on" && stage("clarity") == "1:on" && stage("surround") == "1:on"
+              && stage("reverb") == "1:on" && stage("limiter") == "1:on",
+          "get_status: stages {equalizer, clarity, surround, reverb, limiter} all on");
+
+    static_cast<void>(r.call(R"({"v":1,"cmd":"set_parameters","changes":[{"param":"limiter.enabled","value":false}]})"));
+    for (int i = 0; i < 12; ++i) {   // 12 x 256 frames > the 20 ms crossfade
+        audio();
+        r.ctl.tick();
+    }
+    const json::Value t = r.call(R"({"v":1,"cmd":"get_ticket","ticket":1})");
+    const json::Value status = r.call(R"({"v":1,"cmd":"get_status"})");
+    check(state_of(t) == "applied" && stage("limiter") == "0:off"
+              && status.find("result")->find("latency_samples")->as_number() == 751
+              && status.find("result")->find("preset_modified")->as_bool(),
+          "set limiter.enabled=false: applied live, state off, latency still 751, preset modified");
+    static_cast<void>(r.call(R"({"v":1,"cmd":"set_parameters","changes":[{"param":"limiter.enabled","value":true}]})"));
+    audio();
+    r.ctl.tick();
+    const std::string turning = stage("limiter");
+    for (int i = 0; i < 12; ++i) {
+        audio();
+        r.ctl.tick();
+    }
+    check(turning == "1:turning_on" && stage("limiter") == "1:on",
+          "set limiter.enabled=true: turning_on (re-arm, warm-up, crossfade), then on");
+
+    const json::Value num = r.call(R"({"v":1,"cmd":"set_parameters","changes":[{"param":"reverb.enabled","value":0}]})");
+    const json::Value str = r.call(R"({"v":1,"cmd":"set_parameters","changes":[{"param":"reverb.enabled","value":"off"}]})");
+    check(code(num) == "invalid_value" && code(str) == "invalid_value" && stage("reverb") == "1:on",
+          "a switch given as a number or a string: invalid_value, nothing changed");
+
+    // Several switches in one request: all or nothing, one ticket.
+    static_cast<void>(r.call(
+        R"({"v":1,"cmd":"set_parameters","changes":[{"param":"clarity.enabled","value":false},{"param":"surround.enabled","value":false}]})"));
+    for (int i = 0; i < 12; ++i) {
+        audio();
+        r.ctl.tick();
+    }
+    check(stage("clarity") == "0:off" && stage("surround") == "0:off",
+          "two switches in one request: both applied");
+}
+
 int main()
 {
     commands();
+    effect_switches();
     readiness_status();
     deferred();
     identity();

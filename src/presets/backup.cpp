@@ -298,7 +298,15 @@ VerifyResult verify_backup(std::string_view text, const Progress& progress)
         be.content = std::move(*decoded);
         Preset p;
         const ParseResult r = parse_preset(be.content, be.id, p);
-        if (r.status != be.status)
+        // A backup made by an older CiAYN recorded "ok" for a file of its own
+        // (older) preset schema; this version reads the same bytes as
+        // "upgraded". That is the only accepted difference; the recorded
+        // status is kept (it is covered by the manifest checksum).
+        const json::Value* cs = p.raw.is_object() ? p.raw.find("schema_version") : nullptr;
+        const bool older_schema_ok = be.status == Status::ok && r.status == Status::upgraded
+                                     && cs != nullptr && cs->is_number() && cs->as_number() >= 1
+                                     && cs->as_number() < schema_version;
+        if (!older_schema_ok && r.status != be.status)
             return bad(where + " (" + be.id + "): recorded status " + to_string(be.status) + " but the content is "
                        + to_string(r.status));
         if (const json::Value* nm = e.find("name"); nm != nullptr && !nm->is_null()) {

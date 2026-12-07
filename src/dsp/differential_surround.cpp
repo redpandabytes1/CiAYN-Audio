@@ -143,6 +143,38 @@ void DifferentialSurround::apply_live(const LiveUpdate& update) noexcept
     }
 }
 
+void DifferentialSurround::rearm_rt() noexcept
+{
+    state_.fill(0.0);
+}
+
+std::uint32_t DifferentialSurround::warmup_frames() const noexcept
+{
+    if (!allpass_active_ || !is_prepared())
+        return 0;
+    double pole = 0.0;
+    for (const double c : coefficients_)
+        pole = std::max(pole, std::fabs(c));
+    const double cap = 0.1 * static_cast<double>(prepared_sample_rate());
+    if (pole <= 0.0)
+        return 1;
+    const double frames = pole < 1.0 ? std::ceil(std::log(1e-5) / std::log(pole)) : cap;
+    return static_cast<std::uint32_t>(std::clamp(frames, 1.0, cap));
+}
+
+void DifferentialSurround::settle_rt() noexcept
+{
+    if (!width_ramp_.active() && depth_remaining_ == 0)
+        return;
+    width_ramp_.set(width_ramp_.target());
+    width_ = width_ramp_.value();
+    if (depth_remaining_ != 0) {
+        coefficients_ = coef_target_;
+        depth_remaining_ = 0;
+    }
+    finish_ramps();
+}
+
 void DifferentialSurround::finish_ramps() noexcept
 {
     if (depth_remaining_ == 0 && allpass_active_ && depth_target_ == 0.0) {

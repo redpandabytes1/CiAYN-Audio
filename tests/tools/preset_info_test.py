@@ -102,6 +102,21 @@ def main():
     check(rcs == [2, 2, 2, 2] and rc44 == 2 and "damping" in err,
           "--values: out-of-range, even taps, unknown parameter, wrong type, damping >= 0.45 fs: exit 2")
 
+    # v1.1 effect switches: every effect reports "enabled"; a switched-off
+    # effect is inactive whatever its settings; latency is unchanged.
+    rc, d, _ = info(tool, "--preset", "demo")
+    check(rc == 0 and all(d["effects"][k]["enabled"] is True and d["effects"][k]["active"]
+                          for k in ("clarity", "surround", "reverb", "limiter")),
+          "demo: every effect enabled and active")
+    off = {f"{k}.enabled": False for k in ("equalizer", "clarity", "surround", "reverb", "limiter")}
+    rc, v, _ = info(tool, "--preset", "demo", "--values", json.dumps(off))
+    e = v["effects"] if v else {}
+    check(rc == 0 and all(e[k]["enabled"] is False and e[k]["active"] is False for k in e)
+          and e["surround"]["width"] == 1.3 and e["limiter"]["ceiling_db"] == -1 and v["latency_samples"] == 751,
+          "all switched off: inactive, settings kept, latency still 751 samples")
+    rc, _, _ = info(tool, "--values", json.dumps({"reverb.enabled": 1}))
+    check(rc == 2, "--values: a switch given as a number: exit 2 (booleans only)")
+
     if FAILURES:
         print(f"\n{len(FAILURES)} preset-info test(s) failed.")
         return 1

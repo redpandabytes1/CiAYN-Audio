@@ -137,6 +137,14 @@ public:
     [[nodiscard]]
     double release_coefficient() const noexcept { return alpha_; }
 
+    // Stage switch hooks (audio thread, see AudioProcessorChain).
+    // rearm_rt(): forgets the detector window and the gain (the delay line
+    // is flushed by the warm-up of warmup_frames() = lookahead frames).
+    // settle_rt(): while switched off, completes a ceiling ramp.
+    void rearm_rt() noexcept;
+    void settle_rt() noexcept;
+    [[nodiscard]] std::uint32_t warmup_frames() const noexcept { return lookahead_; }
+
 private:
     bool on_prepare(std::uint32_t sample_rate,
                     std::uint32_t max_frames) override;

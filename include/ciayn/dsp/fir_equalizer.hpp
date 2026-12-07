@@ -151,6 +151,16 @@ public:
     [[nodiscard]] std::uint32_t active_generation() const noexcept;
     [[nodiscard]] bool crossfading() const noexcept { return fading_ >= 0; }
 
+    // Stage switch hooks (audio thread, see AudioProcessorChain).
+    // settle_rt(): while switched off, finishes a coefficient crossfade at
+    // once so the slot pipeline never stalls. warmup_frames(): frames after
+    // which the history holds only new input (taps - 1).
+    void settle_rt() noexcept;
+    [[nodiscard]] std::uint32_t warmup_frames() const noexcept
+    {
+        return taps_ > 0 ? taps_ - 1U : 0U;
+    }
+
 private:
     struct Channel {
         std::vector<float> history;

@@ -228,6 +228,16 @@ public:
         return tap_gains_;
     }
 
+    // Stage switch hooks (audio thread, see AudioProcessorChain).
+    // rearm_rt(): the tail frozen while switched off is never played: with
+    // a wet signal, the wet path is muted and re-armed through the bounded
+    // chunked clear (clear_chunk_floats per block), then faded in; the
+    // input feeding the emptied reverb is faded in over the same 20 ms, so
+    // every reflection starts smoothly (no onset clicks).
+    // settle_rt(): while switched off, completes the mix and decay ramps.
+    void rearm_rt() noexcept;
+    void settle_rt() noexcept;
+
 private:
     bool on_prepare(std::uint32_t sample_rate,
                     std::uint32_t max_frames) override;
@@ -276,6 +286,8 @@ private:
     ParamRamp width_ramp_;
     std::uint32_t mix_ramp_frames_{1};
     bool clearing_{false};
+    bool feed_fade_pending_{false};   // stage re-arm: fade the input in after the clear
+    ParamRamp feed_ramp_;             // input gain into the reverb (1 except after a re-arm)
     double pending_wet_{0.0};
     std::size_t clear_pos_{0};
     std::uint32_t decay_ramp_frames_{1};

@@ -107,6 +107,30 @@ public:
     [[nodiscard]]
     bool is_bypassed(EffectStage stage) const noexcept { return chain_.is_bypassed(index(stage)); }
 
+    // v1.1 effect switches (see AudioProcessorChain): set_enabled() is
+    // immediate, while stopped; configure_enabled() only records the state
+    // the next prepare() starts from (safe while running). Live changes use
+    // LiveTarget::stage_enable.
+    bool set_enabled(EffectStage stage, bool enabled) noexcept
+    {
+        return chain_.set_enabled(index(stage), enabled);
+    }
+
+    bool configure_enabled(EffectStage stage, bool enabled) noexcept
+    {
+        return chain_.configure_enabled(index(stage), enabled);
+    }
+
+    [[nodiscard]]
+    bool is_enabled(EffectStage stage) const noexcept { return chain_.is_enabled(index(stage)); }
+
+    // Any thread: the state published by the audio thread.
+    [[nodiscard]]
+    StageState stage_state(EffectStage stage) const noexcept
+    {
+        return chain_.published_state(index(stage));
+    }
+
     void set_global_bypass(bool bypassed) noexcept { chain_.set_global_bypass(bypassed); }
 
     [[nodiscard]]

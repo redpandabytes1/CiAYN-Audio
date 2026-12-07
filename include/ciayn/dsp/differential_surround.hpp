@@ -147,6 +147,16 @@ public:
         return break_hz_;
     }
 
+    // Stage switch hooks (audio thread, see AudioProcessorChain).
+    // rearm_rt(): clears the all-pass state.
+    // settle_rt(): while switched off, completes the width and depth ramps.
+    // warmup_frames(): frames until the start-up transient of the re-armed
+    // all-pass network has decayed below 1e-5 (its slowest pole), at most
+    // 100 ms; 0 without the all-pass.
+    void rearm_rt() noexcept;
+    void settle_rt() noexcept;
+    [[nodiscard]] std::uint32_t warmup_frames() const noexcept;
+
 private:
     bool on_prepare(std::uint32_t sample_rate,
                     std::uint32_t max_frames) override;

@@ -449,6 +449,10 @@ if(BUILD_TESTING)
         tests/unit/effect_chain_test.cpp
     )
 
+    # v1.1 effect switches (live stage ON/OFF).
+    ciayn_add_unit_test(ciayn_stage_switch_test tests/unit/stage_switch_test.cpp)
+    target_link_libraries(ciayn_stage_switch_test PRIVATE ciayn_backend)
+
     ciayn_add_unit_test(ciayn_stereo_bridge_test
         tests/unit/stereo_bridge_test.cpp
     )
@@ -582,6 +586,18 @@ if(BUILD_TESTING)
                 ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/ciayn_presets_test.py
                 $<TARGET_FILE:ciayn-presets>
                 $<TARGET_FILE:ciayn-control-sim>
+        )
+
+        # v1.1 against real CiAYN 1.0.0 preset files (tests/fixtures/v1.0);
+        # with CIAYN_V100_PRESETS_TOOL (a ciayn-presets 1.0.0 binary) also
+        # the rollback case: 1.0.0 against a schema-2 library.
+        set(CIAYN_V100_PRESETS_TOOL "" CACHE FILEPATH "ciayn-presets 1.0.0, for the rollback compatibility test")
+        add_test(
+            NAME ciayn_v10_compat_test
+            COMMAND Python3::Interpreter -I
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/v10_compat_test.py
+                $<TARGET_FILE:ciayn-presets>
+                "${CIAYN_V100_PRESETS_TOOL}"
         )
 
         # Protocol v1 + ciayn-ctl against the control simulator (no PipeWire).

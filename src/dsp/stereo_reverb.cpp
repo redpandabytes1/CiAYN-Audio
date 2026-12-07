@@ -270,6 +270,8 @@ bool StereoReverb::on_prepare(std::uint32_t sample_rate,
     decay_ramp_frames_ = ramp_frames(reverb_decay_ramp_ms, sample_rate);
     decay_remaining_ = 0;
     clearing_ = false;
+    feed_fade_pending_ = false;
+    feed_ramp_.set(1.0);
     pending_wet_ = 0.0;
     clear_pos_ = 0;
 
@@ -284,7 +286,7 @@ void StereoReverb::do_process(const AudioBlock& block) noexcept
         return;
 
     if (clearing_ || wet_ramp_.active() || dry_ramp_.active() || width_ramp_.active()
-        || decay_remaining_ != 0) {
+        || decay_remaining_ != 0 || feed_ramp_.active()) {
         process_live(block);
         return;
     }
@@ -343,6 +345,48 @@ void StereoReverb::apply_live(const LiveUpdate& update) noexcept
     }
 }
 
+void StereoReverb::rearm_rt() noexcept
+{
+    if (clearing_)
+        return;   // already re-arming; pending_wet_ is the target
+    const double wet = wet_ramp_.target();
+    if (dry_only_ || wet == 0.0) {
+        // No tail is played: nothing to clear (a later wet request clears).
+        return;
+    }
+    dry_only_ = true;
+    wet_ramp_.set(0.0);
+    wet_ = 0.0;
+    pending_wet_ = wet;
+    clearing_ = true;
+    clear_pos_ = 0;
+    feed_fade_pending_ = true;
+    bypass_ = false;
+}
+
+void StereoReverb::settle_rt() noexcept
+{
+    if (wet_ramp_.active()) {
+        wet_ramp_.set(wet_ramp_.target());
+        wet_ = wet_ramp_.value();
+    }
+    if (dry_ramp_.active()) {
+        dry_ramp_.set(dry_ramp_.target());
+        dry_ = dry_ramp_.value();
+    }
+    if (width_ramp_.active()) {
+        width_ramp_.set(width_ramp_.target());
+        width_ = width_ramp_.value();
+    }
+    if (decay_remaining_ != 0) {
+        set_decay_coefficients(1.0);
+        decay_remaining_ = 0;
+    }
+    if (feed_ramp_.active())
+        feed_ramp_.set(1.0);
+    update_modes();
+}
+
 void StereoReverb::set_decay_coefficients(double t) noexcept
 {
     for (std::size_t i = 0; i < N; ++i) {
@@ -385,7 +429,12 @@ void StereoReverb::clear_step() noexcept
             wet_ramp_.set(0.0);
             wet_ = 0.0;
             wet_ramp_.start(pending_wet_, mix_ramp_frames_);
+            if (feed_fade_pending_) {
+                feed_ramp_.set(0.0);
+                feed_ramp_.start(1.0, mix_ramp_frames_);
+            }
         }
+        feed_fade_pending_ = false;
     }
 }
 
@@ -489,18 +538,20 @@ void StereoReverb::process_frames(float* left, float* right, std::uint32_t n) no
     std::uint32_t pos = input_pos_;
 
     for (std::uint32_t frame = 0; frame < n; ++frame) {
+        double feed = 1.0;
         if constexpr (Ramped) {
             wet = wet_ramp_.next();
             dry = dry_ramp_.next();
             width = width_ramp_.next();
+            feed = feed_ramp_.next();   // 1 except right after a stage re-arm
         }
 
         const double x_left = sanitise(left[frame]);
         const double x_right = sanitise(right[frame]);
 
         // Pre-delay / early-reflection ring.
-        ring_left[pos] = static_cast<float>(x_left);
-        ring_right[pos] = static_cast<float>(x_right);
+        ring_left[pos] = static_cast<float>(x_left * feed);
+        ring_right[pos] = static_cast<float>(x_right * feed);
 
         const double u_left = ring_at(ring_left, pos, pre_delay);
         const double u_right = ring_at(ring_right, pos, pre_delay);

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
-// User preset file format, schema v1 (M17). Pure functions: no file I/O.
+// User preset file format, schema v2 (M17; v2 adds the effect switches in 1.1). Pure functions: no file I/O.
 //
 // {
 //   "format": "ciayn-preset", "schema_version": 1,
@@ -31,7 +31,9 @@
 
 namespace ciayn::presets {
 
-inline constexpr int schema_version = 1;
+// Schema 2 (v1.1): adds the effect switches (and, from Batch 2, the
+// limiter output and surround extensions); see added_parameters().
+inline constexpr int schema_version = 2;
 inline constexpr std::size_t max_file_bytes = 64 * 1024;
 inline constexpr std::size_t max_name_chars = 64;
 inline constexpr std::size_t max_description_bytes = 512;
@@ -84,7 +86,7 @@ struct ParseResult {
 ParseResult parse_preset(std::string_view text, std::string_view expected_id, Preset& out,
                          std::span<const AddedParameter> added = added_parameters());
 
-// Serialises `p` in schema v1 on top of p.raw (unknown members kept, known
+// Serialises `p` in the current schema on top of p.raw (unknown members kept, known
 // members replaced in place or appended in canonical order). Ends with "\n".
 [[nodiscard]] std::string serialize(const Preset& p);
 

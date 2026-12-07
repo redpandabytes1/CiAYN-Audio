@@ -235,6 +235,14 @@ void FirEqualizer::apply_live(const LiveUpdate& update) noexcept
     active_pub_.store(s, rel);
 }
 
+void FirEqualizer::settle_rt() noexcept
+{
+    if (fading_ >= 0) {
+        slots_[static_cast<std::size_t>(fading_)].state.store(SlotState::retired, rel);
+        fading_ = -1;
+    }
+}
+
 void FirEqualizer::do_process(const AudioBlock& block) noexcept
 {
     // Preconditions are guaranteed by the caller (see AudioProcessor).

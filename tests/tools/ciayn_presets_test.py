@@ -278,7 +278,7 @@ def transfer_tests(cli, work, demo_params):
     rc, o, _ = cli.run("import", os.path.join(out, "bad.json"))
     check(rc == 2 and o["error"]["code"] == "corrupted", "import of a corrupt file: exit 2")
     doc = json.load(open(exp))
-    doc["schema_version"] = 2
+    doc["schema_version"] = doc["schema_version"] + 1   # one above this version's schema (v1.1: 3)
     json.dump(doc, open(os.path.join(out, "future.json"), "w"))
     rc, o, _ = cli.run("import", os.path.join(out, "future.json"))
     check(rc == 2 and o["error"]["code"] == "incompatible", "import of a newer-schema file: exit 2, incompatible")

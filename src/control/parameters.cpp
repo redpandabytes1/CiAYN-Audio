@@ -25,6 +25,7 @@ const char* to_string(ParamType t) noexcept
     case ParamType::number:  return "number";
     case ParamType::integer: return "integer";
     case ParamType::bands:   return "bands";
+    case ParamType::boolean: return "boolean";
     }
     return "unknown";
 }
@@ -99,6 +100,19 @@ constexpr std::array<ParamInfo, param_count> table{{
      "lookahead = added latency"},
     {ParamId::limiter_release, "limiter.release_ms", ParamType::number, "ms", LC::min_release_ms,
      LC::max_release_ms, ParamClass::live, 0, "", "release time constant"},
+    // v1.1 effect switches: off = the effect is skipped and replaced by a
+    // delay of its latency (constant chain latency); click-free 20 ms
+    // crossfade, re-armed on.
+    {ParamId::eq_enabled, "equalizer.enabled", ParamType::boolean, "", 0, 1, ParamClass::live_ramped,
+     stage_switch_ramp_ms, "", "effect on/off (off: skipped, latency kept)"},
+    {ParamId::clarity_enabled, "clarity.enabled", ParamType::boolean, "", 0, 1, ParamClass::live_ramped,
+     stage_switch_ramp_ms, "", "effect on/off (off: skipped)"},
+    {ParamId::surround_enabled, "surround.enabled", ParamType::boolean, "", 0, 1, ParamClass::live_ramped,
+     stage_switch_ramp_ms, "", "effect on/off (off: skipped)"},
+    {ParamId::reverb_enabled, "reverb.enabled", ParamType::boolean, "", 0, 1, ParamClass::live_ramped,
+     stage_switch_ramp_ms, "", "effect on/off (off: skipped; no stale tail when switched on)"},
+    {ParamId::limiter_enabled, "limiter.enabled", ParamType::boolean, "", 0, 1, ParamClass::live_ramped,
+     stage_switch_ramp_ms, "", "effect on/off (off: no peak limiting; latency kept)"},
 }};
 
 bool finite_in(double v, double lo, double hi) noexcept
@@ -148,11 +162,40 @@ std::string credit_name(CreditKey key)
     return info(id).name;
 }
 
+const char* stage_key(EffectStage stage) noexcept
+{
+    static constexpr std::array<const char*, effect_stage_count> keys{
+        "equalizer", "clarity", "surround", "reverb", "limiter"};
+    const auto i = static_cast<std::size_t>(stage);
+    return i < keys.size() ? keys[i] : "unknown";
+}
+
+ParamId enabled_param(EffectStage stage) noexcept
+{
+    return static_cast<ParamId>(static_cast<std::size_t>(ParamId::eq_enabled)
+                                + static_cast<std::size_t>(stage));
+}
+
+std::optional<EffectStage> enabled_stage(ParamId id) noexcept
+{
+    const auto i = static_cast<std::size_t>(id);
+    const auto first = static_cast<std::size_t>(ParamId::eq_enabled);
+    if (i < first || i >= first + effect_stage_count)
+        return std::nullopt;
+    return static_cast<EffectStage>(i - first);
+}
+
 ChainConfig ChainConfig::from(const EffectChain& chain)
 {
-    return ChainConfig{chain.equalizer().config(), chain.clarity().config(),
-                       chain.surround().config(), chain.reverb().config(),
-                       chain.limiter().config()};
+    ChainConfig c;
+    c.equalizer = chain.equalizer().config();
+    c.clarity = chain.clarity().config();
+    c.surround = chain.surround().config();
+    c.reverb = chain.reverb().config();
+    c.limiter = chain.limiter().config();
+    for (std::size_t i = 0; i < effect_stage_count; ++i)
+        c.enabled[i] = chain.is_enabled(static_cast<EffectStage>(i));
+    return c;
 }
 
 const char* ChainConfig::store(EffectChain& chain) const
@@ -167,6 +210,8 @@ const char* ChainConfig::store(EffectChain& chain) const
         return "reverb";
     if (chain.limiter().set_config(limiter) != LimiterError::none)
         return "limiter";
+    for (std::size_t i = 0; i < effect_stage_count; ++i)
+        static_cast<void>(chain.configure_enabled(static_cast<EffectStage>(i), enabled[i]));
     return nullptr;
 }
 
@@ -195,6 +240,13 @@ ParamValue get_value(const ChainConfig& c, ParamId id)
     case ParamId::limiter_ceiling:        v.number = c.limiter.ceiling_db; break;
     case ParamId::limiter_lookahead:      v.number = c.limiter.lookahead_ms; break;
     case ParamId::limiter_release:        v.number = c.limiter.release_ms; break;
+    case ParamId::eq_enabled:
+    case ParamId::clarity_enabled:
+    case ParamId::surround_enabled:
+    case ParamId::reverb_enabled:
+    case ParamId::limiter_enabled:
+        v.number = c.enabled[static_cast<std::size_t>(*enabled_stage(id))] ? 1.0 : 0.0;
+        break;
     case ParamId::count:                  break;
     }
     return v;
@@ -225,6 +277,13 @@ void set_value(ChainConfig& c, ParamId id, const ParamValue& v)
     case ParamId::limiter_ceiling:        c.limiter.ceiling_db = x; break;
     case ParamId::limiter_lookahead:      c.limiter.lookahead_ms = x; break;
     case ParamId::limiter_release:        c.limiter.release_ms = x; break;
+    case ParamId::eq_enabled:
+    case ParamId::clarity_enabled:
+    case ParamId::surround_enabled:
+    case ParamId::reverb_enabled:
+    case ParamId::limiter_enabled:
+        c.enabled[static_cast<std::size_t>(*enabled_stage(id))] = x != 0.0;
+        break;
     case ParamId::count:                  break;
     }
 }
@@ -256,8 +315,16 @@ std::string check_value(ParamId id, const ParamValue& v)
         }
         return {};
     }
+    if (p.type == ParamType::boolean) {
+        if (v.number != 0.0 && v.number != 1.0)
+            return std::string(p.name) + " must be true or false";
+        return {};
+    }
+    if (p.has_off_value && v.number == p.off_value)
+        return {};   // the "off" value, outside the range by design
     if (!finite_in(v.number, p.min, p.max))
-        return std::string(p.name) + " must be in [" + num(p.min) + ", " + num(p.max) + "]";
+        return std::string(p.name) + " must be in [" + num(p.min) + ", " + num(p.max) + "]"
+            + (p.has_off_value ? " or " + num(p.off_value) + " (off)" : std::string());
     // Only the structured constraints of the registry (also published to
     // clients by get_parameters): type, step, parity.
     if (p.type == ParamType::integer && v.number != std::floor(v.number))

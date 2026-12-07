@@ -33,6 +33,9 @@ enum class LiveTarget : std::uint16_t {
                               // (interpolated over 100 ms)
     // FirEqualizer
     eq_switch,                // v[0] = slot index, v[1] = slot generation (20 ms crossfade)
+    // AudioProcessorChain (v1.1)
+    stage_enable,             // v[0] = stage index (EffectStage), v[1] = 1 on / 0 off
+                              // (re-arm, warm-up, 20 ms crossfade)
 };
 
 struct LiveUpdate {

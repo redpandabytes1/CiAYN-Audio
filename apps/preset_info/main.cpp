@@ -43,6 +43,7 @@ namespace {
 
 using ciayn::backend::Preset;
 using ciayn::dsp::EffectChain;
+using ciayn::dsp::EffectStage;
 
 constexpr std::uint32_t kMaxFrames = 1024;
 constexpr int kResponsePoints = 160;
@@ -180,6 +181,18 @@ std::string limiter_json(const EffectChain& chain)
            + ", \"latency_samples\": " + std::to_string(l.latency_samples()) + "}";
 }
 
+// v1.1: adds the effect switch ("enabled"); a switched-off effect is
+// reported inactive, whatever its settings.
+std::string with_switch(const EffectChain& chain, ciayn::dsp::EffectStage stage, std::string json)
+{
+    const bool enabled = chain.is_enabled(stage);
+    const std::string on = "{\"active\": true";
+    if (!enabled && json.compare(0, on.size(), on) == 0)
+        json.replace(0, on.size(), "{\"active\": false");
+    json.insert(1, std::string("\"enabled\": ") + (enabled ? "true" : "false") + ", ");
+    return json;
+}
+
 int usage(const char* argv0)
 {
     std::fprintf(stderr, "Usage: %s [--preset neutral|demo] [--rate HZ] [--values JSON] | --version\n", argv0);
@@ -258,8 +271,11 @@ int main(int argc, char** argv)
                 "\"surround\": %s, \"reverb\": %s, \"limiter\": %s}}\n",
                 ciayn::backend::to_string(preset), values != nullptr ? "\"values_applied\": true, " : "",
                 sample_rate, latency,
-                num(1000.0 * latency / r).c_str(), equalizer_json(chain, r).c_str(),
-                clarity_json(chain).c_str(), surround_json(chain).c_str(),
-                reverb_json(chain).c_str(), limiter_json(chain).c_str());
+                num(1000.0 * latency / r).c_str(),
+                with_switch(chain, EffectStage::equalizer, equalizer_json(chain, r)).c_str(),
+                with_switch(chain, EffectStage::clarity, clarity_json(chain)).c_str(),
+                with_switch(chain, EffectStage::surround, surround_json(chain)).c_str(),
+                with_switch(chain, EffectStage::reverb, reverb_json(chain)).c_str(),
+                with_switch(chain, EffectStage::limiter, limiter_json(chain)).c_str());
     return 0;
 }

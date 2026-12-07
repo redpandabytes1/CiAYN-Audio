@@ -167,6 +167,11 @@ private slots:
         QVERIFY(tmp_.isValid());
         QFile::setPermissions(tmp_.path(), QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
         qunsetenv("CIAYN_PRESET_DIR");
+        // Hermetic: the simulators started here must never see the user's
+        // own preset library (~/.config/CiAYN/presets).
+        const QString config = tmp_.filePath(QStringLiteral("xdg-config"));
+        QVERIFY(QDir().mkpath(config));
+        qputenv("XDG_CONFIG_HOME", config.toUtf8());
     }
 
     // An empty (absent) directory: factory rows only, startup neutral.

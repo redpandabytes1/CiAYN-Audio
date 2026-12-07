@@ -329,6 +329,21 @@ json::Value Protocol::status()
     rd.set("hold_frames", std::uint64_t{latch.hold_frames});   // M20: startup latency added now
     r.set("readiness", std::move(rd));
 
+    // v1.1 (additive): effect switches. "enabled" is the desired state,
+    // "state" what the audio thread reports (on, off, turning_on,
+    // turning_off); unprepared, the configured state.
+    json::Value stages = json::Value::object();
+    for (std::size_t i = 0; i < dsp::effect_stage_count; ++i) {
+        const auto stage = static_cast<dsp::EffectStage>(i);
+        const bool enabled = ctl_.desired().enabled[i];
+        json::Value o = json::Value::object();
+        o.set("enabled", enabled);
+        o.set("state", b.prepared_rate() != 0 ? dsp::to_string(b.chain().stage_state(stage))
+                                              : (enabled ? "on" : "off"));
+        stages.set(stage_key(stage), std::move(o));
+    }
+    r.set("stages", std::move(stages));
+
     json::Value rc = json::Value::object();
     rc.set("in_progress", d.reconfigure_in_progress);
     rc.set("count", d.reconfigures);
@@ -414,9 +429,11 @@ json::Value Protocol::parameters()
             // Cross-band limit on the summed bell responses: enforced by the
             // engine only (clients cannot evaluate the design's bell shape).
             o.set("max_combined_gain_db", dsp::FirEqualizerConfig::max_combined_gain_db);
-        } else {
+        } else if (p.type != ParamType::boolean) {
             o.set("min", p.min);
             o.set("max", p.max);
+            if (p.has_off_value)
+                o.set("off_value", p.off_value);
             if (p.step > 0.0)
                 o.set("step", p.step);
             if (p.parity != ParamParity::none)

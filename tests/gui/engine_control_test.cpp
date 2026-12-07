@@ -378,6 +378,12 @@ private slots:
     {
         QVERIFY(dir_.isValid());
         QVERIFY(QFile::setPermissions(dir_.path(), QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+        // Hermetic: the simulators started here must never see the user's
+        // own preset library (~/.config/CiAYN/presets).
+        const QString config = dir_.filePath(QStringLiteral("xdg-config"));
+        QVERIFY(QDir().mkpath(config));
+        qputenv("XDG_CONFIG_HOME", config.toUtf8());
+        qunsetenv("CIAYN_PRESET_DIR");
     }
 
     // 1. Every parameter, verbatim from get_parameters.
@@ -392,8 +398,8 @@ private slots:
         Other other(s);
         const RuntimeResponse r = other.call(QStringLiteral("get_parameters"));
         const QJsonArray params = r.result.value(QStringLiteral("parameters")).toArray();
-        QCOMPARE(params.size(), 21);
-        QCOMPARE(e.parameterIds().size(), 21);
+        QCOMPARE(params.size(), 26);
+        QCOMPARE(e.parameterIds().size(), 26);
         for (const QJsonValue& v : params) {
             const QJsonObject p = v.toObject();
             const QString id = p.value(QStringLiteral("id")).toString();
@@ -707,8 +713,16 @@ private slots:
         QFile f(log);
         QVERIFY(f.open(QIODevice::ReadOnly));
         const QString calls = QString::fromUtf8(f.readAll());
-        QVERIFY2(!calls.contains(QStringLiteral("restart")) && !calls.contains(QStringLiteral("enable")),
-                 qPrintable(calls));
+        // No routing restart or enable command: checked on each logged
+        // command word (v1.1 parameter values such as "reverb.enabled"
+        // appear in preset-info arguments).
+        bool routingCalled = false;
+        for (const QString& line : calls.split(QLatin1Char('\n'), Qt::SkipEmptyParts)) {
+            const QString command = line.section(QLatin1Char(' '), 0, 0);
+            routingCalled = routingCalled || command == QStringLiteral("restart")
+                            || command == QStringLiteral("enable");
+        }
+        QVERIFY2(!routingCalled && !calls.contains(QStringLiteral("restart")), qPrintable(calls));
         QVERIFY(calls.contains(QStringLiteral("--values")));
         qunsetenv("CIAYN_TEST_SOCKET");
         qunsetenv("CIAYN_FAKE_LOG");
@@ -1083,6 +1097,10 @@ private slots:
                 for (double w : {0.05, 0.049, 6.0, 6.01})
                     values << QJsonValue(QJsonArray{band(1000, 1, w)});
                 values << QJsonValue(QJsonArray{QJsonObject{{QStringLiteral("frequency_hz"), 1000}}});
+            } else if (m.value(QStringLiteral("type")).toString() == QStringLiteral("boolean")) {
+                // v1.1 switches: JSON booleans only.
+                values << QJsonValue(true) << QJsonValue(false) << QJsonValue(true) << QJsonValue(1.0)
+                       << QJsonValue(0.0) << QJsonValue(QStringLiteral("on"));
             } else {
                 const double lo = m.value(QStringLiteral("min")).toDouble();
                 const double hi = m.value(QStringLiteral("max")).toDouble();

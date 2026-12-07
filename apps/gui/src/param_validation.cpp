@@ -31,7 +31,7 @@ const QStringList& knownMembers()
         QStringLiteral("max_exclusive_rate_fraction"), QStringLiteral("max_bands"), QStringLiteral("band"),
         QStringLiteral("max_combined_gain_db"), QStringLiteral("default"), QStringLiteral("class"),
         QStringLiteral("ramp_ms"), QStringLiteral("group"), QStringLiteral("description"),
-        QStringLiteral("value"), QStringLiteral("state")};
+        QStringLiteral("value"), QStringLiteral("state"), QStringLiteral("off_value")};
     return k;
 }
 
@@ -80,8 +80,10 @@ bool metadataUnderstood(const QJsonObject& meta)
         && parity != QStringLiteral("even"))
         return false;
     const QString type = meta.value(QStringLiteral("type")).toString();
+    if (meta.contains(QStringLiteral("off_value")) && !meta.value(QStringLiteral("off_value")).isDouble())
+        return false;
     return type == QStringLiteral("number") || type == QStringLiteral("integer")
-           || type == QStringLiteral("bands");
+           || type == QStringLiteral("bands") || type == QStringLiteral("boolean");
 }
 
 Validation validateValue(const QJsonObject& meta, const QJsonValue& value, int sampleRate)
@@ -119,9 +121,18 @@ Validation validateValue(const QJsonObject& meta, const QJsonValue& value, int s
         return Validation{true, checked, {}};
     }
 
+    if (type == QStringLiteral("boolean")) {
+        if (!value.isBool())
+            return fail(QObject::tr("%1 must be on or off").arg(id));
+        return {};
+    }
+
     if (!value.isDouble() || !std::isfinite(value.toDouble()))
         return fail(QObject::tr("%1 must be a finite number").arg(id));
     const double x = value.toDouble();
+    // v1.1: an "off" value outside the range (e.g. a filter cutoff of 0).
+    if (meta.contains(QStringLiteral("off_value")) && x == meta.value(QStringLiteral("off_value")).toDouble())
+        return {};
     const double lo = meta.value(QStringLiteral("min")).toDouble();
     const double hi = meta.value(QStringLiteral("max")).toDouble();
     if (x < lo || x > hi)

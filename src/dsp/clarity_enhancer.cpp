@@ -156,6 +156,22 @@ void ClarityEnhancer::clear_state() noexcept
     masking_db_.fill(0.0);
 }
 
+void ClarityEnhancer::rearm_rt() noexcept
+{
+    clear_state();
+}
+
+void ClarityEnhancer::settle_rt() noexcept
+{
+    if (!ramping())
+        return;
+    presence_ramp_.set(presence_ramp_.target());
+    detail_ramp_.set(detail_ramp_.target());
+    presence_max_ = presence_ramp_.value();
+    detail_max_ = detail_ramp_.value();
+    bypass_ = presence_max_ == 0.0 && detail_max_ == 0.0;
+}
+
 void ClarityEnhancer::reset() noexcept
 {
     CIAYN_ASSERT_CONTROL_THREAD();

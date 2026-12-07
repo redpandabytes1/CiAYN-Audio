@@ -29,6 +29,12 @@ std::optional<ParamError> parse_value(ParamId id, const json::Value& v, ParamVal
         }
         return std::nullopt;
     }
+    if (p.type == ParamType::boolean) {
+        if (!v.is_bool())
+            return ParamError{"invalid_value", std::string(p.name) + " must be true or false", who};
+        out.number = v.as_bool() ? 1.0 : 0.0;
+        return std::nullopt;
+    }
     if (!v.is_number())
         return ParamError{"invalid_value", std::string(p.name) + " must be a number", who};
     out.number = v.as_number();
@@ -39,6 +45,8 @@ std::optional<ParamError> parse_value(ParamId id, const json::Value& v, ParamVal
 
 json::Value value_json(ParamId id, const ParamValue& v)
 {
+    if (info(id).type == ParamType::boolean)
+        return v.number != 0.0;
     if (info(id).type != ParamType::bands)
         return v.number;
     json::Value a = json::Value::array();

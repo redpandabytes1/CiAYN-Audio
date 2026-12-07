@@ -118,9 +118,9 @@ void compatibility()
     ParseResult r = reparse(p, [](json::Value& d) { set_param(d, "equalizer.foo", 1.0); }, back);
     check(r.status == Status::incompatible && r.error.find("equalizer.foo") != std::string::npos,
           "unknown parameter: incompatible, named (never dropped)");
-    r = reparse(p, [](json::Value& d) { d.set("schema_version", 2); }, back);
+    r = reparse(p, [](json::Value& d) { d.set("schema_version", ciayn::presets::schema_version + 1); }, back);
     check(r.status == Status::incompatible && r.error.find("newer") != std::string::npos,
-          "schema_version 2: incompatible");
+          "schema_version above the current one (v1.1: 3): incompatible");
     r = reparse(p, [](json::Value& d) {
         json::Value np = json::Value::object();
         for (const auto& [k, v] : params_of(d).members())
@@ -129,10 +129,11 @@ void compatibility()
         d.set("parameters", std::move(np));
     }, back);
     check(r.status == Status::invalid && r.error.find("limiter.release_ms") != std::string::npos,
-          "missing parameter in schema 1: invalid, named");
+          "missing parameter in the current schema: invalid, named");
 
-    // A synthetic later parameter: files of schema 1 get its default.
-    static const AddedParameter added[] = {{"limiter.release_ms", 2}};
+    // A synthetic later parameter: files of the current schema get its
+    // default once it is added in the next one.
+    static const AddedParameter added[] = {{"limiter.release_ms", ciayn::presets::schema_version + 1}};
     json::Value doc;
     json::ParseError e;
     static_cast<void>(json::parse(ciayn::presets::serialize(p), doc, e));

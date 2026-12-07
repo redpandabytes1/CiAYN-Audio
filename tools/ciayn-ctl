@@ -13,8 +13,10 @@ Commands
   params                      Every parameter: value, class, range, state.
   get PARAM                   One parameter's value.
   set PARAM=VALUE [...]       Change parameters (all-or-nothing). Numbers as
-                              usual; equalizer.bands as JSON or as the short
-                              form "FREQ:GAIN:BW[,FREQ:GAIN:BW...]" ("" = flat).
+                              usual; switches (e.g. reverb.enabled) as on/off
+                              or true/false; equalizer.bands as JSON or as the
+                              short form "FREQ:GAIN:BW[,FREQ:GAIN:BW...]"
+                              ("" = flat).
                               EQ parameters must be set on their own.
   preset NAME                 Load a preset: neutral, demo, or custom:ID|NAME
                               (a saved user preset, read with ciayn-presets
@@ -151,16 +153,23 @@ def parse_change(arg):
             return {"param": name, "value": parse_bands(value)}
         except json.JSONDecodeError as e:
             raise Usage(f"equalizer.bands: invalid JSON ({e})")
+    word = value.strip().lower()
+    if word in ("on", "true"):
+        return {"param": name, "value": True}
+    if word in ("off", "false"):
+        return {"param": name, "value": False}
     try:
         number = float(value)
     except ValueError:
-        raise Usage(f"{name}: '{value}' is not a number")
+        raise Usage(f"{name}: '{value}' is not a number or on/off")
     if number.is_integer() and "." not in value and "e" not in value.lower():
         number = int(number)
     return {"param": name, "value": number}
 
 
 def fmt_value(v):
+    if isinstance(v, bool):
+        return "on" if v else "off"
     if isinstance(v, list):
         if not v:
             return "flat"
@@ -230,13 +239,26 @@ def print_status(r):
           f"{eq['publications']} switches, {eq['design_failures']} failed designs{last}")
     print(f"tickets:    {r['tickets']['open']} open, {r['tickets']['issued']} issued; "
           f"applied_seq {r['applied_seq']}, {r['queued_commands']} queued")
+    stages = r.get("stages")
+    if stages:
+        def stage(s):
+            e = "on" if s["enabled"] else "off"
+            return e if s["state"] == e else f"{e} ({s['state'].replace('_', ' ')})"
+        print("effects:    " + ", ".join(f"{k} {stage(v)}" for k, v in stages.items()))
     print(f"limiter GR: {r['limiter_gain_reduction_db']:.2f} dB")
 
 
 def print_params(r):
     print(f"preset: {preset_label(r)}")
     for p in r["parameters"]:
-        rng = f"[{p['min']:g}, {p['max']:g}]" if "min" in p else f"<= {p['max_bands']} bands"
+        if p.get("type") == "boolean":
+            rng = "on/off"
+        elif "min" in p:
+            rng = f"[{p['min']:g}, {p['max']:g}]"
+        else:
+            rng = f"<= {p['max_bands']} bands"
+        if "off_value" in p:
+            rng += f" or {p['off_value']:g} (off)"
         if "step" in p:
             rng += f", step {p['step']:g}"
         if "parity" in p:

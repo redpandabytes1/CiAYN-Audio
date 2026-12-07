@@ -113,6 +113,22 @@ void MasterLimiter::reset() noexcept
     metered_gain_.store(1.0F, std::memory_order_relaxed);
 }
 
+void MasterLimiter::rearm_rt() noexcept
+{
+    window_head_ = 0;
+    window_size_ = 0;
+    gain_ = 1.0;
+    metered_gain_.store(1.0F, std::memory_order_relaxed);
+}
+
+void MasterLimiter::settle_rt() noexcept
+{
+    if (ceiling_ramp_.active())
+        ceiling_ramp_.set(ceiling_ramp_.target());
+    ceiling_ = ceiling_ramp_.value();
+    metered_gain_.store(1.0F, std::memory_order_relaxed);
+}
+
 bool MasterLimiter::on_prepare(std::uint32_t sample_rate,
                                std::uint32_t /*max_frames*/)
 {

@@ -191,6 +191,12 @@ public:
     [[nodiscard]]
     double detail_gain() const noexcept { return detail_max_ * control_[1]; }
 
+    // Stage switch hooks (audio thread, see AudioProcessorChain).
+    // rearm_rt(): clears the filter and detector state.
+    // settle_rt(): while switched off, completes the boost ramps.
+    void rearm_rt() noexcept;
+    void settle_rt() noexcept;
+
 private:
     bool on_prepare(std::uint32_t sample_rate,
                     std::uint32_t max_frames) override;

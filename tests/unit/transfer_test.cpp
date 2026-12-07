@@ -296,8 +296,8 @@ void refused_inputs()
     json::ParseError e;
     static_cast<void>(json::parse(good, doc, e));
     json::Value future = doc;
-    future.set("schema_version", 2);
-    check(status(future.dump()) == ImportStatus::incompatible, "schema 2: incompatible");
+    future.set("schema_version", ciayn::presets::schema_version + 1);
+    check(status(future.dump()) == ImportStatus::incompatible, "newer schema (v1.1: 3): incompatible");
     json::Value unknown = doc;
     json::Value params = *doc.find("parameters");
     params.set("bass.boost_db", 3.0);
@@ -313,6 +313,7 @@ void refused_inputs()
         if (k != "limiter.release_ms")
             np.set(k, v);
     old.set("parameters", np);
+    old.set("schema_version", 1);   // a schema-1 (v1.0) file
     ImportOptions mig;
     mig.added = added;
     ImportPlan plan = ciayn::presets::plan_import(s, old.dump(), mig);

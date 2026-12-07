@@ -36,7 +36,7 @@ void table()
         names = names && seen.insert(t[i].name).second;
         lookup = lookup && find_parameter(t[i].name) == t[i].id;
     }
-    check(t.size() == 21 && ids && names && lookup, "21 parameters, unique ids/names, lookup round trip");
+    check(t.size() == 26 && ids && names && lookup, "26 parameters, unique ids/names, lookup round trip");
     check(!find_parameter("limiter.ceiling") && !find_parameter("") && !find_parameter("Limiter.ceiling_db"),
           "unknown / differently cased names are not found");
 
@@ -136,7 +136,9 @@ void defaults_and_round_trip()
     ChainConfig c = neutral;
     bool rt = true;
     for (const ParamInfo& p : parameter_table()) {
-        ParamValue v = p.type == ParamType::bands ? ParamValue{} : num(p.type == ParamType::integer ? 2047 : (p.min + p.max) / 2);
+        ParamValue v = p.type == ParamType::bands     ? ParamValue{}
+                     : p.type == ParamType::boolean ? num(0.0)   // the non-default value
+                                                    : num(p.type == ParamType::integer ? 2047 : (p.min + p.max) / 2);
         if (p.type == ParamType::bands)
             v.bands = {{440.0, 3.0, 1.0}};
         set_value(c, p.id, v);

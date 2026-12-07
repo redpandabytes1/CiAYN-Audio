@@ -26,7 +26,8 @@
 namespace ciayn::control {
 
 enum class ParamClass { live, live_ramped, reconfigure, read_only };
-enum class ParamType { number, integer, bands };
+// boolean (v1.1): JSON true/false; held as ParamValue::number 1 / 0.
+enum class ParamType { number, integer, bands, boolean };
 // Machine-readable value constraint beyond the range (protocol metadata
 // "parity"); clients validate from this, never from description text.
 enum class ParamParity : std::uint8_t { none, odd, even };
@@ -57,6 +58,12 @@ enum class ParamId : std::uint8_t {
     limiter_ceiling,
     limiter_lookahead,
     limiter_release,
+    // v1.1 effect switches (ChainConfig::enabled)
+    eq_enabled,
+    clarity_enabled,
+    surround_enabled,
+    reverb_enabled,
+    limiter_enabled,
     count,
 };
 
@@ -85,6 +92,10 @@ struct ParamInfo {
     double step{0.0};                     // > 0: value = min + k * step (integers: 1)
     ParamParity parity{ParamParity::none};
     double max_rate_fraction{0.0};        // > 0: value < fraction * sample rate
+    // v1.1: a value outside [min, max] that means "off" (published as
+    // "off_value"); accepted exactly, in addition to the range.
+    bool has_off_value{false};
+    double off_value{0.0};
 };
 
 [[nodiscard]] const std::array<ParamInfo, param_count>& parameter_table() noexcept;
@@ -109,6 +120,14 @@ struct ParamValue {
     }
 };
 
+// Stable key of an effect stage: the parameter id prefix ("equalizer",
+// "clarity", "surround", "reverb", "limiter"); used by get_status "stages".
+[[nodiscard]] const char* stage_key(dsp::EffectStage stage) noexcept;
+
+// The switch parameter of an effect stage, and the reverse.
+[[nodiscard]] ParamId enabled_param(dsp::EffectStage stage) noexcept;
+[[nodiscard]] std::optional<dsp::EffectStage> enabled_stage(ParamId id) noexcept;
+
 // The configuration of all five effects (the "desired state").
 struct ChainConfig {
     dsp::FirEqualizerConfig equalizer;
@@ -116,11 +135,16 @@ struct ChainConfig {
     dsp::DifferentialSurroundConfig surround;
     dsp::ReverbConfig reverb;
     dsp::MasterLimiterConfig limiter;
+    // v1.1 effect switches, indexed by dsp::EffectStage. A switched-off
+    // effect keeps its configuration; the chain skips it.
+    std::array<bool, dsp::effect_stage_count> enabled{true, true, true, true, true};
 
     // Reads the chain's stored configuration (control thread).
     [[nodiscard]] static ChainConfig from(const dsp::EffectChain& chain);
-    // Stores it into the chain (set_config on every effect). Returns the
-    // name of the first effect that rejected it, or nullptr.
+    // Stores it into the chain (set_config on every effect, then the
+    // configured switch states; both take effect at the next prepare and
+    // are safe while the engine runs). Returns the name of the first effect that rejected it, or
+    // nullptr.
     const char* store(dsp::EffectChain& chain) const;
 };
 
