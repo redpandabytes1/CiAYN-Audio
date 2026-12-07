@@ -24,6 +24,9 @@ but points every PipeWire client of the test process at a private stack:
   - RealSessionGuard: the real wireplumber/pipewire services, the real
     default output, ~/.local/state/wireplumber, ~/.config/wireplumber and
     ~/.config/CiAYN are recorded before and must be unchanged after.
+    ~/.local/state/wireplumber is compared semantically (wp_state.py): the
+    user's volumes and connecting devices are accounted and printed, any
+    other change fails (M20 P0).
 """
 
 import hashlib
@@ -40,6 +43,7 @@ ROOT = os.path.dirname(os.path.dirname(HERE))
 sys.path.insert(0, HERE)
 
 import routing_safety as rs  # noqa: E402
+import wp_state  # noqa: E402
 from private_session import PrivateSession, wait_for  # noqa: E402
 
 TOOL = os.path.join(ROOT, "tools", "ciayn-routing")
@@ -102,10 +106,11 @@ def _sctl(*args):
 class RealSessionGuard:
     """Snapshot of everything on the real session the tests must not change."""
 
-    PATHS = ("~/.config/wireplumber", "~/.config/CiAYN", "~/.local/state/wireplumber",
-             "~/.config/systemd/user")
+    PATHS = ("~/.config/wireplumber", "~/.config/CiAYN", "~/.config/systemd/user")   # hash-exact
+    WP_STATE = "~/.local/state/wireplumber"   # semantic (wp_state)
 
     def __init__(self):
+        self.accounted = []
         self.before = self.snapshot()
 
     @staticmethod
@@ -121,14 +126,41 @@ class RealSessionGuard:
         snap = {u: _sctl("show", u, "-p", "MainPID", "--value").stdout.strip()
                 for u in ("wireplumber.service", "pipewire.service", "pipewire-pulse.service")}
         snap["default_sink"] = self.real_default_sink()
+        snap["configured_default_sink"] = self.real_configured_default()
         for p in self.PATHS:
             snap[p] = _tree(os.path.expanduser(p))
+        snap[self.WP_STATE] = wp_state.snapshot(self.WP_STATE)
+        snap["real_cards"] = self.real_cards()   # a device present at the start or the end
         # CiAYN's instance / gate locks and default control socket live in
         # $XDG_RUNTIME_DIR: an engine started with the real one would leave
         # them on the real session.
         snap["real_runtime_ciayn"] = sorted(f for f in os.listdir(REAL_RUNTIME) if f.startswith("ciayn"))
         snap["real_graph_ciayn"] = self.real_graph_ciayn()
         return snap
+
+    @staticmethod
+    def real_configured_default():
+        """default.configured.audio.sink of the real session (read-only)."""
+        r = subprocess.run(["pw-metadata", "0", "default.configured.audio.sink"], capture_output=True,
+                           text=True, timeout=10, env=_real_env())
+        for line in r.stdout.splitlines():
+            if "key:'default.configured.audio.sink'" in line and "value:'" in line:
+                return line.split("value:'", 1)[1].split("'", 1)[0]
+        return None
+
+    @staticmethod
+    def _real_dump():
+        r = subprocess.run(["pw-dump"], capture_output=True, text=True, timeout=15, env=_real_env())
+        try:
+            return json.loads(r.stdout or "[]")
+        except ValueError:
+            return None
+
+    @classmethod
+    def real_cards(cls):
+        """device.name of the cards in the REAL graph (read-only pw-dump)."""
+        return sorted(str(o.get("info", {}).get("props", {}).get("device.name"))
+                      for o in cls._real_dump() or [] if o.get("type", "").endswith(":Device"))
 
     @staticmethod
     def real_graph_ciayn():
@@ -144,8 +176,26 @@ class RealSessionGuard:
                       and str(o.get("info", {}).get("props", {}).get("node.name", "")).startswith("ciayn"))
 
     def changes(self):
+        """Unexpected real-session changes since the start ({} if none). The
+        accounted ones (the user's volumes, a device connecting or leaving)
+        go to self.accounted and are printed."""
         after = self.snapshot()
-        return {k: {"before": self.before[k], "after": after[k]} for k in after if after[k] != self.before[k]}
+        out = {k: {"before": self.before[k], "after": after[k]} for k in after
+               if after[k] != self.before[k]
+               and k not in (self.WP_STATE, "default_sink", "configured_default_sink", "real_cards")}
+        un_d, acc_d = wp_state.classify_default(self.before["default_sink"], after["default_sink"],
+                                                self.before["configured_default_sink"],
+                                                after["configured_default_sink"])
+        un_s, acc_s = wp_state.classify(self.before[self.WP_STATE], after[self.WP_STATE],
+                                       set(self.before["real_cards"]) | set(after["real_cards"]))
+        if un_d:
+            out["default_sink"] = un_d
+        if un_s:
+            out[self.WP_STATE] = un_s
+        self.accounted = acc_d + acc_s
+        for a in self.accounted:
+            print(f"[real session] accounted change (not a failure): {a}", flush=True)
+        return out
 
 
 def leftover_test_units():

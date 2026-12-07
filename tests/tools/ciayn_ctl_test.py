@@ -268,13 +268,25 @@ def protocol_tests(sim_bin, tool, d):
         for x in extra:
             x.close()
         ninth.close()
+        # The server frees a slot when it sees the peer's close; under load a
+        # new connection can be dispatched before those closes (M20 P0: the
+        # oversized-line check got 'busy'). Wait until a slot is free.
+        deadline = time.monotonic() + 5
+        while True:
+            probe = Conn(sock)
+            pr = probe.req("hello")
+            probe.close()
+            if (pr is not None and pr.get("ok")) or time.monotonic() > deadline:
+                break
+            time.sleep(0.05)
+        check(pr is not None and pr.get("ok"), f"closed clients free their slots ({pr})")
 
         # Oversized line.
         big = Conn(sock)
         big.s.sendall(b'{"v":1,"cmd":"hello","pad":"' + b"x" * 20000 + b'"}\n')
         r = big.line()
         check(r is not None and r["error"]["code"] == "bad_request" and big.line() is None,
-              "oversized request line: bad_request, connection closed")
+              f"oversized request line: bad_request, connection closed ({r})")
         big.close()
 
         # Shutdown with a pending request: answered with cancelled.

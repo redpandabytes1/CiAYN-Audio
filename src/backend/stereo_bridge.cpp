@@ -16,6 +16,11 @@ void relaxed_increment(std::atomic<std::uint64_t>& counter) noexcept
     counter.fetch_add(1, std::memory_order_relaxed);
 }
 
+void relaxed_add(std::atomic<std::uint64_t>& counter, std::uint64_t n) noexcept
+{
+    counter.fetch_add(n, std::memory_order_relaxed);
+}
+
 void zero(float* data, std::uint32_t frames) noexcept
 {
     if (data != nullptr && frames > 0)
@@ -134,6 +139,8 @@ const char* to_string(ServiceResult result) noexcept
 StereoBridge::StereoBridge()
     : scratch_left_(max_frames, 0.0F)
     , scratch_right_(max_frames, 0.0F)
+    , hold_left_(hold_capacity, 0.0F)
+    , hold_right_(hold_capacity, 0.0F)
 {
 }
 
@@ -183,6 +190,7 @@ CallbackStatus StereoBridge::process(PortBuffer in_left, PortBuffer in_right,
         relaxed_increment(status == CallbackStatus::not_ready ? counters_.not_ready
                                                               : counters_.rate_mismatch);
         latch_confirmed_ = 0;   // R4 needs consecutive processed cycles
+        hold_clear();           // never released after a gap (M20)
         zero(out_left.data, std::min(n, out_left.frames));
         zero(out_right.data, std::min(n, out_right.frames));
         return status;
@@ -424,31 +432,131 @@ void StereoBridge::apply_latch(PortBuffer out_left, PortBuffer out_right, std::u
     const bool finite = all_finite(out_left, n) && all_finite(out_right, n);
     bool open = latch_open_.load(std::memory_order_relaxed);
 
+    const bool was_open = open;
+    bool confirming = false;   // this cycle counts towards R4 (and may be held)
     if (generation != latch_generation_) {   // re-prepared: confirm again
         latch_generation_ = generation;
         open = false;
         latch_confirmed_ = 0;
+        hold_clear();   // output of an older generation is never released
     }
     if (!finite) {
         relaxed_increment(counters_.nonfinite);
         open = false;
         latch_confirmed_ = 0;
+        hold_clear();
     } else if (!enabled) {
         open = false;
         latch_confirmed_ = 0;
+        hold_clear();
     } else if (!open) {
         if (latch_confirmed_ >= latch_confirm_cycles)
             open = true;          // R4: confirmed by the previous cycles
-        else
+        else {
             ++latch_confirmed_;   // a confirming cycle, still muted
+            confirming = true;
+        }
     }
     latch_open_.store(open, std::memory_order_release);
 
+    // The hold needs the chain's output of both channels for the whole cycle.
+    const bool usable = out_left.data != nullptr && out_left.frames >= n && out_right.data != nullptr
+                        && out_right.frames >= n;
     if (!open) {
+        // R4 hold (M20): keep the PROCESSED output of a verified-so-far
+        // confirming cycle. Leading all-silent cycles need no hold.
+        // Only at startup (the latch has not opened since the engine became
+        // ready): a re-prepare while audio flows keeps the legacy mute, so
+        // the latency in normal operation is never changed by the hold.
+        if (confirming && usable && !hold_blocked_ && !latch_ever_opened_) {
+            bool silent = hold_count_ == 0;
+            for (std::uint32_t i = 0; silent && i < n; ++i)
+                silent = out_left.data[i] == 0.0F && out_right.data[i] == 0.0F;
+            if (!silent) {
+                if (hold_push(out_left.data, out_right.data, n))
+                    relaxed_increment(counters_.hold_cycles);
+                else {
+                    hold_clear();
+                    hold_blocked_ = true;   // until the next reset; this cycle stays muted
+                    relaxed_increment(counters_.hold_overflow);
+                }
+            }
+        }
         relaxed_increment(counters_.latch_muted);
         zero(out_left.data, std::min(n, out_left.frames));
         zero(out_right.data, std::min(n, out_right.frames));
+    } else if (hold_count_ > 0) {
+        // Open with held output: the device gets held ++ current, in order.
+        const std::uint32_t held = hold_count_;
+        if (usable && hold_push(out_left.data, out_right.data, n)) {
+            if (!was_open)   // the cycle R4 opened at: the held output starts to play
+                relaxed_increment(counters_.hold_releases);
+            hold_emit(out_left.data, out_right.data, n, held);
+        } else {
+            // Cannot keep the order (overflow or an unusable port): drop the
+            // held frames; this cycle's verified output passes as it is.
+            hold_clear();
+            relaxed_increment(counters_.hold_overflow);
+        }
     }
+    if (open) {
+        latch_ever_opened_ = true;
+        if (hold_count_ == 0)
+            hold_blocked_ = false;
+    }
+    hold_frames_.store(hold_count_, std::memory_order_relaxed);
+}
+
+void StereoBridge::hold_clear() noexcept
+{
+    if (hold_count_ > 0)
+        relaxed_add(counters_.hold_discarded_frames, hold_count_);
+    hold_head_ = 0;
+    hold_count_ = 0;
+    hold_blocked_ = false;
+    hold_frames_.store(0, std::memory_order_relaxed);
+}
+
+bool StereoBridge::hold_push(const float* left, const float* right, std::uint32_t n) noexcept
+{
+    if (n > hold_capacity - hold_count_)
+        return false;
+    std::uint32_t tail = (hold_head_ + hold_count_) % hold_capacity;
+    std::uint32_t done = 0;
+    while (done < n) {
+        const std::uint32_t run = std::min(n - done, hold_capacity - tail);
+        std::copy_n(left + done, run, hold_left_.data() + tail);
+        std::copy_n(right + done, run, hold_right_.data() + tail);
+        done += run;
+        tail = (tail + run) % hold_capacity;
+    }
+    hold_count_ += n;
+    return true;
+}
+
+void StereoBridge::hold_emit(float* left, float* right, std::uint32_t n, std::uint32_t drop_budget) noexcept
+{
+    // hold_count_ >= n + drop_budget' for any drop_budget' <= drop_budget:
+    // the ring holds `held + n` frames and at most `held` are skipped.
+    std::uint32_t written = 0;
+    std::uint32_t dropped = 0;
+    while (written < n) {
+        const float l = hold_left_[hold_head_];
+        const float r = hold_right_[hold_head_];
+        hold_head_ = (hold_head_ + 1) % hold_capacity;
+        --hold_count_;
+        if (dropped < drop_budget && l == 0.0F && r == 0.0F) {
+            ++dropped;   // exact digital silence: skipping it drains the delay
+            continue;
+        }
+        left[written] = l;
+        right[written] = r;
+        ++written;
+    }
+    if (dropped > 0)
+        relaxed_add(counters_.hold_drained_frames, dropped);
+    if (hold_count_ == 0)
+        hold_head_ = 0;
 }
 
 bool StereoBridge::stop() noexcept

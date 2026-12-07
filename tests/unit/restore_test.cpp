@@ -435,33 +435,79 @@ void readers(const Fixture& f)
     static_cast<void>(w.open(c, false));
     std::atomic<bool> stop{false};
     std::atomic<int> old_seen{0}, new_seen{0}, bad{0}, busy{0};
+    // Handshake (M20 P0): under parallel load the reader thread could stay
+    // descheduled through the whole burst of restores and never see the new
+    // library. The writer publishes the number of completed restores
+    // (`epoch`); the reader records the epoch read at the START of each
+    // resolve once that resolve finished (`observed`). After each restore the
+    // writer waits until a resolve that started after it has finished. The
+    // reader polls continuously, so resolves still overlap the restores.
+    std::atomic<int> epoch{0}, observed{0};
+    std::atomic<bool> writing{false};                    // a restore is running
+    std::atomic<int> observed_new{0}, observed_old{0}, mismatch{0};   // resolves started after a restore to new / old
     std::thread reader([&] {
         PresetStore mine;
         static_cast<void>(mine.open(c, false));
         while (!stop.load()) {
+            const bool w0 = writing.load();
+            const int e = epoch.load();
             const Resolved r = mine.resolve("startup", std::chrono::milliseconds(2000));
+            const bool is_old = !r.busy && r.custom && r.preset.id == f.b.id && r.config.limiter.ceiling_db == -4.0;
+            const bool is_new = !r.busy && r.custom && r.preset.id == f.d.id && r.config.limiter.ceiling_db == -8.0;
             if (r.busy)
                 busy.fetch_add(1);
-            else if (r.custom && r.preset.id == f.b.id && r.config.limiter.ceiling_db == -4.0)
+            else if (is_old)
                 old_seen.fetch_add(1);
-            else if (r.custom && r.preset.id == f.d.id && r.config.limiter.ceiling_db == -8.0)
+            else if (is_new)
                 new_seen.fetch_add(1);
             else
                 bad.fetch_add(1);
+            // No restore ran during this resolve: it must show restore e's library.
+            if (e > 0 && !w0 && !writing.load() && e == epoch.load()) {
+                (e % 2 == 1 ? (is_new ? observed_new : mismatch) : (is_old ? observed_old : mismatch)).fetch_add(1);
+                if (e > observed.load())
+                    observed.store(e);   // only a resolve that saw restore e alone counts
+            }
             std::this_thread::sleep_for(std::chrono::microseconds(100));
         }
     });
     int failed = 0;
+    int unobserved = 0;    // restores not followed by a resolve within 5 s
+    int wrong_state = 0;   // restores reported ok whose library is not the intended one
+    std::string first_error;
     for (int i = 0; i < 40; ++i) {
-        failed += !w.restore(i % 2 == 0 ? f.new_backup : f.old_backup, replace_opts(), {}, {}).ok;
+        const bool to_new = i % 2 == 0;
+        writing.store(true);
+        const RestoreResult r = w.restore(to_new ? f.new_backup : f.old_backup, replace_opts(), {}, {});
+        if (!r.ok) {
+            ++failed;
+            if (first_error.empty())
+                first_error = "restore " + std::to_string(i) + ": " + r.code + " " + r.message;
+        } else if (state_of(c) != (to_new ? f.new_state : f.old_state)) {
+            ++wrong_state;
+        }
+        epoch.store(i + 1);
+        writing.store(false);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (observed.load() < i + 1 && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::sleep_for(std::chrono::microseconds(50));
+        unobserved += observed.load() < i + 1;
         std::this_thread::sleep_for(std::chrono::milliseconds(2));
     }
     stop.store(true);
     reader.join();
-    check(failed == 0 && bad.load() == 0 && busy.load() == 0 && old_seen.load() > 0 && new_seen.load() > 0,
+    check(unobserved == 0 && mismatch.load() == 0 && observed_new.load() >= 20 && observed_old.load() >= 20,
+          ("(d) every restored library was resolved at least once after its restore: new "
+           + std::to_string(observed_new.load()) + "x, old " + std::to_string(observed_old.load())
+           + "x; unobserved restores " + std::to_string(unobserved) + ", stale or foreign "
+           + std::to_string(mismatch.load())).c_str());
+    check(failed == 0 && wrong_state == 0 && bad.load() == 0 && busy.load() == 0 && old_seen.load() > 0
+              && new_seen.load() > 0,
           ("(d) 40 restores while resolving: old (" + std::to_string(old_seen.load()) + "x) or new ("
            + std::to_string(new_seen.load()) + "x) startup preset, complete; never anything else ("
-           + std::to_string(bad.load()) + ")")
+           + std::to_string(bad.load()) + "); failed " + std::to_string(failed) + ", wrong state "
+           + std::to_string(wrong_state) + ", busy " + std::to_string(busy.load())
+           + (first_error.empty() ? std::string() : " [" + first_error + "]"))
               .c_str());
     int snaps = 0;
     for (const auto& e : fs::directory_iterator(c + "/snapshots"))
@@ -470,6 +516,32 @@ void readers(const Fixture& f)
 }
 
 } // namespace
+
+void snapshot_name_taken(const Fixture& f)
+{
+    // M20 P0: a safety-snapshot name already in use (several restores in
+    // one second) is not an error: another name is chosen, the existing
+    // snapshot is never overwritten.
+    const std::string d = fresh_dir();
+    copy_lib(f.old_dir, d);
+    fs::create_directory(d + "/snapshots");
+    fs::permissions(d + "/snapshots", fs::perms::owner_all, fs::perm_options::replace);
+    const std::string taken = d + "/snapshots/pre-restore-taken.ciayn-backup";
+    spit(taken, "an earlier snapshot");
+    PresetStore s;
+    static_cast<void>(s.open(d, false));
+    s.faults.snapshot_name_taken = 3;
+    const RestoreResult r = s.restore(f.new_backup, replace_opts(), {}, {});
+    check(r.ok && state_of(d) == f.new_state && !r.snapshot.empty() && r.snapshot != taken
+              && fs::exists(r.snapshot) && slurp(taken) == "an earlier snapshot",
+          ("snapshot name already taken 3x: the restore completes with another name, the existing "
+           "snapshot is kept (" + r.code + " " + r.message + ")").c_str());
+    s.faults.snapshot_name_taken = 16;
+    const State before = state_of(d);
+    const RestoreResult r2 = s.restore(f.old_backup, replace_opts(), {}, {});
+    check(!r2.ok && r2.code == "io_error" && state_of(d) == before && slurp(taken) == "an earlier snapshot",
+          "no free snapshot name: the restore fails before changing anything");
+}
 
 int main()
 {
@@ -484,6 +556,7 @@ int main()
     fault_matrix(f);
     cancellation(f);
     readers(f);
+    snapshot_name_taken(f);
     std::error_code ec;
     fs::remove_all(base, ec);
     return ciayn::test::finish("preset restore");

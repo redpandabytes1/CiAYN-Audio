@@ -196,6 +196,8 @@ public:
         RestoreFault restore_at;             // M18 restore transaction
         int recovery_crash_after{0};
         int fsync_delay_ms{0};               // added per staged file (slow-disk simulation)
+        int snapshot_name_taken{0};          // restore(): the first N safety-snapshot names
+                                             // tried are "pre-restore-taken.ciayn-backup"
     };
     Faults faults;
 

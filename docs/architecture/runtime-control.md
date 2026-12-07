@@ -282,6 +282,20 @@ the engine's output passes a latch: zeros until readiness R1–R4 hold. See
 The manual (non-smart) mode does not engage the latch, so its behaviour is
 unchanged. Clients that ignore unknown fields need no change.
 
+### Additions in M20 (protocol still v1)
+
+The startup hold is described in
+[system-routing.md](system-routing.md#readiness-and-the-output-latch).
+
+- `readiness.hold_frames`: processed frames held now, i.e. the extra delay
+  the startup hold currently adds (0 in normal operation).
+- Bridge `counters` gain:
+  - `hold_cycles`: confirming cycles whose output was held;
+  - `hold_releases`: latch openings that released held output;
+  - `hold_drained_frames`: exact-silence frames skipped to drain the delay;
+  - `hold_discarded_frames`: held frames dropped, fail-closed;
+  - `hold_overflow`: cycles too large for the ring, muted as before.
+
 ## Parameters
 
 | Parameter | Unit | Range | Class |

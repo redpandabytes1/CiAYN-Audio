@@ -310,6 +310,11 @@ json::Value Protocol::status()
     put("chunked", c.chunked);
     put("latch_muted", c.latch_muted);
     put("nonfinite", c.nonfinite);
+    put("hold_cycles", c.hold_cycles);   // M20: R4 hold
+    put("hold_releases", c.hold_releases);
+    put("hold_drained_frames", c.hold_drained_frames);
+    put("hold_discarded_frames", c.hold_discarded_frames);
+    put("hold_overflow", c.hold_overflow);
     r.set("counters", std::move(counters));
 
     // M19 (additive): readiness R1-R4 and the output latch.
@@ -320,6 +325,7 @@ json::Value Protocol::status()
     rd.set("r3_prepared", b.prepared_for_graph());
     rd.set("r4_latch_open", latch.open);
     rd.set("generation", std::uint64_t{latch.generation});
+    rd.set("hold_frames", std::uint64_t{latch.hold_frames});   // M20: startup latency added now
     r.set("readiness", std::move(rd));
 
     json::Value rc = json::Value::object();

@@ -378,12 +378,27 @@ RestoreResult PresetStore::restore(const Backup& backup, const RestoreOptions& o
             if (!sd.valid() || ::fstat(sd.get(), &st) != 0 || st.st_uid != identity_.euid || (st.st_mode & 0077) != 0)
                 return bad("insecure_path", "the snapshot directory " + path_ + "/" + snapshot_dir
                                                 + " is not a private directory owned by you");
-            const std::string name = "pre-restore-" + compact_utc() + "-" + control::random_hex(2) + ".ciayn-backup";
             std::string error;
             if (fault('A'))
                 return bad("io_error", "injected fault: snapshot");
-            if (!control::write_atomic(sd.get(), name, serialize_backup(backup_of(scan)),
-                                       control::WriteMode::create_new, error))
+            // The name has one-second resolution and a short random suffix:
+            // several restores within one second could pick a name that is
+            // already taken (M20 P0: 1 in 200 runs of restore_test (d)).
+            // create_new never overwrites, so pick another suffix then.
+            const std::string bytes = serialize_backup(backup_of(scan));
+            std::string name;
+            bool written = false;
+            for (int attempt = 0; attempt < 16 && !written; ++attempt) {
+                name = attempt < faults.snapshot_name_taken
+                           ? std::string("pre-restore-taken.ciayn-backup")
+                           : "pre-restore-" + compact_utc() + "-" + control::random_hex(2) + ".ciayn-backup";
+                bool exists = false;
+                error.clear();
+                written = control::write_atomic(sd.get(), name, bytes, control::WriteMode::create_new, error, &exists);
+                if (!written && !exists)
+                    break;
+            }
+            if (!written)
                 return bad("io_error", "writing the safety snapshot failed: " + error);
             res.snapshot = path_ + "/" + snapshot_dir + "/" + name;
             report(Stage::snapshot, 1, 1);

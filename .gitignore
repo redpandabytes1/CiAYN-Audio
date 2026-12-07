@@ -2,6 +2,7 @@ cat > .gitignore <<'EOF'
 # Build directories
 /build/
 /cmake-build-*/
+/build-*/
 
 # CMake
 CMakeFiles/

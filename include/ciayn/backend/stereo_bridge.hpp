@@ -108,6 +108,14 @@ struct BridgeCounters {
     std::atomic<std::uint64_t> chunked{0};          // cycles longer than max_frames
     std::atomic<std::uint64_t> latch_muted{0};      // processed cycles muted by the output latch (M19)
     std::atomic<std::uint64_t> nonfinite{0};        // processed cycles with NaN/Inf output (muted, M19)
+    // R4 hold (M20): processed output of the confirming cycles is kept and
+    // released, in order, once the latch opens (instead of being lost).
+    std::atomic<std::uint64_t> hold_cycles{0};           // confirming cycles whose output was held
+    std::atomic<std::uint64_t> hold_releases{0};         // latch openings that released held output
+    std::atomic<std::uint64_t> hold_drained_frames{0};   // exact-silence frames skipped to drain the hold
+    std::atomic<std::uint64_t> hold_discarded_frames{0}; // held frames dropped (fail-closed: NaN,
+                                                         // new generation, output disabled, not ready)
+    std::atomic<std::uint64_t> hold_overflow{0};         // a cycle did not fit: legacy mute for it
 };
 
 // Snapshot of the output latch (M19), for status reports (main loop).
@@ -117,6 +125,7 @@ struct LatchState {
     bool route_output{false};   // R2, as last reported by set_route()
     bool open{false};           // R4: audio passes
     std::uint32_t generation{0};
+    std::uint32_t hold_frames{0};  // processed frames held now = latency added (M20)
 };
 
 // Bridges PipeWire-style port buffers to the planar stereo EffectChain.
@@ -160,6 +169,24 @@ struct LatchState {
 // (R4), and closes it on: a new generation (every successful prepare or
 // reconfiguration, published before ready_), the output being disabled,
 // or any non-finite output sample. The cycles that confirm R4 are muted.
+//
+// R4 hold (M20), at startup only: until the latch has opened for the first
+// time in this engine, the device receives zeros during the confirming
+// cycles, as before, but their PROCESSED output (after the chain, after the finite
+// check) is kept in a preallocated ring of hold_capacity frames instead of
+// being dropped. When R4 opens the latch, the device receives the ring
+// followed by the current cycle, in order: no audio received at startup is
+// lost, at the cost of up to latch_confirm_cycles quanta of extra latency.
+// That delay is drained by skipping exact digital silence (L == R == 0.0) at
+// the head of the ring, at most the held amount; non-silent frames are never
+// skipped. The ring never receives raw input, and is emptied - never
+// released - on any non-finite cycle, a new generation, the output being
+// disabled, a not-ready or rate-mismatch cycle, or a cycle that does not fit
+// (then that cycle is muted as before). Opening is unchanged: R4 still
+// requires latch_confirm_cycles consecutive verified cycles. Later
+// re-prepares (reconfigure, preset load, rate change) while audio flows keep
+// the plain mute, so the latency in normal operation is never changed. The
+// ring and its indices are audio-thread only; no allocation, lock or I/O.
 // The latch state is written only by the audio thread (atomics, relaxed /
 // release); the main loop only reads it. No allocation, lock or I/O.
 //
@@ -300,6 +327,7 @@ public:
     // ---- output latch (M19) -------------------------------------------------
 
     static constexpr std::uint32_t latch_confirm_cycles = 2;
+    static constexpr std::uint32_t hold_capacity = (latch_confirm_cycles + 1) * max_frames;
 
     // Engages the latch (before audio starts; it cannot be disengaged).
     void engage_output_latch() noexcept { latch_engaged_.store(true, std::memory_order_release); }
@@ -317,7 +345,16 @@ public:
     {
         return {latch_engaged_.load(std::memory_order_acquire), route_capture_.load(std::memory_order_relaxed),
                 route_output_.load(std::memory_order_relaxed), latch_open_.load(std::memory_order_acquire),
-                generation_.load(std::memory_order_relaxed)};
+                generation_.load(std::memory_order_relaxed), hold_frames_.load(std::memory_order_relaxed)};
+    }
+
+    // Main loop: the rate the streams negotiated (SPA_PARAM_Format), so the
+    // chain can be prepared before the first callback (M20). The audio
+    // thread keeps reporting the rate it actually runs at.
+    void note_negotiated_rate(std::uint32_t rate) noexcept
+    {
+        if (rate != 0)
+            observed_rate_.store(rate, std::memory_order_relaxed);
     }
 
     // R3: prepared at the rate the graph runs at.
@@ -365,6 +402,10 @@ private:
     bool prepare_chain(std::uint32_t rate);
     // Audio thread, after a processed cycle: applies the output latch.
     void apply_latch(PortBuffer out_left, PortBuffer out_right, std::uint32_t n) noexcept;
+    // Audio thread: the R4 hold ring (M20).
+    void hold_clear() noexcept;
+    bool hold_push(const float* left, const float* right, std::uint32_t n) noexcept;
+    void hold_emit(float* left, float* right, std::uint32_t n, std::uint32_t drop_budget) noexcept;
     // Main loop: a new prepare generation (before ready_ is set).
     void next_generation() noexcept { generation_.fetch_add(1, std::memory_order_release); }
 
@@ -401,6 +442,14 @@ private:
     std::atomic<std::uint32_t> injected_nonfinite_{0};
     std::uint32_t latch_generation_{0};             // audio thread only
     std::uint32_t latch_confirmed_{0};              // audio thread only
+    // R4 hold ring (M20), preallocated in the constructor; audio thread only.
+    std::vector<float> hold_left_;
+    std::vector<float> hold_right_;
+    std::uint32_t hold_head_{0};
+    std::uint32_t hold_count_{0};
+    bool hold_blocked_{false};                      // overflowed: no hold until the next reset
+    bool latch_ever_opened_{false};                 // the hold applies only before the first opening
+    std::atomic<std::uint32_t> hold_frames_{0};     // gauge for status
 };
 
 } // namespace ciayn::backend

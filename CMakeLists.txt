@@ -550,5 +550,14 @@ if(BUILD_TESTING)
                 ${CMAKE_CURRENT_SOURCE_DIR}/tools/ciayn-ctl
                 $<TARGET_FILE:ciayn-presets>
         )
+
+        # M20 real-device tools: approval gate, sink allow-list, rate rule,
+        # data-tree diffs, preflight blockers (no PipeWire, nothing real).
+        add_test(
+            NAME ciayn_m20_tools_test
+            COMMAND Python3::Interpreter -I
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/m20_tools_test.py
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/real
+        )
     endif()
 endif()

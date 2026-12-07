@@ -296,8 +296,44 @@ three cases:
 
 Muted cycles are counted in `latch_muted`. `get_status` reports
 `readiness {latch_engaged, r1_capture_linked, r2_output_linked, r3_prepared,
-r4_latch_open, generation}`, and its `state` is `not_ready` while the latch
-is engaged and closed (see `runtime-control.md`).
+r4_latch_open, generation, hold_frames}`, and its `state` is `not_ready`
+while the latch is engaged and closed (see `runtime-control.md`).
+
+**Prepare at negotiation (M20).** The chain is prepared when the streams
+negotiate their format (`param_changed`, main loop), at the graph clock's
+rate. The streams request the graph rate, so that rate is taken from
+`SPA_IO_Position`. Preparing then, before the stream starts, means the first
+callback of a playback finds the chain ready: no `not_ready` cycle. If the
+graph then runs at another rate, the audio thread reports it and the
+existing path applies: `rate_mismatch`, a re-prepare, a new generation, R4.
+
+**Startup hold (M20).** Until the latch has opened for the first time in
+this engine:
+- the confirming cycles still send zeros to the device;
+- their processed output (after the chain and the finite check) is kept in
+  a preallocated ring of (K + 1) × 8192 frames, 192 KB;
+- when R4 opens, the device receives the ring and then the live output, in
+  order.
+
+So the start of the first sound is not lost. The cost is up to K quanta of
+extra delay (at most 2048 samples, 42.7 ms, at 1024 / 48 kHz). That delay
+is removed by skipping exact digital silence (L = R = 0.0), at most the
+held amount; non-silent frames are never skipped.
+
+The ring:
+- never receives unprocessed input;
+- is emptied, never released, on a non-finite cycle, a new generation, the
+  output being disabled, a `not_ready` or `rate_mismatch` cycle, or a cycle
+  too large for it (that cycle is then muted as before).
+
+After the first opening, re-prepares while audio flows (reconfigure, preset
+load, rate change) keep the plain mute, so latency in normal operation is
+never changed. R4's opening rule is the same in both cases. Counters:
+- `hold_cycles`;
+- `hold_releases`;
+- `hold_drained_frames`;
+- `hold_discarded_frames`;
+- `hold_overflow`.
 
 **systemd notification.** The engine unit is `Type=notify`. The engine:
 - sends `READY=1` once R1 ∧ R2 ∧ (R3 or no audio yet) hold;
@@ -431,13 +467,27 @@ If CiAYN cannot be reached or something is left behind:
 
 ```sh
 ciayn-routing disable                       # the normal way back to direct audio
-# by hand, if the tool is gone:
+# by hand, if the tool is gone (in this order):
 rm -f "$XDG_RUNTIME_DIR"/systemd/user/wireplumber.service.d/50-ciayn-gate-guard.conf \
       ~/.config/systemd/user/wireplumber.service.d/50-ciayn-gate-guard.conf
-systemctl --user daemon-reload
-systemctl --user restart wireplumber.service   # back to the stock profile
-~/.local/lib/ciayn/current/bin/ciayn-audio --gate remove   # a gate left behind, if any
+systemctl --user daemon-reload                  # WirePlumber no longer requires the gate unit
+systemctl --user stop ciayn-audio.service       # the engine first: it would recreate the gate
+systemctl --user stop ciayn-gate.service
+systemctl --user disable ciayn-audio.service ciayn-gate.service   # persistent mode only
+systemctl --user restart wireplumber.service    # back to the stock profile
+~/.local/lib/ciayn/current/bin/ciayn-audio --gate remove   # the lingering gate node
 ```
+
+Order matters:
+- **Drop-in first.** While it is loaded, WirePlumber requires the gate unit,
+  so stopping the gate unit would stop WirePlumber too.
+- **Engine before the gate.** A running engine ensures its gate again
+  (`--smart`). The stock WirePlumber treats that gate as an ordinary smart
+  filter, so applications would keep playing through CiAYN without the
+  guard (`status`: `guard-lost`). The M20 rehearsal found this with the
+  earlier version of these steps, which did not stop the units.
+- **Persistent mode.** `disable` keeps the units from starting again at the
+  next login. In session mode, the units disappear at logout anyway.
 
 The guard files are inert while the drop-in is absent. To remove them, run
 `ciayn-routing guard uninstall`; it restores any file it set aside.

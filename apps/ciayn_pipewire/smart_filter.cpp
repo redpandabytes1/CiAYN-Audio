@@ -238,11 +238,16 @@ void playback_state(void* userdata, pw_stream_state, pw_stream_state state, cons
     stream_state("Playback (output)", *static_cast<Smart*>(userdata), state, error);
 }
 
+// Defined after on_timer(): prepares the chain when a stream negotiates its
+// format (M20), before the first callback needs it.
+void param_changed(void* userdata, std::uint32_t id, const spa_pod* param);
+
 constexpr pw_stream_events make_capture_events()
 {
     pw_stream_events e{};
     e.version = PW_VERSION_STREAM_EVENTS;
     e.state_changed = capture_state;
+    e.param_changed = param_changed;
     e.process = capture_process;
     return e;
 }
@@ -252,6 +257,7 @@ constexpr pw_stream_events make_playback_events()
     pw_stream_events e{};
     e.version = PW_VERSION_STREAM_EVENTS;
     e.state_changed = playback_state;
+    e.param_changed = param_changed;
     e.io_changed = io_changed;
     e.process = playback_process;
     return e;
@@ -405,6 +411,32 @@ void on_timer(void* userdata, std::uint64_t)
     }
     s->last_service = result;
     update_readiness(*s);
+}
+
+void param_changed(void* userdata, std::uint32_t id, const spa_pod* param)
+{
+    if (id != SPA_PARAM_Format || param == nullptr)
+        return;
+    // Main loop (stream events other than process), during negotiation and
+    // before the stream starts. The streams ask for the graph rate (rate 0
+    // in EnumFormat), so the negotiated format may not name it; the graph
+    // clock (SPA_IO_Position, set before negotiation) does.
+    auto* s = static_cast<Smart*>(userdata);
+    spa_audio_info_raw info{};
+    std::uint32_t rate = spa_format_audio_raw_parse(param, &info) >= 0 ? info.rate : 0;
+    if (rate == 0) {
+        if (const spa_io_position* pos = s->position.load(std::memory_order_acquire);
+            pos != nullptr && pos->clock.rate.num == 1)
+            rate = pos->clock.rate.denom;
+    }
+    if (rate == 0)
+        return;   // unknown: prepared at the first callback, as before
+    if (s->bridge->prepared_rate() == rate && s->bridge->is_ready())
+        return;   // a resume at the prepared rate: nothing to do (no new generation)
+    // If the graph then runs at another rate, the audio thread reports it and
+    // the chain is prepared again (rate_mismatch, new generation, R4).
+    s->bridge->note_negotiated_rate(rate);
+    on_timer(s, 0);   // the regular service path, now instead of at the next tick
 }
 
 // The PipeWire server or the transport went away (crash, restart, socket
