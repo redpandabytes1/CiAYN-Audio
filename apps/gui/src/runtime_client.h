@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
 // RuntimeClient - one connection to ciayn-audio's runtime control socket

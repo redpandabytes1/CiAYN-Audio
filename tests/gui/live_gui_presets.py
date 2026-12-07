@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Live user-preset test (Milestone 17). Manual, not CTest.
 
 Usage: live_gui_presets.py <ciayn-audio> <ciayn-presets> <work dir>

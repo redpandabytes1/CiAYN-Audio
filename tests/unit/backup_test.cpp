@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Library backup (M18 §3) and restore planning (§4.1): contents, unsafe
 // files, verification against every kind of damage, read-only preview,
 // per-entry actions, omissions and the "exact" claim.

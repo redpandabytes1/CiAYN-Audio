@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Shared probes for the M19 private-stack tests (standard library only).
 
 * the CiAYN gate (prototype of `ciayn-audio --gate ensure`) and the "ciayn"

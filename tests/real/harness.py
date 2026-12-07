@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
 """M20 measurement harness: one code path for the private rehearsal and the
 real-device sessions.
 

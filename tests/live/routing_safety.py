@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
 """M19 step 5: fail-closed routing with the real engine and the real
 ciayn-routing, on a private PipeWire + WirePlumber run as user units.
 

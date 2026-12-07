@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // ControlServer on a PollLoop with real AF_UNIX clients (single thread):
 // framing, partial reads, oversized lines, client limit, peer uid check,
 // per-client FIFO with deferred answers, idle timeout, slow-reader drop

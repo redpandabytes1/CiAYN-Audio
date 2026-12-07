@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Semantic comparison of WirePlumber's state directory (M20 P0).
 
 ~/.local/state/wireplumber is written by the user's real WirePlumber during

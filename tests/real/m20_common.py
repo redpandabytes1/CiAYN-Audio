@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Shared helpers for the M20 real-device tools (standard library only).
 
 Nothing here changes anything: it reads the PipeWire graph (pw-dump), the

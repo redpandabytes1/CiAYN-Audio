@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
 // Parsing of `ciayn-routing status --json` (pure; unit-tested).

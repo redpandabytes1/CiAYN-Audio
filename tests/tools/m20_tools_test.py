@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
 """M20 tool rules without PipeWire (standard library only):
 approval gate, sink allow-list, rate rule and EnumFormat parsing, data-tree
 diffs, preflight blockers and baseline comparison.

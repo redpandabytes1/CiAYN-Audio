@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Private PipeWire + WirePlumber session for M19 safety tests.
 
 Everything runs against a throw-away audio stack:

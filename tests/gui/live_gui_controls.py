@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Live GUI controls test for ciayn-audio-gui (Milestone 16). Manual, not CTest.
 
 Usage: live_gui_controls.py <ciayn-audio-gui> <ciayn-audio> <ciayn-presets> <work dir>

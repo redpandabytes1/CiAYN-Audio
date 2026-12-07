@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 #include "controls_self_test.h"
 
 #include "src/ciayn_controller.h"

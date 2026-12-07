@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Checks ciayn-preset-info JSON against the preset definitions (deterministic).
 
 Usage: preset_info_test.py <ciayn-preset-info>

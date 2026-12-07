@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 #include <ciayn/presets/preset_file.hpp>
 
 #include <ciayn/backend/stereo_bridge.hpp>

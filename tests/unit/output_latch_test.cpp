@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Output latch of the StereoBridge (M19): readiness R4. Deterministic, no
 // PipeWire, no threads; RT allocations and locks are counted (rt_guard).
 

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
 // User preset file format, schema v1 (M17). Pure functions: no file I/O.

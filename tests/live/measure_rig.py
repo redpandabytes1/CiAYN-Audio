@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Measurement rig for the live tests ported from the real session to a
 private PipeWire + WirePlumber (Milestone 19 follow-up).
 

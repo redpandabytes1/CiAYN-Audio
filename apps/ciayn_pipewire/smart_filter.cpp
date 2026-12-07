@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // CiAYN Audio - WirePlumber smart filter mode (v2, gate topology, M19).
 //
 // Topology:

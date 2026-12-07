@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
 // Single-instance protection for `ciayn-audio --smart` (Milestone 13).

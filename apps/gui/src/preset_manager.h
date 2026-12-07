@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
 // PresetManager - user presets for the GUI (Milestone 17, QML singleton).

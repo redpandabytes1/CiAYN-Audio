@@ -61,7 +61,7 @@ so names need no escaping and cannot cause path traversal.
   "modified": "2026-12-05T10:20:44Z",
   "revision": 3,
   "source": {"kind": "factory", "preset": "demo"},
-  "created_with": {"app": "ciayn-audio", "version": "0.1.0", "sample_rate": 48000},
+  "created_with": {"app": "ciayn-audio", "version": "1.0.0", "sample_rate": 48000},
   "parameters": { "…all 21 parameters, as get_parameters reports them…": 0 }
 }
 ```
@@ -413,7 +413,7 @@ An export **is a schema-v1 preset document** plus one top-level member:
 ```json
 "export": {"format": "ciayn-preset-export", "format_version": 1,
            "exported_at": "2026-12-05T12:00:00Z",
-           "exported_by": {"app": "ciayn-audio", "version": "0.1.0"},
+           "exported_by": {"app": "ciayn-audio", "version": "1.0.0"},
            "origin": "custom" | "factory", "factory": "demo"}
 ```
 
@@ -455,7 +455,7 @@ decompression bomb, entries addressed by validated id, never by path):
 
 ```json
 {"format": "ciayn-preset-backup", "format_version": 1, "created_at": "…",
- "created_by": {"app": "ciayn-audio", "version": "0.1.0"}, "preset_schema_version": 1,
+ "created_by": {"app": "ciayn-audio", "version": "1.0.0"}, "preset_schema_version": 1,
  "startup": {"selection": "custom:<id>", "explicit": true},
  "entries": [{"file": "<id>.json", "id": "<id>", "name": "Late night", "status": "ok",
               "schema_version": 1, "revision": 3, "bytes": 2871, "sha256": "<hex>",

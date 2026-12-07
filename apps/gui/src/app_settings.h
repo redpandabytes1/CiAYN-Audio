@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
 // GUI preferences stored with QSettings (Milestone 14): window geometry,

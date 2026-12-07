@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
 """M19 step 0b: proof of the WirePlumber gate guard (G0-G13).
 
 Everything runs on a private PipeWire + WirePlumber (private_session.py).

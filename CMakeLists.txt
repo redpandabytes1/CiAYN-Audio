@@ -1,7 +1,8 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 cmake_minimum_required(VERSION 3.24)
 
 project(CiAYN_Audio
-    VERSION 0.1.0
+    VERSION 1.0.0
     DESCRIPTION "Independent, real-time audio enhancement application"
     LANGUAGES CXX
 )
@@ -353,8 +354,11 @@ install(PROGRAMS tools/ciayn-routing tools/ciayn-ctl tools/ciayn-doctor tools/ci
 # The build tree mirrors the install layout for the routing helper, so that
 # build/bin/ciayn-audio-gui finds bin/ciayn-routing next to itself (as in the
 # install tree) and the helper finds its gate guard files and build info under
-# share/ciayn-audio. No absolute source path is compiled into any binary:
-# builds of the same commit in different directories are identical.
+# share/ciayn-audio. No absolute source path is compiled into any binary.
+# Qt's rcc also records file modification times of the (generated) QML
+# resources; with SOURCE_DATE_EPOCH set in the build environment (as
+# scripts/make-release.sh does) builds of the same commit in different
+# directories are byte-identical. Without it only ciayn-audio-gui differs.
 configure_file(tools/ciayn-routing ${CMAKE_BINARY_DIR}/bin/ciayn-routing COPYONLY)
 configure_file(packaging/wireplumber/90-ciayn-gate-guard.conf
     ${CMAKE_BINARY_DIR}/share/ciayn-audio/wireplumber/90-ciayn-gate-guard.conf COPYONLY)

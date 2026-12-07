@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
 // Local control server: AF_UNIX stream socket, newline-delimited requests.

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Protocol v1 handler (M15 §2.1) without sockets: request validation, id
 // echo, every command, deferred answers (terminal before 250 ms, or pending
 // at 250 ms), get_ticket states, waiter cleanup on disconnect/shutdown, and

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
 // The CiAYN gate (Milestone 19): `ciayn-audio --gate ensure|remove|status`

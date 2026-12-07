@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // SpscQueue: FIFO order, wrap-around, full/empty behaviour and a
 // two-thread stress run (order + checksum). Run under TSan too.
 

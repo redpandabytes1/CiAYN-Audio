@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Deterministic tests for the PipeWire-independent StereoBridge.
 // No PipeWire server, threads, sleeps or timing: in-flight callbacks are
 // simulated with StereoBridge::CallbackScope.

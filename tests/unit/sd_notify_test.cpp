@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // sd_notify (M19): datagrams to $NOTIFY_SOCKET, path and abstract sockets.
 
 #include "../../apps/ciayn_pipewire/sd_notify.hpp"

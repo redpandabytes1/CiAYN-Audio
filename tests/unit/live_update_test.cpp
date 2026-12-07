@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Per-processor live updates (M15): ramps land exactly on their targets,
 // steady state equals a freshly prepared processor, transitions stay below
 // the click metric, no stale reverb tail, limiter never exceeds the

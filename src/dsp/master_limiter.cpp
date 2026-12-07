@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 #include <ciayn/dsp/master_limiter.hpp>
 
 #include <algorithm>

@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
 # Fake ciayn-routing for the M16 live-control tests (deterministic, touches
 # nothing): routing "running" with the runtime control socket
 # $CIAYN_TEST_SOCKET (a ciayn-control-sim started by the test). `preset-info`

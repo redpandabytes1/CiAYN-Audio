@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Routing validation phases A, M, B and C of tools/routing_validation.py
 (Milestone 13), ported to a PRIVATE PipeWire + WirePlumber in the M19
 follow-up. Manual, not CTest. Needs numpy.

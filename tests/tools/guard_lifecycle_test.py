@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Gate guard file lifecycle (M19) for tools/ciayn-routing, in a temporary
 HOME: install, upgrade, user-modified files, foreign files (refusal and
 --replace with backup + restore), uninstall, and that every other file in the

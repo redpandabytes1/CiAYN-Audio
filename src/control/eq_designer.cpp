@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 #include <ciayn/control/eq_designer.hpp>
 
 #include <chrono>

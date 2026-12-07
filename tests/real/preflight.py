@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
 """M20 read-only preflight of the REAL audio session.
 
 Run before every real-device session (and at the end, with --compare, to

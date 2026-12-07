@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Live validation of CiAYN system-wide routing (Milestone 13).
 
 Usage: routing_validation.py <ciayn-audio binary> <work dir> [--no-default-switch]

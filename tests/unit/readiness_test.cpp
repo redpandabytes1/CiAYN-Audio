@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Readiness R1/R2 (M19): evaluated from node and link globals.
 
 #include "../../apps/ciayn_pipewire/readiness.hpp"

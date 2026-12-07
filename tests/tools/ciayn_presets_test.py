@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
 """ciayn-presets (M17) and preset start-up of ciayn-control-sim.
 
 Usage: ciayn_presets_test.py <ciayn-presets> <ciayn-control-sim>

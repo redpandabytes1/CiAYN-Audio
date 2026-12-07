@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Restore transaction (M18 §4): merge and replace, invalid entries
 // preserved read-only, omissions and "exact", startup rules, an error and a
 // crash at every phase with recovery (also crashing during recovery),

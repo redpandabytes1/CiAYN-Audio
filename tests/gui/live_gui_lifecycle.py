@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Live GUI lifecycle on a private PipeWire stack (Milestone 19). Manual,
 not CTest.
 

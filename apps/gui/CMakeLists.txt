@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 # CiAYN Audio - Qt6/QML desktop GUI (Milestones 14, 16). Only built with
 # -DCIAYN_BUILD_GUI=ON; DSP-only builds never look for Qt.
 

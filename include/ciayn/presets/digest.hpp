@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
 // SHA-256 (FIPS 180-4) and strict base64 (RFC 4648, standard alphabet,

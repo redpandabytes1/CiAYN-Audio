@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
 """M20 P0: the full private-stack rehearsal of the real-device procedure.
 
 Everything runs on private PipeWire + WirePlumber stacks

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Concurrency stress (M15 §6.2): a real audio thread runs
 // StereoBridge::process() continuously while the control thread hammers the
 // LiveController with live sets, EQ redesigns, reconfigurations (some with

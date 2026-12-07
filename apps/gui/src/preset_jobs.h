@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
 // PresetJobs - runs long preset-library work off the GUI thread (M18 §6.1).

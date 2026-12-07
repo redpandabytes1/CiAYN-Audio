@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // ciayn-control-sim: the complete M15 control stack (socket server,
 // protocol, LiveController, FIR design worker, StereoBridge + EffectChain)
 // driven by a simulated audio thread instead of PipeWire. Used by

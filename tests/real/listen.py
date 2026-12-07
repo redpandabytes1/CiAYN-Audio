@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
 """M20 blind listening sessions (P8): level-matched A/B/X with ratings.
 
 Subjective results only: they are written to subjective.json and are never

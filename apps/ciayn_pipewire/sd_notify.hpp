@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
 // Minimal systemd notification (M19): READY=1, WATCHDOG=1, STATUS=...,

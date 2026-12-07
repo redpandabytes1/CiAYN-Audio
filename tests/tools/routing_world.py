@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Deterministic M19 routing tests for tools/ciayn-routing: enable (E0-E4),
 retry, disable, status/safety, restart, against a simulated systemd user
 manager and PipeWire graph (FakeWorld). No real systemctl, PipeWire or

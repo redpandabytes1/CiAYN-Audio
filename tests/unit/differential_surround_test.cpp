@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 #include <ciayn/dsp/audio_block.hpp>
 #include <ciayn/dsp/audio_processor.hpp>
 #include <ciayn/dsp/differential_surround.hpp>

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // ciayn-presets: manage CiAYN user presets (M17) from the command line.
 //
 //   ciayn-presets [--preset-dir DIR] [--json] <command> ...

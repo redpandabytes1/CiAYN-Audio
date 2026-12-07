@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 #include <ciayn/dsp/fir_equalizer.hpp>
 
 #include <ciayn/dsp/param_ramp.hpp>

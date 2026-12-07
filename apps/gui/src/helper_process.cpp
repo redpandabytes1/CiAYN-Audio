@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 #include "helper_process.h"
 
 namespace ciayn::gui {

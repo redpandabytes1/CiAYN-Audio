@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
 """tools/ciayn-doctor (M19): every check and its exit status, with fake
 PipeWire/WirePlumber version commands, a fake `ciayn-routing status --json`
 and a temporary HOME (with a ciayn-install installation built from a fake

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // EngineControl (Milestone 16) against the real ciayn-control-sim:
 // discovery, live sets, coalescing, EQ request shape, own / foreign
 // supersession, rejection, pending while suspended, reconfiguration

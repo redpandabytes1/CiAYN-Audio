@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Self-test of tools/routing_validation.py's process safety (no PipeWire use).
 
 Usage: routing_validation_selftest.py <path to routing_validation.py>

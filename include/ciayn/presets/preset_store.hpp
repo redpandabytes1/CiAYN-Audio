@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
 // User preset storage (M17): one <id>.json per preset plus startup.json in

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Runtime control client (Milestone 16): newline-delimited JSON framing,
 // metadata validation, and RuntimeClient (QLocalSocket) against a scripted
 // fake server and the real ciayn-control-sim: handshake, partial and merged

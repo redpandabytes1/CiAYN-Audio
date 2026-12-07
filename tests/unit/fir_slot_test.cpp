@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // FIR slot pipeline under concurrency (M15 §5): 10 000 rapid EQ requests
 // from the control thread while a real audio thread processes continuously.
 //

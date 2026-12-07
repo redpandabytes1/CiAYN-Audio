@@ -23,7 +23,11 @@ An independent, cross-platform audio enhancement application.
 
 ## Current status
 
-**Milestone 19: Installation & Safe Routing v1.**
+**Release 1.0.0** (Milestone 20: real-device validation and release). See
+[CHANGELOG.md](CHANGELOG.md), the
+[release notes](docs/release/RELEASE-NOTES-1.0.0.md) (including known
+limitations), the [user guide](docs/user-guide.md) and the
+[real-device validation report](docs/validation/m20-real-device-report.md).
 
 | Milestone | Result |
 |---|---|
@@ -36,6 +40,7 @@ An independent, cross-platform audio enhancement application.
 | M16 | The GUI's effect pages control the running engine live through the runtime-control API: every parameter, the EQ band editor, presets without a restart, a confirmation for changes that need a short reconfiguration, and the limiter's live gain reduction. Each change shows only what the engine reported (pending, applied, rejected, …). See [docs/architecture/gui.md](docs/architecture/gui.md#gui-v2-live-controls-milestone-16). |
 | M18 | Preset import, export and backup: single-preset export and previewed import with explicit conflict rules, a checksummed whole-library backup, and a transactional restore (merge or replace, safety snapshot, crash recovery, every omission listed). The engine detects a preset replaced outside the GUI by itself. Long operations run in the background in the GUI. See [docs/architecture/presets.md](docs/architecture/presets.md#import-export-backup-and-restore-m18). |
 | M19 | Fail-closed routing and user-local installation. While routing is on, applications are processed or silent, never played around CiAYN unprocessed (except by an explicit Bypass or Stop). This is enforced by a lingering *gate* sink, a WirePlumber gate guard hook (opt-in, user-level), engine readiness with an output latch, `sd_notify` / watchdog units, and safety states with Retry. `tools/ciayn-install` installs into a versioned `~/.local/lib/ciayn` with upgrade, rollback and uninstall; `tools/ciayn-doctor` diagnoses read-only. See [docs/architecture/system-routing.md](docs/architecture/system-routing.md) and [docs/architecture/installation.md](docs/architecture/installation.md). |
+| M20 | Real-device validation on a Fedora laptop (built-in speakers, AAC Bluetooth earbuds) and release 1.0.0: startup-safe output (prepare at format negotiation, startup R4 hold), `ciayn-routing status` reports the engine's live preset, reproducible binaries, `--version` everywhere, GPL-3.0-or-later. See [docs/validation/m20-real-device-report.md](docs/validation/m20-real-device-report.md). |
 | M17 | User presets: versioned JSON files in `~/.config/CiAYN/presets`, written atomically. They are loaded into the running engine as one complete configuration without a restart, and the *startup preset* is restored before the first audio cycle, including after a crash restart. Managed from the GUI's Presets card, `ciayn-presets` and `ciayn-ctl`. See [docs/architecture/presets.md](docs/architecture/presets.md). |
 
 ## Build instructions
@@ -191,3 +196,17 @@ Where M19 changed the behaviour, the ported assertions are inverted to the
 fail-closed one, never dropped: a stopped or crashed engine leaves
 applications muted in the gate (M13–M18 expected them to play directly).
 See [system-routing.md](docs/architecture/system-routing.md#validation).
+
+## License
+
+CiAYN Audio is free software: you can redistribute it and/or modify it under
+the terms of the GNU General Public License as published by the Free Software
+Foundation, either version 3 of the License, or (at your option) any later
+version (`SPDX-License-Identifier: GPL-3.0-or-later`). It is distributed in
+the hope that it will be useful, but WITHOUT ANY WARRANTY; see
+[LICENSE](LICENSE) for the full text.
+
+CiAYN Audio contains no third-party source code. It links dynamically against
+system libraries: Qt 6 (LGPL-3.0 / GPL), PipeWire and SPA (MIT) and the C++
+standard library (GPL-3.0 with the GCC Runtime Library Exception), all
+compatible with GPL-3.0-or-later.

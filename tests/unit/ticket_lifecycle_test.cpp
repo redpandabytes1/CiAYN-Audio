@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Ticket lifecycle (M15 §4, §5): a ticket is "applied" only after the audio
 // thread processed a block with all of its values; values replaced before
 // they reached audio are "superseded" (naming the replacement); failed

@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
 # Fake ciayn-routing for the GUI startup test (deterministic, touches nothing):
 # a canned status report; `preset-info` runs the real ciayn-preset-info
 # ($CIAYN_PRESET_INFO) so the effect pages show real preset values.

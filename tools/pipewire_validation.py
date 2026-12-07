@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Runtime validation of the ciayn-audio PipeWire filter (Milestone 12).
 
 Safe by construction:

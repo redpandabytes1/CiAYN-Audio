@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 #include <ciayn/dsp/audio_processor_chain.hpp>
 
 #include <cmath>

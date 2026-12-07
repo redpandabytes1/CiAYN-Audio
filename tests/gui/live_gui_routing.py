@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Live GUI routing test for ciayn-audio-gui (Milestone 14; ported to the
 private PipeWire stack in the M19 follow-up). Manual, not CTest.
 

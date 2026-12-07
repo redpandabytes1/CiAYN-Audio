@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Gate model (M19): properties, identity checks and the ensure plan.
 
 #include "../../apps/ciayn_pipewire/gate_model.hpp"

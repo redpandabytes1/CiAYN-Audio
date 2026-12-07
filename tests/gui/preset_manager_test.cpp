@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // PresetManager and the EngineControl preset hooks (Milestone 17), against
 // the real ciayn-control-sim and temporary preset directories (never the
 // user's): the listing with invalid / incompatible rows, name rules,

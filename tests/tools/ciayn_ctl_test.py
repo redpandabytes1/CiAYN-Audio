@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
 """ciayn-ctl and protocol v1 against ciayn-control-sim (no PipeWire).
 
 Usage: ciayn_ctl_test.py <ciayn-control-sim> <tools/ciayn-ctl>

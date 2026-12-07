@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
 // EngineControl - the GUI's live connection to the running ciayn-audio

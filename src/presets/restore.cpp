@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // The restore transaction, its journal, crash recovery and the read-only
 // pre-restore view (M18 §4.2–4.5).
 //

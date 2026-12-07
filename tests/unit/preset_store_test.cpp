@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // User preset storage (M17): operations, conflicts, atomic writes with
 // injected faults, hostile files, deletion of the active / startup preset
 // and concurrent startup resolution. Everything happens in a private

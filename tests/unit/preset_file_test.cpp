@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // User preset file format (M17): round trips, validation, compatibility.
 
 #include <ciayn/control/param_json.hpp>

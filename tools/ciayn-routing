@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
 """ciayn-routing - control CiAYN system-wide audio routing (M13, fail-closed since M19).
 
 While routing is enabled, every application stream without an explicit

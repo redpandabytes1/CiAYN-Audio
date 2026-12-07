@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
 """ciayn-install - user-local installation of CiAYN Audio (M19).
 
 Installs a built tree (cmake --install) into a versioned directory under

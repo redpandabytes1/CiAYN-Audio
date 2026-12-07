@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Parameter registry (M15 §2.1, §7): stable ids, ranges equal to the DSP
 // core's own validation limits, defaults equal to the neutral preset,
 // classes per the support matrix, exact boundaries accepted, values outside

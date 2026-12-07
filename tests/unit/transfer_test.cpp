@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Preset import / export (M18 §1–2): round trips, factory exports,
 // conflicts, refused inputs, migration, fingerprints, output safety. All
 // files live in a private mkdtemp tree.

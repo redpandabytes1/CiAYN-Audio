@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
 // Runtime control (M15) inside ciayn-audio: the control socket on the

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 #include "status_parser.h"
 
 #include <QJsonArray>

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 #include <ciayn/dsp/linear_smoother.hpp>
 
 #include "test_check.hpp"

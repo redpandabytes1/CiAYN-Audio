@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Live validation of the runtime control API (Milestone 15).
 
 Usage: control_validation.py <ciayn-audio binary> <tools/ciayn-ctl> <work dir>

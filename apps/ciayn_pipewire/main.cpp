@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // CiAYN Audio - native PipeWire stereo filter (v1).
 //
 // A pw_filter with stereo DSP ports (FL/FR in, FL/FR out) that runs every

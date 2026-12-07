@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
 // Whole-library backup and restore planning (M18 §3–4.1). Qt-free.

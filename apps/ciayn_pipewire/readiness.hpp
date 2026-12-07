@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
 // Readiness R1/R2 of the smart-mode engine (M19), PipeWire-free: evaluated

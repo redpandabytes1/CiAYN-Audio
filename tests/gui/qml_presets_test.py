@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
 """QML preset workflow test (Milestone 17), run by CTest.
 
 Starts ciayn-control-sim on a socket in a private 0700 directory with a

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Complete-configuration loads (M17 §3): load_config is all or nothing on
 // each of its paths (nothing / live batch / staged EQ composite /
 // reconfigure), the preset identity and "modified" state, adopt / detach,

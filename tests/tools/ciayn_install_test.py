@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
 """tools/ciayn-install (M19) in a temporary HOME: refusal of test-hook and
 incomplete builds, a real `cmake --install` of the build (production files
 only), launchers, desktop entry and icon, idempotent re-install, upgrade,

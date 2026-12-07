@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 #include <ciayn/presets/backup.hpp>
 
 #include <ciayn/presets/digest.hpp>

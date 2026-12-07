@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
 """M19 step 0a: gate topology and object.linger checks (L1-L7, L10).
 
 Proves, on a private PipeWire + WirePlumber (private_session.py), the

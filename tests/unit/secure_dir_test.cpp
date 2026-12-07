@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Secure control-socket location, stable lock inode, stale-socket recovery
 // and concurrent startup. Everything happens in a private temporary tree
 // created with mkdtemp and removed at the end.

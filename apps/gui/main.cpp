@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // ciayn-audio-gui - CiAYN Audio desktop GUI (Milestone 14; live controls
 // since Milestone 16).
 //

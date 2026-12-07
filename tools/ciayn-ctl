@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
 """ciayn-ctl - talk to a running ciayn-audio over its control socket (M15).
 
 Protocol v1: newline-delimited JSON over a user-only AF_UNIX socket

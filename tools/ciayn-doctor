@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
 """ciayn-doctor - read-only diagnosis of a CiAYN Audio installation (M19).
 
 Checks, without changing anything (no file is written, no service is started,

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
 // Control protocol v1 (M15 §2.1): newline-delimited JSON over the control

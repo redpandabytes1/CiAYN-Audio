@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Runs a PipeWire validation script unchanged against a PRIVATE PipeWire +
 WirePlumber (M19 follow-up). Manual, not CTest.
 

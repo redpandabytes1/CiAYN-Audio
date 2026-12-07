@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Live preset transfer test (Milestone 18): the real GUI on the real engine.
 Manual, not CTest.
 

@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
 # Fake M19 ciayn-routing for the GUI state test (deterministic, touches
 # nothing outside $CIAYN_FAKE_STATE): "safety" from $CIAYN_FAKE_STATE/safety
 # (default off), the gate guard ($CIAYN_FAKE_STATE/guard = installed), a

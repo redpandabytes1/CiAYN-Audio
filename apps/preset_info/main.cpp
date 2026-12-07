@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // ciayn-preset-info - describes a CiAYN preset as JSON (Milestone 14).
 //
 // Builds an OFFLINE EffectChain in this short-lived process with the same

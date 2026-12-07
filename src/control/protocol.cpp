@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 #include <ciayn/control/protocol.hpp>
 #include <ciayn/control/param_json.hpp>
 

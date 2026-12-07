@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // SHA-256 and base64 (M18): NIST vectors, sha256sum cross-check, strict
 // decoding.
 

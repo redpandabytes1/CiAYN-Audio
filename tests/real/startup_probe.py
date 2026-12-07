@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
 """M20 P0: where does the silent interval at playback start come from?
 
 Private stack only (measure_rig.Rig); the real session is only read (by the

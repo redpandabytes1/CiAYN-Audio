@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Deterministic tests for tools/ciayn-routing (no PipeWire, no systemctl).
 
 Install/uninstall run in a temporary fake HOME; graph analysis runs on

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Qt Test suite for the GUI controller (Milestone 14).
 //
 // A stateful fake `ciayn-routing` shell script in a temporary directory

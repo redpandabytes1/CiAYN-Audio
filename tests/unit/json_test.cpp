@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // JSON parser/writer: valid and invalid corpora, limits, UTF-8, round trips
 // and a deterministic mutation fuzz (run under ASan/UBSan too).
 
