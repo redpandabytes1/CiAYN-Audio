@@ -11,6 +11,7 @@ import importlib.util
 import io
 import json
 import os
+import shutil
 import sys
 import tempfile
 
@@ -396,6 +397,95 @@ def test_status_details(cr):
           "status.control_socket: from --control-socket / default path, none when disabled or unknown")
 
 
+def _fake_engine(path, identity):
+    """A minimal ciayn-audio control socket: answers get_status with
+    `identity` (the engine's preset identity fields)."""
+    import socket
+    import threading
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(path)
+    srv.listen(8)
+
+    def serve():
+        while True:
+            try:
+                c, _ = srv.accept()
+            except OSError:
+                return
+            with c:
+                data = b""
+                while not data.endswith(b"\n"):
+                    chunk = c.recv(4096)
+                    if not chunk:
+                        break
+                    data += chunk
+                result = dict({"state": "running", "observed_rate": 48000, "readiness": {}}, **identity)
+                c.sendall((json.dumps({"v": 1, "id": 1, "ok": True, "result": result}) + "\n").encode())
+    threading.Thread(target=serve, daemon=True).start()
+    return srv
+
+
+def test_running_preset(cr):
+    argv = ["/x/ciayn-audio", "--smart", "--preset", "neutral"]
+    f = cr.running_preset_of
+    check(f({"preset": "demo", "preset_source": "factory"}, argv, True) == ("demo", "engine"),
+          "running preset: the engine's live factory preset wins over the command line")
+    check(f({"preset": "Warm", "preset_source": "custom", "preset_id": "ab12"}, argv, True) == ("custom:ab12", "engine"),
+          "running preset: a saved user preset is reported as custom:<id>")
+    check(f({"preset": "unsaved", "preset_source": "unsaved"}, argv, True) == ("unsaved", "engine"),
+          "running preset: a modified/detached configuration is reported as unsaved")
+    check(f(None, argv, True) == ("neutral", "command-line")
+          and f(None, ["/x/ciayn-audio", "--preset", "custom:ff00"], True) == ("custom:ff00", "command-line")
+          and f({"state": "running"}, argv, True) == ("neutral", "command-line"),
+          "running preset: without the engine's identity the command line is used (source command-line)")
+    check(f({"preset": "demo", "preset_source": "factory"}, argv, False) == (None, None) and f(None, None, False) == (None, None),
+          "running preset: none when the engine is not running")
+
+    # status_report end to end: a running engine (graph) whose control socket
+    # reports a live preset different from its command line.
+    import argparse
+    g = base_graph() + [link(1, 30, 20), link(2, 21, 10)]
+    for o in g:
+        if o.get("id") == 21:
+            o["info"]["props"]["client.id"] = 85
+    g.append({"id": 85, "type": "PipeWire:Interface:Client",
+              "info": {"props": {"application.name": "ciayn-audio", "application.process.id": 4242}}})
+    saved = (cr.pw_dump, cr.running_argv)
+    tmp = tempfile.mkdtemp(prefix="ciayn-rt-")
+    sock = os.path.join(tmp, "control.sock")
+    args = argparse.Namespace(json=True, no_systemctl=True, guard_source=None)
+    try:
+        cr.pw_dump = lambda: g
+        cr.running_argv = lambda pid: ["/x/ciayn-audio", "--smart", "--preset", "neutral", "--control-socket", sock]
+        paths, names = cr.Paths(os.path.join(tmp, "home")), cr.Names()
+        srv = _fake_engine(sock, {"preset": "demo", "preset_source": "factory", "preset_id": None,
+                                  "preset_modified": False})
+        r = cr.status_report(args, paths, names)
+        check(r["running"] and r["running_preset"] == "demo" and r["running_preset_source"] == "engine"
+              and r["startup_preset"] == "neutral" and r["preset_modified"] is False,
+              "status: after a live preset change the engine's preset is reported (not the startup argument)")
+        srv.close()
+        os.unlink(sock)
+        srv = _fake_engine(sock, {"preset": "unsaved", "preset_source": "unsaved", "preset_modified": True})
+        r = cr.status_report(args, paths, names)
+        check(r["running_preset"] == "unsaved" and r["preset_modified"] is True,
+              "status: an unsaved live configuration is reported as unsaved, modified")
+        srv.close()
+        os.unlink(sock)
+        r = cr.status_report(args, paths, names)
+        check(r["running_preset"] == "neutral" and r["running_preset_source"] == "command-line"
+              and r["control_socket"] is None,
+              "status: control socket unavailable -> the startup argument, marked command-line")
+        cr.pw_dump = lambda: [n for n in base_graph() if n["id"] not in (20, 21)]
+        r = cr.status_report(args, paths, names)
+        check(not r["running"] and r["running_preset"] is None and r["running_preset_source"] is None
+              and r["startup_preset"] is None and r["preset_modified"] is None,
+              "status: engine inactive -> no running preset")
+    finally:
+        cr.pw_dump, cr.running_argv = saved
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def test_status_unavailable(cr):
     import argparse
     saved = cr.pw_dump
@@ -412,7 +502,8 @@ def test_status_unavailable(cr):
         cr.pw_dump = saved
     d = json.loads(out.getvalue())
     check(rc == 3 and d["pipewire"] == "unavailable" and not d["running"] and d["outputs"] == []
-          and "PipeWire" in d["error"] and d["control_socket"] is None
+          and "PipeWire" in d["error"] and d["control_socket"] is None and d["running_preset"] is None
+          and d["running_preset_source"] is None
           and d["safety"] == "off",
           "status --json with PipeWire unavailable: exit 3 and a complete JSON report")
 
@@ -519,6 +610,7 @@ def main():
     test_wants_link_and_unit_hardening(cr)
     test_graph_analysis(cr)
     test_status_details(cr)
+    test_running_preset(cr)
     test_status_unavailable(cr)
     test_preset_info(cr)
     test_presets_m17(cr)

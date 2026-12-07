@@ -645,6 +645,30 @@ def preset_from_argv(argv):
     return "neutral"
 
 
+def running_preset_of(engine, argv, running):
+    """(running preset, its source) of the engine.
+
+    The engine's own preset identity (control socket get_status) is
+    authoritative: a live preset load (ciayn-ctl preset, the GUI) changes it
+    without restarting the engine, so the command line only tells what the
+    engine started with. Factory presets are reported by name, saved user
+    presets as custom:<id>, a modified or detached configuration as
+    "unsaved". Without a reachable control socket the command line is the
+    best available answer (source "command-line"). None when not running."""
+    if not running:
+        return None, None
+    if isinstance(engine, dict) and isinstance(engine.get("preset"), str):
+        source = engine.get("preset_source")
+        if source == "custom" and engine.get("preset_id"):
+            return f"custom:{engine['preset_id']}", "engine"
+        if source == "unsaved":
+            return "unsaved", "engine"
+        if source == "factory":
+            return engine["preset"], "engine"
+    preset = preset_from_argv(argv)
+    return preset, ("command-line" if preset is not None else None)
+
+
 def control_socket_from_argv(argv, environ=None):
     """The runtime control socket (M15) of a running ciayn-audio, from its
     arguments: --control-socket PATH, 'none' (disabled) or the default
@@ -1553,14 +1577,18 @@ def status_report(args, paths, names):
     report["installed"] = load_manifest(paths) is not None
     if dump is not None:
         argv = running_argv(report["process_id"]) if report["process_id"] else None
-        report["running_preset"] = preset_from_argv(argv) if report["engine_running"] else None
         sock = control_socket_from_argv(argv)
         report["control_socket"] = sock if socket_present(sock) else None
         eng = engine_status(report["control_socket"]) if report["control_socket"] else None
         report["engine"] = {"state": eng.get("state"), "observed_rate": eng.get("observed_rate"),
                             "readiness": eng.get("readiness")} if eng else None
+        running = bool(report["engine_running"])
+        report["running_preset"], report["running_preset_source"] = running_preset_of(eng, argv, running)
+        report["startup_preset"] = preset_from_argv(argv) if running else None
+        report["preset_modified"] = eng.get("preset_modified") if running and eng else None
     else:
         report["engine"] = None
+        report["running_preset_source"] = report["startup_preset"] = report["preset_modified"] = None
     routing = current_routing(paths, names)
     report["routing_mode"] = routing.mode if routing else None
     systemctl = not args.no_systemctl

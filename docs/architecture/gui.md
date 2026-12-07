@@ -77,7 +77,9 @@ print JSON, so the GUI parses each of them:
 | Sample rate | CiAYN's negotiated format if it carries a rate, otherwise the graph clock. CiAYN runs at the graph clock, so in practice the source is `graph-clock`. |
 | Graph quantum | The graph |
 | Reported DSP latency | `SPA_PARAM_ProcessLatency` on `ciayn-audio-output`. Published only after the chain is prepared, i.e. once audio has flowed. Until then the GUI shows the expected latency from `preset-info` and labels it "expected". |
-| Running preset | From the process's `--preset` argument. The process is found through the owning PipeWire client (node `client.id` → client `application.process.id`). |
+| Running preset (`running_preset`) | The engine's own preset identity from its control socket (`get_status`): the factory name, `custom:<id>` for a saved user preset, or `unsaved` for a modified configuration. Live loads (`ciayn-ctl preset`, the GUI) are therefore reflected without an engine restart (fixed in 1.0.0; before, the startup argument was reported). `running_preset_source` is `engine`. If the control socket cannot be reached, the process's `--preset` argument is reported instead, with source `command-line`. The process is found through the owning PipeWire client (node `client.id` → client `application.process.id`). All of these are null when the engine is not running. |
+| Startup preset (`startup_preset`) | The process's `--preset` argument, i.e. what the engine started with |
+| `preset_modified` | From the engine: the live configuration differs from the loaded preset |
 | Outputs | All `Audio/Sink` devices except CiAYN, plus the current default |
 | CiAYN's target | `ciayn_output_to` |
 
