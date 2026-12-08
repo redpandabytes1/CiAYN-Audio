@@ -3,7 +3,7 @@
 All notable changes to CiAYN Audio. Versions follow
 [Semantic Versioning](https://semver.org/).
 
-## [1.1.0] - unreleased (release candidate)
+## [1.1.0] - 2026-12-08
 
 Effect controls. See
 [docs/release/RELEASE-NOTES-1.1.0.md](docs/release/RELEASE-NOTES-1.1.0.md).
@@ -52,6 +52,22 @@ At default settings the output is bit-identical to 1.0.0.
   schema: an older-schema preset recorded as `ok` is now accepted when it
   parses as `upgraded` (the recorded status stays covered by the
   manifest).
+
+### Validated
+- Real devices (Fedora 45 laptop: built-in speakers and Bluetooth AAC
+  earbuds): all five switches click-free, every new limiter and surround
+  control measured as specified, constant latency, 0 xruns, and the
+  output follows a default-output switch without a WirePlumber restart.
+  Details in the release notes.
+
+### Known limitations
+- All 1.0.0 [known limitations](docs/release/RELEASE-NOTES-1.0.0.md#known-limitations)
+  still apply (for example, enabling routing restarts WirePlumber once and
+  drops connected Bluetooth audio; connect Bluetooth after enabling).
+- With the limiter switched off there is **no peak limiting**, and output
+  gain and pan are inactive (by design; the GUI warns).
+- Presets saved by 1.1 (schema 2) are listed as `incompatible` by 1.0.0
+  after a rollback and left untouched; 1.0 presets keep working in 1.1.
 
 ## [1.0.0] - 2026-12-07
 

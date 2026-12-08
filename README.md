@@ -77,7 +77,8 @@ git clone https://github.com/redpandabytes1/CiAYN-Audio.git
 cd CiAYN-Audio
 ```
 
-Releases (source archive, checksums): <https://github.com/redpandabytes1/CiAYN-Audio/releases>.
+Releases (source archive, Fedora 45 x86_64 binary bundle, checksums):
+<https://github.com/redpandabytes1/CiAYN-Audio/releases>.
 
 ## Installation (M19)
 

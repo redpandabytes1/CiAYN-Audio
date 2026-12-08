@@ -1,6 +1,6 @@
 # CiAYN Audio 1.1.0: release notes
 
-**Status:** release candidate (not yet released). **License:**
+**Status:** released 2026-12-08. **License:**
 GPL-3.0-or-later (see `LICENSE`). **Source:** `ciayn-audio-1.1.0.tar.gz`,
 with its `SHA256SUMS`.
 
@@ -63,7 +63,7 @@ Signal paths and formulas: [docs/architecture/dsp-core.md](../architecture/dsp-c
 protocol: [runtime-control.md](../architecture/runtime-control.md);
 presets: [presets.md](../architecture/presets.md).
 
-## Validation summary (release candidate)
+## Validation summary
 
 All on build trees, isolated HOMEs and private PipeWire stacks; nothing
 was installed on the test machine and its audio session was only read.
@@ -91,10 +91,40 @@ Per stage (demo): equalizer 0.75 %, reverb 0.24 %, clarity 0.20 %,
 limiter 0.06 %, surround 0.06 % (0.07 % with delay, reverse, mix and
 low-pass active).
 
-### Not yet validated
+### Real-device validation
 
-Real-device validation (speakers and Bluetooth earbuds, listening tests)
-of this release candidate is pending.
+On a Fedora 45 laptop (built-in speakers; Bluetooth earbuds over A2DP
+with AAC), with the release candidate installed per user:
+
+| Check | Speakers | Bluetooth earbuds |
+|---|---|---|
+| Five switches on/off, click metric (limit 1.5) | worst 1.073 | worst 1.071 |
+| All effects off | exact identity | exact identity |
+| Latency | 751 samples in every state | 751 samples in every state |
+| Limiter output gain ±6 dB / pan / threshold −12 dBFS | exact / exact / −12.00 dBFS held | exact / exact / −12.00 dBFS held |
+| Limiter off: gain and pan inactive | exact | exact |
+| Surround delay, reverse, mix, low-pass (depth 0, sample-exact) | pass | 27/27 |
+| Reverb wet, dry, decay, damping, width, pre-delay, room size | as specified | live controls as specified |
+| xruns on CiAYN and device nodes | 0 | 0 |
+| Engine CPU (mean, one core, demo preset plus measurement load) | 3.4 % | 2.7 % |
+| Output switch speakers ↔ earbuds | — | no WirePlumber restart; CiAYN output follows |
+
+Listening on both devices: no artefacts reported. Disabling routing
+returned direct audio in 0.75 s without a WirePlumber restart.
+
+## Known limitations
+
+- All 1.0.0 [known limitations](RELEASE-NOTES-1.0.0.md#known-limitations)
+  still apply. In particular, enabling routing restarts WirePlumber once
+  and drops connected Bluetooth audio: disconnect Bluetooth, enable, then
+  connect and select it. The Bluetooth headset microphone (HFP) is not
+  validated.
+- With the limiter switched off there is **no peak limiting**; output
+  gain and pan are inactive (by design; the GUI shows a warning).
+- Reverb room size and pre-delay, equalizer bands and preset switches
+  still reconfigure with a short, muted gap.
+- After a rollback to 1.0.0, presets saved by 1.1 are listed as
+  `incompatible` and left untouched.
 
 ## Upgrading from 1.0.0
 

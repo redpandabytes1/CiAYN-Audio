@@ -1,4 +1,4 @@
-# CiAYN Audio 1.0.0: user guide
+# CiAYN Audio 1.1.0: user guide
 
 CiAYN Audio processes your desktop's playback audio. Its effects are a
 limiter, an FIR equalizer, differential surround, reverb and a clarity
@@ -11,7 +11,9 @@ never played unprocessed. The exceptions are an explicit **Bypass** or
 **Stop**.
 
 Before you rely on it, read the
-[known limitations](release/RELEASE-NOTES-1.0.0.md#known-limitations).
+[known limitations](release/RELEASE-NOTES-1.0.0.md#known-limitations)
+(they still apply to 1.1.0) and the
+[1.1.0 limitations](release/RELEASE-NOTES-1.1.0.md#known-limitations).
 Pay particular attention to the Bluetooth note in this guide.
 
 ## 1. Requirements
@@ -38,6 +40,11 @@ sudo dnf install gcc-c++ cmake make pkgconf-pkg-config \
 `python3-numpy` is needed only for the audio-measuring live test suites.
 
 ## 2. Build and install
+
+On Fedora 45 x86_64 you can instead install the prebuilt binary bundle
+(`ciayn-audio-1.1.0-fedora45-x86_64.tar.gz` on the
+[releases page](https://github.com/redpandabytes1/CiAYN-Audio/releases));
+its `README-BUNDLE.md` has the steps. It uses the same per-user installer.
 
 From the release archive (or a checkout):
 
@@ -121,7 +128,7 @@ and `~/.local/share/wireplumber/scripts/ciayn/gate-guard.lua`.
     next login.
 - Routing is per session by default: it is off again after you log out.
   `enable --persistent` keeps it across logins. **That mode was not
-  validated on real hardware for 1.0.0**; see the release notes.
+  validated on real hardware for 1.0.0 or 1.1.0**; see the release notes.
 
 **Safety states** (`ciayn-routing status`, the GUI status pill):
 
@@ -338,7 +345,7 @@ can remove the empty directories with `rmdir`.
 
 | Symptom | Check / fix |
 |---|---|
-| `enable` refuses: WirePlumber version | CiAYN 1.0.0 supports WirePlumber 0.5.19 only. Keep routing off. Use a CiAYN release tested with your version. |
+| `enable` refuses: WirePlumber version | CiAYN 1.0.0 and 1.1.0 support WirePlumber 0.5.19 only. Keep routing off. Use a CiAYN release tested with your version. |
 | Audio muted, state `failed` | `ciayn-routing status` shows `failure {step, detail}`. Use **Retry**, or `ciayn-routing disable` for direct audio. Then run `ciayn-doctor`. |
 | State `guard-lost` | WirePlumber runs without the guard (for example, the drop-in was removed by hand). Run `ciayn-routing disable`, then `enable`. |
 | An application is silent while others play | It may have chosen an explicit output device. It is **held** while CiAYN is on (listed by `status`/doctor). Move it to the default output, or Bypass. |
