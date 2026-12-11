@@ -38,6 +38,7 @@ import os
 import signal
 import subprocess
 import sys
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
@@ -139,14 +140,33 @@ class RealSessionGuard:
         snap["real_graph_ciayn"] = self.real_graph_ciayn()
         return snap
 
+    # A one-shot `pw-metadata` query can return before WirePlumber's metadata
+    # has been received: measured 3 misses in 300 reads under full CPU load
+    # (0 in 300 idle), which made a set default read as None. A missing key is
+    # therefore re-read a bounded number of times; a key that is really gone
+    # stays gone on every read and still returns None. A value that is read is
+    # returned as is (a wrong value is never retried away).
+    CONFIGURED_DEFAULT_READS = 5
+    CONFIGURED_DEFAULT_RETRY_S = 0.2
+
     @staticmethod
-    def real_configured_default():
-        """default.configured.audio.sink of the real session (read-only)."""
+    def _read_configured_default_once():
         r = subprocess.run(["pw-metadata", "0", "default.configured.audio.sink"], capture_output=True,
                            text=True, timeout=10, env=_real_env())
         for line in r.stdout.splitlines():
             if "key:'default.configured.audio.sink'" in line and "value:'" in line:
                 return line.split("value:'", 1)[1].split("'", 1)[0]
+        return None
+
+    @classmethod
+    def real_configured_default(cls):
+        """default.configured.audio.sink of the real session (read-only)."""
+        for attempt in range(cls.CONFIGURED_DEFAULT_READS):
+            value = cls._read_configured_default_once()
+            if value is not None:
+                return value
+            if attempt + 1 < cls.CONFIGURED_DEFAULT_READS:
+                time.sleep(cls.CONFIGURED_DEFAULT_RETRY_S)
         return None
 
     @staticmethod

@@ -504,7 +504,19 @@ def phase_b(binary, work):
         time.sleep(1.0)
         mark("bypass off")
         cr.set_bypass(False, quiet=True)
-        g, t = wait_for(lambda g: g.targets("ciayn-val-play") == {"ciayn-audio-sink"}, 5)
+        # Wait (same 5 s deadline) for the whole path to be restored, not only
+        # the player -> gate link: the engine's output must be relinked to the
+        # current output and the graph healthy. Waiting on the first link
+        # alone could sample the graph while the output link was still being
+        # restored (a false failure in an RC3 rerun). A restoration that does
+        # not complete within the deadline still fails, with its issues shown.
+        g, t = wait_for(lambda g: g.targets("ciayn-val-play") == {"ciayn-audio-sink"}
+                        and sink_targets(g, "ciayn-audio-output") == {"ciayn-test-B"}
+                        and g.report["healthy"], 5)
+        if t is None:
+            diag("B bypass off", targets=g.targets("ciayn-val-play"),
+                 out_to=sink_targets(g, "ciayn-audio-output"), healthy=g.report["healthy"],
+                 bypassed=g.report["bypassed"], issues=g.report["issues"])
         check(t is not None and g.report["healthy"],
               f"B: bypass off -> through CiAYN again in {(t or 0) * 1e3:.0f} ms")
 
