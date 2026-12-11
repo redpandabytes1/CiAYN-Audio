@@ -4,6 +4,7 @@
 // simulated with StereoBridge::CallbackScope.
 
 #include <ciayn/backend/stereo_bridge.hpp>
+#include <ciayn/dsp/denormal_guard.hpp>
 #include <ciayn/dsp/effect_chain.hpp>
 
 #include "test_check.hpp"
@@ -500,6 +501,56 @@ void test_non_finite()
     check(ok, "NaN/inf input gives finite output, identical to processing silence");
 }
 
+// Subnormal (denormal) input, e.g. the tail of a player's fade-out, must not
+// reach the arithmetic as subnormals: on x86 every operation on one takes a
+// slow path, and the 8191-tap EQ then needs ~90 ms for a 21 ms cycle, so the
+// real-time thread never sleeps and the kernel's RLIMIT_RTTIME kills the
+// engine (2026-12-11). process() flushes subnormals to zero (FTZ/DAZ) for the
+// duration of the callback and restores the caller's mode afterwards.
+// Deterministic: checks the values and the mode, not the time.
+void test_subnormal_input()
+{
+    constexpr std::uint32_t n = 1024;
+    StereoBridge bridge;
+    static_cast<void>(ciayn::backend::apply_preset(bridge.chain(), Preset::demo));
+    ciayn::dsp::FirEqualizerConfig eq;
+    eq.tap_count = ciayn::dsp::FirEqualizerConfig::max_tap_count;
+    eq.bands = {{1000.0, 6.0, 1.0}, {60.0, 5.0, 2.0}};
+    const bool configured = bridge.chain().equalizer().set_config(eq) == ciayn::dsp::FirEqError::none;
+    {   // as start(), without re-applying the preset (it would replace the EQ)
+        Outputs out(64);
+        std::vector<float> z(64, 0.0F);
+        static_cast<void>(bridge.process(input(z, 0, 64), input(z, 0, 64), out.l(), out.r(), 64, 1, kRate));
+        static_cast<void>(bridge.service());
+    }
+
+    std::vector<float> tiny(n);
+    for (std::uint32_t i = 0; i < n; ++i)
+        tiny[i] = (i % 2 == 0 ? 1.0F : -1.0F) * 1e-40F * static_cast<float>(1 + i % 7);
+    const bool input_subnormal = std::fpclassify(tiny[1]) == FP_SUBNORMAL;
+
+    using ciayn::dsp::DenormalGuard;
+    const auto mode_before = DenormalGuard::control(DenormalGuard::current_mode());
+    bool processed = true;
+    std::size_t subnormal_out = 0;
+    for (int c = 0; c < 12; ++c) {   // > 8191 taps + latency: the EQ history is all subnormal
+        Outputs out(n);
+        processed = processed
+            && bridge.process(input(tiny, 0, n), input(tiny, 0, n), out.l(), out.r(), n, 1, kRate)
+                == CallbackStatus::processed;
+        for (std::uint32_t i = 0; i < n; ++i)
+            subnormal_out += (std::fpclassify(out.left[i]) == FP_SUBNORMAL)
+                + (std::fpclassify(out.right[i]) == FP_SUBNORMAL);
+    }
+    const bool mode_restored = DenormalGuard::control(DenormalGuard::current_mode()) == mode_before;
+
+    check(configured && bridge.chain().latency_samples() >= 4095 && input_subnormal && processed
+              && subnormal_out == 0,
+          "Subnormal input with the 8191-tap EQ: no subnormal arithmetic or output (FTZ/DAZ)");
+    check(mode_restored && !DenormalGuard::flushing(mode_before),
+          "process() restores the caller's floating-point mode (flush-to-zero only inside)");
+}
+
 void test_latency_conversion()
 {
     check(ciayn::backend::latency_ns(751, 48000) == 15'645'833
@@ -527,6 +578,7 @@ int main()
     test_invalid_cycles();
     test_large_quantum();
     test_non_finite();
+    test_subnormal_input();
     test_latency_conversion();
 
     return ciayn::test::finish("CiAYN StereoBridge");

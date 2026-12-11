@@ -1,7 +1,8 @@
 # CiAYN Audio 1.2.0: release notes
 
-**Status:** release candidate, not yet validated on real devices and not
-released. **License:** GPL-3.0-or-later (see `LICENSE`). **Source:**
+**Status:** release candidate, not released. Real-device validation of
+RC2 found an engine kill after fade-outs (fixed below); the fix needs a new
+release candidate and a fresh real-device validation. **License:** GPL-3.0-or-later (see `LICENSE`). **Source:**
 `ciayn-audio-1.2.0.tar.gz`, with its `SHA256SUMS`.
 
 1.2.0 widens two ranges. **Every setting that 1.1 accepts sounds exactly
@@ -32,6 +33,16 @@ known limitations still apply.
   ran at once and the half-faded limiter let part of a still-processed
   signal through: a swell above both the start and the end level, large
   at the new maxima. Switching one effect at a time is unchanged.
+- **Fixed: the engine could be killed after a fade-out** (since 1.0.0).
+  Subnormal (denormal) samples, e.g. the tail of a player's fade-out,
+  take a slow path on x86. With a long EQ (8191 taps) one 21 ms audio
+  cycle took about 93 ms, the real-time thread never slept, and the
+  kernel's real-time limit (200 ms) killed the engine with SIGKILL:
+  sound stopped until systemd restarted it (applications stayed in the
+  gate, fail-closed). The audio callback now flushes subnormals to zero
+  and restores the previous floating-point mode afterwards; the worst
+  cycle is 1.4 ms. Only values below −758 dBFS change; offline rendering
+  is unchanged.
 
 ## Read this first
 
@@ -68,8 +79,10 @@ was installed on the test machine and its audio session was only read.
 ## Known limitations
 
 - All 1.0.0 and 1.1.0 known limitations still apply.
-- **Not yet validated on real devices**: the 1.2 maxima and the switching
-  order have been tested offline and on private PipeWire stacks only.
+- **Real-device validation incomplete**: RC2 passed on speakers (144/144)
+  and Bluetooth earbuds (129/129) and in an earbuds listening test, then
+  the engine was killed once during listening (cause above). The fixed
+  build has been tested offline and on private PipeWire stacks only.
 - After the limiter has faded out, a reverb that stays on still rings
   with its tail of the earlier signal, unlimited (limiter off means no
   protection).

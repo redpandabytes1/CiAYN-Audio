@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include <ciayn/backend/stereo_bridge.hpp>
+#include <ciayn/dsp/denormal_guard.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -151,6 +152,13 @@ CallbackStatus StereoBridge::process(PortBuffer in_left, PortBuffer in_right,
                                      std::uint32_t rate_denom) noexcept
 {
     relaxed_increment(counters_.callbacks);
+
+    // Subnormal floats (e.g. a fade-out's tail) are flushed to zero for this
+    // callback: on x86 they take a slow path that made one cycle with the
+    // 8191-tap EQ take ~4x its period, so the real-time thread never slept and
+    // the kernel's RLIMIT_RTTIME killed the engine. The caller's mode is
+    // restored on return.
+    const dsp::DenormalGuard no_denormals;
 
     constexpr std::uint64_t limit = std::uint64_t{1} << 31;
     if (n_samples == 0 || n_samples > limit || rate_num != 1 || rate_denom == 0) {

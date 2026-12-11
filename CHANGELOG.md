@@ -40,6 +40,20 @@ Two wider ranges, and the limiter fades out last. Every configuration that
   `tests/fixtures/v1.1`, rollback with `CIAYN_V110_PRESETS_TOOL`); a
   "maximal 1.2" case in the 32-combination switch matrix.
 
+### Fixed
+- **The engine could be killed by the kernel after a fade-out** (present
+  since 1.0.0). Subnormal (denormal) samples, as in the tail of a player's
+  fade-out, take a slow path on x86: with a long EQ (8191 taps) one audio
+  cycle took about four times its period, the real-time thread never slept,
+  and the kernel's real-time limit (RLIMIT_RTTIME, 200 ms) killed the
+  engine with SIGKILL. systemd restarted it and applications stayed in the
+  gate (fail-closed), but the sound stopped. The audio callback now flushes
+  subnormals to zero (FTZ/DAZ) and restores the previous floating-point
+  mode on return; worst cycle with the 8191-tap EQ on a fade-out: 92.9 ms →
+  1.4 ms (21.3 ms period). Only values below 1.18e-38 (−758 dBFS) change;
+  offline rendering is unchanged. Test: `ciayn_stereo_bridge_test`
+  (subnormal input, mode restored).
+
 ## [1.1.0] - 2026-12-08
 
 Effect controls. See
