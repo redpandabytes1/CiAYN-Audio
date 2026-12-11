@@ -23,9 +23,12 @@ An independent, cross-platform audio enhancement application.
 
 ## Current status
 
-**Version 1.1.0**: an on/off switch for each effect, limiter output gain
-and pan, surround delay, reverse, wet/dry mix and low-pass. See
-[CHANGELOG.md](CHANGELOG.md), the
+**Version 1.2.0** (release candidate): reverb dry up to 200 % and
+surround width up to 5.0; the limiter fades out last when switched off
+together with other effects. **Version 1.1.0**: an on/off switch for each
+effect, limiter output gain and pan, surround delay, reverse, wet/dry mix
+and low-pass. See [CHANGELOG.md](CHANGELOG.md), the
+[1.2.0 release notes](docs/release/RELEASE-NOTES-1.2.0.md), the
 [1.1.0 release notes](docs/release/RELEASE-NOTES-1.1.0.md), the
 [1.0.0 release notes](docs/release/RELEASE-NOTES-1.0.0.md) (including known
 limitations), the [user guide](docs/user-guide.md) and the

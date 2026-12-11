@@ -40,7 +40,25 @@ checksummed file, and a transactional **restore** with crash recovery. See
 `ldd` of `ciayn-audio`, `ciayn-control-sim`, `ciayn-preset-info` and
 `ciayn-presets` shows no Qt.
 
-## Preset file format (schema v2 since 1.1)
+## Preset file format (schema v3 since 1.2)
+
+**Schema 3** (CiAYN 1.2) adds no parameters. It widens two ranges:
+`reverb.dry` up to 2.0 and `surround.width` up to 5.0.
+- **Schema-2 files from 1.1** load as `ok`, with every value unchanged.
+  They are not rewritten until you save them.
+- **Why a new schema.** 1.1 would reject a value such as `reverb.dry` 1.5
+  as out of range and list the file as `invalid` (delete only). With
+  schema 3 it lists every file saved by 1.2 as `incompatible` instead:
+  never loaded, changed or offered for deletion as broken.
+- **Rollback to 1.1.** Presets saved by 1.2 are `incompatible` in 1.1 and
+  left byte-identical; presets that 1.2 only read stay schema 2 and keep
+  working. A 1.2 backup is refused by 1.1 (its schema-3 entries do not
+  match their recorded status).
+- **Tests.** `tests/tools/v11_compat_test.py` checks this against real
+  files written by `ciayn-presets` 1.1.0 (`tests/fixtures/v1.1`), and with
+  `CIAYN_V110_PRESETS_TOOL` the rollback with the 1.1.0 binary.
+
+### Schema 2 (1.1)
 
 **Schema 2** (CiAYN 1.1) adds 11 parameters: the five `<effect>.enabled`
 switches, `limiter.output_gain_db`, `limiter.output_pan`,

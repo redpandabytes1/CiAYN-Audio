@@ -1,4 +1,4 @@
-# CiAYN Audio 1.1.0: user guide
+# CiAYN Audio 1.2.0: user guide
 
 CiAYN Audio processes your desktop's playback audio. Its effects are a
 limiter, an FIR equalizer, differential surround, reverb and a clarity
@@ -12,8 +12,9 @@ never played unprocessed. The exceptions are an explicit **Bypass** or
 
 Before you rely on it, read the
 [known limitations](release/RELEASE-NOTES-1.0.0.md#known-limitations)
-(they still apply to 1.1.0) and the
-[1.1.0 limitations](release/RELEASE-NOTES-1.1.0.md#known-limitations).
+(they still apply to 1.2.0), the
+[1.1.0 limitations](release/RELEASE-NOTES-1.1.0.md#known-limitations) and the
+[1.2.0 limitations](release/RELEASE-NOTES-1.2.0.md#known-limitations).
 Pay particular attention to the Bluetooth note in this guide.
 
 ## 1. Requirements
@@ -42,14 +43,14 @@ sudo dnf install gcc-c++ cmake make pkgconf-pkg-config \
 ## 2. Build and install
 
 On Fedora 45 x86_64 you can instead install the prebuilt binary bundle
-(`ciayn-audio-1.1.0-fedora45-x86_64.tar.gz` on the
+(`ciayn-audio-1.2.0-fedora45-x86_64.tar.gz` on the
 [releases page](https://github.com/redpandabytes1/CiAYN-Audio/releases));
 its `README-BUNDLE.md` has the steps. It uses the same per-user installer.
 
 From the release archive (or a checkout):
 
 ```sh
-tar xf ciayn-audio-1.1.0.tar.gz && cd ciayn-audio-1.1.0
+tar xf ciayn-audio-1.2.0.tar.gz && cd ciayn-audio-1.2.0
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCIAYN_BUILD_GUI=ON -DCIAYN_BUILD_PIPEWIRE=ON
 cmake --build build -j"$(nproc)"
 ctest --test-dir build -j"$(nproc)"          # optional; all tests should pass
@@ -71,7 +72,7 @@ your WirePlumber configuration. Make sure `~/.local/bin` is in your `PATH`.
 
 ```sh
 ciayn-install verify       # every installed file against its manifest
-ciayn-routing --version    # ciayn-routing 1.1.0
+ciayn-routing --version    # ciayn-routing 1.2.0
 ciayn-doctor               # read-only diagnosis
 ```
 
@@ -128,7 +129,7 @@ and `~/.local/share/wireplumber/scripts/ciayn/gate-guard.lua`.
     next login.
 - Routing is per session by default: it is off again after you log out.
   `enable --persistent` keeps it across logins. **That mode was not
-  validated on real hardware for 1.0.0 or 1.1.0**; see the release notes.
+  validated on real hardware for 1.0.0, 1.1.0 or 1.2.0**; see the release notes.
 
 **Safety states** (`ciayn-routing status`, the GUI status pill):
 
@@ -218,6 +219,26 @@ again starts it fresh (no old reverb tail comes back).
 - The reverb page shows wet and dry as percentages; the values are the
   same as in 1.0.
 
+**1.2: wider dry and width.** Two maxima were raised; defaults and every
+other control are unchanged:
+
+| Control | Parameter | Range | Default |
+|---|---|---|---|
+| Reverb: dry | `reverb.dry` | 0 … 200 % (0 … 2.0 linear gain; was 0 … 100 %) | 100 % |
+| Surround: width | `surround.width` | 0 … 5.0 (was 0 … 2.0) | 1.0 |
+
+- Dry 200 % is exactly twice the unprocessed signal (+6.02 dB); wet and
+  dry stay independent (wet is still 0 … 100 %).
+- Width 5 multiplies the side (stereo-difference) signal by 5; the centre
+  is unchanged.
+- Both can raise the level a lot: with every control at its maximum and
+  the limiter off, full-scale noise peaks at about +23 dBFS (+19 dBFS in
+  1.1). With the limiter on, the output never exceeds the threshold
+  limit; **with the limiter off it is unlimited and can clip**.
+- Switching the limiter off together with other effects: the limiter now
+  fades out last, after the others, so the output stays limited until
+  they are off.
+
 From the command line:
 
 ```sh
@@ -229,10 +250,11 @@ ciayn-ctl set limiter.output_gain_db=3 limiter.output_pan=-0.2
 At their defaults the new controls sound exactly like 1.0 (bit-identical
 output in the release tests).
 
-**Presets.** 1.1 saves presets as schema 2. Presets from 1.0 load
-unchanged (shown as *upgraded*) and are not rewritten until you save
-them. **After rolling back to 1.0, presets saved with 1.1 cannot be
-loaded until you upgrade again; they are not deleted or changed.**
+**Presets.** 1.2 saves presets as schema 3 (1.1: schema 2). Presets from
+1.1 load unchanged, presets from 1.0 load unchanged (shown as
+*upgraded*), and neither is rewritten until you save it. **After rolling
+back to 1.1 (or 1.0), presets saved with 1.2 cannot be loaded until you
+upgrade again; they are not deleted or changed.**
 
 ## 6. Bluetooth
 
@@ -323,6 +345,12 @@ Two different builds always get different ids.
 **Applying an upgrade or rollback.** If routing is on, the running engine
 keeps the old binary until `ciayn-routing restart`.
 
+**Rolling back from 1.2 to 1.1.** Presets saved with 1.2 (schema 3) are
+listed by 1.1 as *incompatible*: they cannot be loaded until you upgrade
+again, but they are not deleted or changed. Presets that 1.2 only read
+stay schema 2 and keep working in 1.1. A backup made with 1.2 is refused
+by 1.1.
+
 **Rolling back from 1.1 to 1.0.** Presets saved with 1.1 (schema 2) are
 listed by 1.0 as *incompatible*: they cannot be loaded until you upgrade
 again, but they are not deleted or changed. Presets that 1.1 only read
@@ -345,7 +373,7 @@ can remove the empty directories with `rmdir`.
 
 | Symptom | Check / fix |
 |---|---|
-| `enable` refuses: WirePlumber version | CiAYN 1.0.0 and 1.1.0 support WirePlumber 0.5.19 only. Keep routing off. Use a CiAYN release tested with your version. |
+| `enable` refuses: WirePlumber version | CiAYN 1.0.0 to 1.2.0 support WirePlumber 0.5.19 only. Keep routing off. Use a CiAYN release tested with your version. |
 | Audio muted, state `failed` | `ciayn-routing status` shows `failure {step, detail}`. Use **Retry**, or `ciayn-routing disable` for direct audio. Then run `ciayn-doctor`. |
 | State `guard-lost` | WirePlumber runs without the guard (for example, the drop-in was removed by hand). Run `ciayn-routing disable`, then `enable`. |
 | An application is silent while others play | It may have chosen an explicit output device. It is **held** while CiAYN is on (listed by `status`/doctor). Move it to the default output, or Bypass. |

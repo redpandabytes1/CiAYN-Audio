@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
-// User preset file format, schema v2 (M17; v2 adds the effect switches in 1.1). Pure functions: no file I/O.
+// User preset file format, schema v3 (M17; v2 adds the effect switches in 1.1, v3 widens two ranges in 1.2). Pure functions: no file I/O.
 //
 // {
 //   "format": "ciayn-preset", "schema_version": 1,
@@ -33,7 +33,11 @@ namespace ciayn::presets {
 
 // Schema 2 (v1.1): adds the effect switches (and, from Batch 2, the
 // limiter output and surround extensions); see added_parameters().
-inline constexpr int schema_version = 2;
+// Schema 3 (v1.2): no new parameters; reverb.dry may be up to 2.0 and
+// surround.width up to 5.0. Written so that CiAYN 1.1 lists such a file as
+// "incompatible" (never loaded or changed) instead of "invalid". Schema-2
+// files read as "ok" with every value unchanged.
+inline constexpr int schema_version = 3;
 inline constexpr std::size_t max_file_bytes = 64 * 1024;
 inline constexpr std::size_t max_name_chars = 64;
 inline constexpr std::size_t max_description_bytes = 512;

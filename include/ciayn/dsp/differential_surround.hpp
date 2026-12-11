@@ -16,7 +16,7 @@ namespace ciayn::dsp {
 
 struct DifferentialSurroundConfig {
     static constexpr double min_width = 0.0;
-    static constexpr double max_width = 2.0;
+    static constexpr double max_width = 5.0;   // 1.2: was 2.0
     static constexpr double min_depth = 0.0;
     static constexpr double max_depth = 1.0;
     static constexpr double min_delay_ms = 0.0;
@@ -28,7 +28,7 @@ struct DifferentialSurroundConfig {
     static constexpr double lp_off = 0.0;                 // lp_cutoff_hz value meaning "off"
     static constexpr double max_lp_fraction = 0.45;       // cutoff < 0.45 x sample rate
 
-    // Side gain: 0 = mono, 1 = unchanged, 2 = double the side component.
+    // Side gain: 0 = mono, 1 = unchanged, 5 = five times the side component.
     double width{1.0};
 
     // All-pass phase dispersion of the side component: 0 = none (exact

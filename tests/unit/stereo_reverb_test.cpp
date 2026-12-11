@@ -210,7 +210,7 @@ void test_configuration()
         {&ReverbConfig::damping_frequency_hz, 499.0, 20001.0, ReverbError::damping_invalid},
         {&ReverbConfig::pre_delay_ms, -0.01, 100.01, ReverbError::pre_delay_invalid},
         {&ReverbConfig::wet, -0.01, 1.01, ReverbError::wet_invalid},
-        {&ReverbConfig::dry, -0.01, 1.01, ReverbError::dry_invalid},
+        {&ReverbConfig::dry, -0.01, 2.01, ReverbError::dry_invalid},
         {&ReverbConfig::stereo_width, -0.01, 2.01, ReverbError::width_invalid},
     };
 
@@ -235,6 +235,8 @@ void test_configuration()
     limits.dry = 0.0;
     limits.stereo_width = 2.0;
     check(dsp::validate_config(limits) == ReverbError::none, "Range limits accepted");
+    limits.dry = 2.0;
+    check(dsp::validate_config(limits) == ReverbError::none, "Dry maximum 2.0 accepted (1.2)");
 
     StereoReverb reverb;
     ReverbConfig bad;

@@ -142,7 +142,8 @@ ScrollView {
                     }
                     Rectangle {
                         anchors.centerIn: parent
-                        width: Math.max(6, parent.width * 0.4 * (root.s ? root.s.width : 1))
+                        // 1.2: width goes up to 5; the shape stops at the card edge (the label gives the value).
+                        width: Math.max(6, Math.min(parent.width, parent.width * 0.4 * (root.s ? root.s.width : 1)))
                         height: 70
                         radius: height / 2
                         color: Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.15)

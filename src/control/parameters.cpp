@@ -88,7 +88,7 @@ constexpr std::array<ParamInfo, param_count> table{{
      RC::max_pre_delay_ms, ParamClass::reconfigure, 0, "", "pre-delay (buffer size)"},
     {ParamId::reverb_wet, "reverb.wet", ParamType::number, "", RC::min_level, RC::max_level,
      ParamClass::live_ramped, reverb_mix_ramp_ms, "", "0 = no reverb"},
-    {ParamId::reverb_dry, "reverb.dry", ParamType::number, "", RC::min_level, RC::max_level,
+    {ParamId::reverb_dry, "reverb.dry", ParamType::number, "", RC::min_dry, RC::max_dry,
      ParamClass::live_ramped, reverb_mix_ramp_ms, "", "dry level"},
     {ParamId::reverb_width, "reverb.stereo_width", ParamType::number, "", RC::min_width,
      RC::max_width, ParamClass::live_ramped, reverb_mix_ramp_ms, "", "wet stereo width"},

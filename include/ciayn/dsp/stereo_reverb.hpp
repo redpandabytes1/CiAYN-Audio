@@ -23,8 +23,10 @@ struct ReverbConfig {
     static constexpr double max_damping_hz = 20000.0;
     static constexpr double min_pre_delay_ms = 0.0;
     static constexpr double max_pre_delay_ms = 100.0;
-    static constexpr double min_level = 0.0;
+    static constexpr double min_level = 0.0;   // wet
     static constexpr double max_level = 1.0;
+    static constexpr double min_dry = 0.0;     // 1.2: up to 2.0 (+6.02 dB)
+    static constexpr double max_dry = 2.0;
     static constexpr double min_width = 0.0;
     static constexpr double max_width = 2.0;
 
@@ -48,7 +50,8 @@ struct ReverbConfig {
     // Delay of the whole wet path (early reflections and late tail).
     double pre_delay_ms{15.0};
 
-    // Output mix: y = dry * x + wet * reverb(x).
+    // Output mix: y = dry * x + wet * reverb(x). Linear gains: wet 0-1,
+    // dry 0-2 (2.0 = +6.02 dB of the unprocessed signal).
     double wet{0.25};
     double dry{1.0};
 

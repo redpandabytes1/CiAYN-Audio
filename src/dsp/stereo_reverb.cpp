@@ -108,7 +108,7 @@ ReverbError validate_config(const ReverbConfig& config) noexcept
         return ReverbError::pre_delay_invalid;
     if (!in_range(config.wet, Config::min_level, Config::max_level))
         return ReverbError::wet_invalid;
-    if (!in_range(config.dry, Config::min_level, Config::max_level))
+    if (!in_range(config.dry, Config::min_dry, Config::max_dry))
         return ReverbError::dry_invalid;
     if (!in_range(config.stereo_width, Config::min_width, Config::max_width))
         return ReverbError::width_invalid;
@@ -294,8 +294,8 @@ void StereoReverb::do_process(const AudioBlock& block) noexcept
     // The v1 algorithm, unchanged.
     if (dry_only_) {
         for (std::uint32_t i = 0; i < block.frame_count; ++i) {
-            block.left_channel[i] = static_cast<float>(dry_ * sanitise(block.left_channel[i]));
-            block.right_channel[i] = static_cast<float>(dry_ * sanitise(block.right_channel[i]));
+            block.left_channel[i] = static_cast<float>(saturate(dry_ * sanitise(block.left_channel[i])));
+            block.right_channel[i] = static_cast<float>(saturate(dry_ * sanitise(block.right_channel[i])));
         }
         return;
     }
@@ -458,8 +458,8 @@ void StereoReverb::process_dry(const AudioBlock& block) noexcept
             dry = dry_ramp_.next();
             width_ = width_ramp_.next();
         }
-        block.left_channel[i] = static_cast<float>(dry * sanitise(block.left_channel[i]));
-        block.right_channel[i] = static_cast<float>(dry * sanitise(block.right_channel[i]));
+        block.left_channel[i] = static_cast<float>(saturate(dry * sanitise(block.left_channel[i])));
+        block.right_channel[i] = static_cast<float>(saturate(dry * sanitise(block.right_channel[i])));
     }
     dry_ = dry;
 }

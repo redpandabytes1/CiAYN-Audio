@@ -2,7 +2,7 @@
 cmake_minimum_required(VERSION 3.24)
 
 project(CiAYN_Audio
-    VERSION 1.1.0
+    VERSION 1.2.0
     DESCRIPTION "Independent, real-time audio enhancement application"
     LANGUAGES CXX
 )
@@ -483,6 +483,8 @@ if(BUILD_TESTING)
     ciayn_add_control_test(ciayn_protocol_test tests/unit/protocol_test.cpp)
     ciayn_add_control_test(ciayn_effect_controls_test tests/unit/effect_controls_test.cpp)
     ciayn_add_control_test(ciayn_combination_matrix_test tests/unit/combination_matrix_test.cpp)
+    ciayn_add_control_test(ciayn_v12_ranges_test tests/unit/v12_ranges_test.cpp)   # 1.2: dry 0-2, width 0-5
+    ciayn_add_control_test(ciayn_protection_switch_test tests/unit/protection_switch_test.cpp)   # 1.2: limiter fades last
     ciayn_add_control_test(ciayn_control_stress_test tests/unit/control_stress_test.cpp)
     ciayn_add_control_test(ciayn_load_config_test tests/unit/load_config_test.cpp)
     target_link_libraries(ciayn_load_config_test PRIVATE ciayn_presets)   # M18 probe tests
@@ -620,6 +622,30 @@ if(BUILD_TESTING)
                 ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/v10_compat_test.py
                 $<TARGET_FILE:ciayn-presets>
                 "${CIAYN_V100_PRESETS_TOOL}"
+        )
+
+        # v1.2 against CiAYN 1.1.0 (only reverb.dry and surround.width ranges
+        # widened): every v1.1 configuration renders byte-identically
+        # (CIAYN_V110_RENDER: ciayn_render built from the v1.1.0 tree), and
+        # real 1.1.0 preset files (tests/fixtures/v1.1) keep their values;
+        # with CIAYN_V110_PRESETS_TOOL also the rollback case (1.1.0 against
+        # a schema-3 library).
+        set(CIAYN_V110_RENDER "" CACHE FILEPATH "ciayn_render built from CiAYN 1.1.0, for the bit-exact comparison")
+        add_test(
+            NAME ciayn_v11_render_test
+            COMMAND Python3::Interpreter -I
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/v11_render_compare.py
+                $<TARGET_FILE:ciayn_render>
+                "${CIAYN_V110_RENDER}"
+        )
+        set_tests_properties(ciayn_v11_render_test PROPERTIES TIMEOUT 600)
+        set(CIAYN_V110_PRESETS_TOOL "" CACHE FILEPATH "ciayn-presets 1.1.0, for the rollback compatibility test")
+        add_test(
+            NAME ciayn_v11_compat_test
+            COMMAND Python3::Interpreter -I
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/v11_compat_test.py
+                $<TARGET_FILE:ciayn-presets>
+                "${CIAYN_V110_PRESETS_TOOL}"
         )
 
         # Protocol v1 + ciayn-ctl against the control simulator (no PipeWire).

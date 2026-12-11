@@ -175,7 +175,28 @@ public:
     // gain (no step and no new re-arm). Does not change the configured
     // state. Without prepare() only the live state changes. Bounded work,
     // no allocation.
+    //
+    // Protection stage (1.2, see set_protection_stage()): switching it off
+    // from fully on is deferred while any other stage is fading out; it
+    // stays fully on (processing, gain 1) and its own 20 ms fade-out starts
+    // at the first block where no other stage is turning off. With no
+    // other stage fading out, that is the next block, as for every other
+    // stage. Switching it back on while deferred cancels the request
+    // without any transition. Its state reads turning_off while deferred.
     bool set_enabled_live(std::size_t index, bool enabled) noexcept;
+
+    // set_protection_stage(): control thread, processing stopped. Names the
+    // stage that protects the output (EffectChain: the limiter) so that it
+    // never fades out while another stage is still fading out: otherwise
+    // the half-faded protection would pass part of a still-processed (and
+    // possibly much louder) signal unprotected. no_stage (the default)
+    // disables the rule. Returns false for an invalid index.
+    bool set_protection_stage(std::size_t index) noexcept;
+
+    // True while the protection stage's switch-off is deferred (audio
+    // thread, or while stopped; for tests).
+    [[nodiscard]]
+    bool protection_off_deferred() const noexcept;
 
     // The configured state (control thread).
     [[nodiscard]]
@@ -260,6 +281,7 @@ private:
         std::uint32_t smooth_pos{0};
         std::uint32_t smooth_settled{0}; // frames the linear part has been constant
         std::uint32_t warm_remaining{0};
+        bool off_deferred{false};        // protection stage: switch-off waiting (1.2)
         // Compensation delay of the stage latency, fed in every state so it
         // always holds the most recent input.
         std::vector<float> comp_left;
@@ -286,6 +308,11 @@ private:
     void move_gain(Stage& s, double target) noexcept;
     [[nodiscard]] double next_gain(Stage& s, bool warming) noexcept;
     void publish(std::size_t index) noexcept;
+    // The state as reported: turning_off while a switch-off is deferred.
+    [[nodiscard]] static StageState visible(const Stage& s) noexcept;
+    // Block start: starts a deferred protection-stage fade-out once no
+    // other stage is turning off.
+    void start_deferred_protection() noexcept;
 
     std::array<Stage, max_stages> stages_{};
     std::array<std::atomic<std::uint8_t>, max_stages> published_{};
@@ -293,6 +320,7 @@ private:
     bool global_bypass_{false};
     ChainError last_error_{ChainError::none};
     std::size_t failed_stage_{no_stage};
+    std::size_t protection_stage_{no_stage};
     std::uint32_t switch_ramp_frames_{1};     // linear part
     std::uint32_t switch_smooth_frames_{1};   // moving average length
     // Scratch (prepare()): the compensated dry signal of a stage in transition.

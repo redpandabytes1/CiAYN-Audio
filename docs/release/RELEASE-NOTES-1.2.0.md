@@ -1,0 +1,86 @@
+# CiAYN Audio 1.2.0: release notes
+
+**Status:** release candidate, not yet validated on real devices and not
+released. **License:** GPL-3.0-or-later (see `LICENSE`). **Source:**
+`ciayn-audio-1.2.0.tar.gz`, with its `SHA256SUMS`.
+
+1.2.0 widens two ranges. **Every setting that 1.1 accepts sounds exactly
+as in 1.1.0**: the release tests render reference signals through 1.1.0
+and 1.2.0 and compare the output bit for bit.
+
+Installation and use: [docs/user-guide.md](../user-guide.md) (§5).
+All changes: [CHANGELOG.md](../../CHANGELOG.md). The 1.0.0 and 1.1.0
+known limitations still apply.
+
+## Changes
+
+| Parameter | 1.1 | 1.2 | Default |
+|---|---|---|---|
+| `reverb.dry` (Reverb: Dry) | 0 … 1.0 (0 … 100 %) | **0 … 2.0 (0 … 200 %)** | 1.0 (100 %), unchanged |
+| `surround.width` (Surround: Width) | 0 … 2.0 | **0 … 5.0** | 1.0, unchanged |
+
+- **Dry 200 %** is a linear gain of exactly 2.0 (+6.02 dB) on the
+  unprocessed signal. Wet (0 … 100 %) and dry remain independent.
+- **Width 5** multiplies the side (stereo-difference) signal by 5, with
+  the same processing as before; the mid (mono) signal is unchanged.
+- Values beyond the new maxima are refused everywhere (`ciayn-ctl`,
+  protocol `out_of_range`, presets `invalid`); the GUI sliders take their
+  range from the engine.
+- **The limiter fades out last.** When the limiter is switched off
+  together with other effects, it stays fully on until their 20 ms
+  fade-outs have completed, then fades out over 20 ms. Before, all fades
+  ran at once and the half-faded limiter let part of a still-processed
+  signal through: a swell above both the start and the end level, large
+  at the new maxima. Switching one effect at a time is unchanged.
+
+## Read this first
+
+> **Much higher levels are possible.** With every control at its
+> maximum and the limiter off, full-scale noise peaks at about +23 dBFS
+> (+19 dBFS in 1.1). With the limiter on, the ceiling holds for every
+> setting; **with the limiter off the output is unlimited and can clip**.
+
+> **Presets and rollback.** 1.2 writes presets as schema 3 (no new
+> parameters). Presets from 1.1 load unchanged and are not rewritten
+> until you save them. **After rolling back to 1.1, presets saved with
+> 1.2 are listed as `incompatible` and cannot be loaded until you upgrade
+> again; they are not deleted or changed.** A backup made with 1.2 is
+> refused by 1.1. Checked with the real 1.1.0 `ciayn-presets`.
+
+## Validation summary
+
+All on build trees, isolated HOMEs and private PipeWire stacks; nothing
+was installed on the test machine and its audio session was only read.
+
+| Check | Result |
+|---|---|
+| Bit-exact with 1.1.0 (neutral, demo and two real 1.1 presets incl. the old maxima dry 1.0 / width 2.0; sines, sweep, pink noise, impulses, near-full-scale; 44.1 / 48 kHz; blocks 256 / 1024 / 37) | 72 / 72 renders byte-identical |
+| Bit-exact with 1.0.0 at default settings | 72 / 72 renders byte-identical |
+| New maxima (`ciayn_v12_ranges_test`) | 2.0 and 5.0 accepted in the DSP, registry, protocol and presets; the next value above, 2.01 / 5.01, NaN and ±inf refused; dry 2.0 = input × 2 exactly; width 5 = M ± 5S exactly; live ramps monotone; ±FLT_MAX input stays finite |
+| Real 1.1.0 preset files (library, startup, export, backup) | load / import / verify / restore as `ok` with every value unchanged; no file rewritten; 1.1.0 lists schema-3 files as `incompatible`, refuses a 1.2 backup and leaves every file byte-identical |
+| Limiter protection with width 5, dry 2.0, wet 1, EQ +12 dB and clarity at maximum | ceiling held on every sample: −0.3 and −6 dBFS on 5 s of hot programme and on ±FLT_MAX input; −1 dBFS in every 1.2 render; −3 dBFS with +12 dB output gain in the switch tests |
+| 32 switch combinations × neutral / demo / maximal / maximal 1.2 | finite; ceiling held whenever the limiter is on; latency 751 samples throughout; worst transition step ratio 1.30 (limit 1.5) |
+| Limiter switched off with other effects (15 subsets, both request orders, rapid reversals; `ciayn_protection_switch_test`) | limiter held at gain 1 and output within the ceiling until every other fade-out has completed; worst step ratio 1.18 (was 2.59 without the change; limit 1.5); single switching bit-identical to 1.1 |
+| Peak with the limiter off (by design, reported) | maximal 1.2 +23.4 dBFS on full-scale noise (maximal 1.1: +19.0) |
+| Full regression (`tests/real/regress.sh`, 31 steps, real routing off: CTest 61 / 61 Release ×3 parallel + serial, Debug 60 / 60, DSP-only 50 / 50, test-hooks build; guard, gate and routing safety; GUI lifecycle ×3, routing, controls, presets, transfer; `validation_private` ×3 (65 / 65 each); control and PipeWire validation; M20 rehearsal ×2; preflight comparison of the real session) | **31 / 31 steps passed**; real session unchanged ("changes since baseline: none") |
+| Timing-sensitive Debug tests (reported) | Three tests unchanged since 1.1 failed once each in earlier Debug runs under `-j16` load: `ciayn_ctl_test` (client-limit step opened before earlier closes were seen), `ciayn_fir_slot_test` (8 of the required ≥ 100 EQ publications while each design took 15.6 ms), `ciayn_gui_qml_presets_test`. Every repeat passed: 10 serial repeats of each (`ciayn_ctl_test` 30), 6 full Debug runs at `-j16`, and the final regression. No threshold was changed |
+
+## Known limitations
+
+- All 1.0.0 and 1.1.0 known limitations still apply.
+- **Not yet validated on real devices**: the 1.2 maxima and the switching
+  order have been tested offline and on private PipeWire stacks only.
+- After the limiter has faded out, a reverb that stays on still rings
+  with its tail of the earlier signal, unlimited (limiter off means no
+  protection).
+- The surround page's stereo-image shape stops at the card edge for
+  widths above 2.5; the value label shows the exact width.
+
+## Upgrading from 1.1.0
+
+```sh
+tools/ciayn-install install --build build   # 1.1.0 becomes "previous"
+ciayn-routing restart                       # only if routing is on
+```
+
+`ciayn-install rollback` returns to 1.1.0; see the preset note above.

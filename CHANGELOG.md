@@ -3,6 +3,43 @@
 All notable changes to CiAYN Audio. Versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [1.2.0] - Unreleased (release candidate)
+
+Two wider ranges, and the limiter fades out last. Every configuration that
+1.1 accepts renders bit-identically to 1.1.0.
+
+### Changed
+- **Reverb dry: 0 … 2.0** (0 … 200 %; was 0 … 1.0). 2.0 is a linear gain
+  of 2 (+6.02 dB) on the unprocessed signal; the default stays 1.0, and
+  wet stays 0 … 1.0, independent of dry. The dry-only path now saturates
+  to the finite float range like the mixed path (only reachable near
+  ±FLT_MAX).
+- **Surround width: 0 … 5.0** (was 0 … 2.0); the default stays 1.0 and the
+  processing is unchanged (side × width).
+- **The limiter fades out last.** Switched off while another effect is
+  fading out, the limiter stays fully on until those fades have completed,
+  then fades out over the usual 20 ms. Before, all fades ran at once and
+  the half-faded limiter could let a still-processed signal through: a
+  swell above both the start and the end level, large at the new maxima.
+  Single switching is unchanged; the limiter reads `turning_off` while it
+  waits.
+- Presets are written as **schema 3** (no new parameters). Schema-2 files
+  from 1.1 load as `ok` with every value unchanged; CiAYN 1.1 lists
+  schema-3 files as `incompatible` and leaves them untouched.
+- GUI: the sliders follow the new ranges (engine metadata); the surround
+  page's stereo-image shape stops at the card edge for widths above 2.5.
+
+### Added
+- Tests: `ciayn_v12_ranges_test` (boundaries in the DSP, registry, protocol
+  and presets; dry 2.0 exactly ×2, width 5 exactly M ± 5S, live ramps,
+  ±FLT_MAX, limiter ceiling with every maximum);
+  `ciayn_protection_switch_test` (simultaneous switch-off for every subset,
+  both request orders, rapid reversals, protection throughout);
+  `ciayn_v11_render_test` (bit-exact with 1.1.0, `CIAYN_V110_RENDER`);
+  `ciayn_v11_compat_test` (real 1.1.0 preset files in
+  `tests/fixtures/v1.1`, rollback with `CIAYN_V110_PRESETS_TOOL`); a
+  "maximal 1.2" case in the 32-combination switch matrix.
+
 ## [1.1.0] - 2026-12-08
 
 Effect controls. See

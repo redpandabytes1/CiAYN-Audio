@@ -316,7 +316,9 @@ The startup hold is described in
   `{equalizer|clarity|surround|reverb|limiter: {enabled, state}}`, where:
   - `enabled` is the configured value;
   - `state` is the engine's actual state: `on`, `off`, `turning_on` or
-    `turning_off`.
+    `turning_off`. Since 1.2 a limiter switched off while another effect
+    is fading out reads `turning_off` until its own (deferred) fade has
+    completed (see dsp-core.md, *The limiter fades out last*).
 - **Limiter output gain and pan.** They are applied **before** the peak
   detector, so the ceiling still bounds the output.
 - **Surround extensions.** Delay, reverse, wet/dry mix and a low-pass act
@@ -335,14 +337,14 @@ The startup hold is described in
 | `clarity.masking_sensitivity` | - | 0 – 1 | live |
 | `clarity.attack_ms` | ms | 1 – 100 | live |
 | `clarity.release_ms` | ms | 20 – 1000 | live |
-| `surround.width` | - | 0 – 2 | live, ramp 20 ms |
+| `surround.width` | - | 0 – 5 | live, ramp 20 ms |
 | `surround.depth` | - | 0 – 1 | live, ramp 50 ms (per-sample all-pass coefficient interpolation) |
 | `reverb.room_size` | - | 0.5 – 2 | reconfigure |
 | `reverb.decay_time_seconds` | s | 0.2 – 12 | live, ramp 100 ms |
 | `reverb.damping_frequency_hz` | Hz | 500 – 20000 (< 0.45·fs) | live, ramp 100 ms |
 | `reverb.pre_delay_ms` | ms | 0 – 100 | reconfigure |
 | `reverb.wet` | - | 0 – 1 | live, ramp 20 ms |
-| `reverb.dry` | - | 0 – 1 | live, ramp 20 ms |
+| `reverb.dry` | - | 0 – 2 | live, ramp 20 ms |
 | `reverb.stereo_width` | - | 0 – 2 | live, ramp 20 ms |
 | `limiter.ceiling_db` | dBFS | −12 – 0 | live, ramp 50 ms |
 | `limiter.lookahead_ms` | ms | 0 – 20 | reconfigure (latency changes) |

@@ -74,6 +74,8 @@ EffectChain::EffectChain()
     ok = chain_.add_stage(surround_, to_string(EffectStage::surround)) && ok;
     ok = chain_.add_stage(reverb_, to_string(EffectStage::reverb)) && ok;
     ok = chain_.add_stage(limiter_, to_string(EffectStage::limiter)) && ok;
+    // 1.2: the limiter never fades out while another effect is fading out.
+    ok = chain_.set_protection_stage(index(EffectStage::limiter)) && ok;
     assert(ok && chain_.stage_count() == effect_stage_count);
 }
 

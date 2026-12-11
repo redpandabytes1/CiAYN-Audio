@@ -238,6 +238,52 @@ void factory()
 
 } // namespace
 
+// 1.2: schema 3, reverb.dry up to 2.0 and surround.width up to 5.0.
+void v12_ranges()
+{
+    Preset p = sample();
+    p.config.reverb.dry = 2.0;
+    p.config.surround.width = 5.0;
+    const std::string text = ciayn::presets::serialize(p);
+    json::Value doc;
+    json::ParseError e;
+    static_cast<void>(json::parse(text, doc, e));
+    check(doc.find("schema_version")->as_number() == 3 && ciayn::presets::schema_version == 3,
+          "1.2 writes preset schema 3");
+    Preset back;
+    ParseResult r = ciayn::presets::parse_preset(text, p.id, back);
+    check(r.status == Status::ok && back.config.reverb.dry == 2.0 && back.config.surround.width == 5.0
+              && ciayn::control::same_config(back.config, p.config),
+          "dry 2.0 and width 5.0: saved and loaded bit-exact");
+
+    const auto status = [&](auto f) { return reparse(p, f, back).status; };
+    check(status([](json::Value& d) { set_param(d, "reverb.dry", std::nextafter(2.0, 3.0)); }) == Status::invalid
+              && status([](json::Value& d) { set_param(d, "reverb.dry", 2.01); }) == Status::invalid
+              && status([](json::Value& d) { set_param(d, "surround.width", std::nextafter(5.0, 6.0)); }) == Status::invalid
+              && status([](json::Value& d) { set_param(d, "surround.width", 5.01); }) == Status::invalid
+              && status([](json::Value& d) { set_param(d, "reverb.wet", 1.5); }) == Status::invalid,
+          "dry above 2.0, width above 5.0 (next double, +0.01) and wet 1.5 in a file: invalid");
+
+    // A v1.1 (schema 2) file loads as "ok" with every value unchanged.
+    Preset v11 = sample();
+    v11.config.reverb.dry = 0.8;
+    v11.config.reverb.wet = 0.35;
+    v11.config.surround.width = 1.7;
+    v11.config.surround.mix = 0.6;
+    Preset got;
+    r = reparse(v11, [](json::Value& d) { d.set("schema_version", 2); }, got);
+    check(r.status == Status::ok && ciayn::control::same_config(got.config, v11.config) && got.config.reverb.dry == 0.8
+              && got.config.surround.width == 1.7,
+          "schema 2 (v1.1) file: status ok, every value unchanged (dry 0.8, width 1.7)");
+    r = reparse(v11, [](json::Value& d) {
+        d.set("schema_version", 2);
+        set_param(d, "reverb.dry", 1.0);
+        set_param(d, "surround.width", 2.0);
+    }, got);
+    check(r.status == Status::ok && got.config.reverb.dry == 1.0 && got.config.surround.width == 2.0,
+          "schema 2 file at the old maxima (dry 1.0, width 2.0): ok, unchanged");
+}
+
 int main()
 {
     round_trips();
@@ -248,5 +294,6 @@ int main()
     rate_warnings();
     selections();
     factory();
+    v12_ranges();
     return ciayn::test::finish("preset file");
 }

@@ -160,11 +160,11 @@ void test_configuration()
           "Defaults: width 1.0, depth 0.0");
 
     bool width_ok = true;
-    for (const double w : {-0.01, 2.01, std::numeric_limits<double>::quiet_NaN(),
+    for (const double w : {-0.01, 5.01, std::numeric_limits<double>::quiet_NaN(),
                            std::numeric_limits<double>::infinity()})
         width_ok = width_ok
             && dsp::validate_config(make_config(w, 0.0)) == SurroundError::width_invalid;
-    check(width_ok, "Invalid width rejected (<0, >2, non-finite)");
+    check(width_ok, "Invalid width rejected (<0, >5, non-finite)");
 
     bool depth_ok = true;
     for (const double d : {-0.01, 1.01, std::numeric_limits<double>::quiet_NaN(),
@@ -174,10 +174,11 @@ void test_configuration()
     check(depth_ok, "Invalid depth rejected (<0, >1, non-finite)");
 
     check(dsp::validate_config(make_config(0.0, 0.0)) == SurroundError::none
-              && dsp::validate_config(make_config(2.0, 1.0)) == SurroundError::none,
+              && dsp::validate_config(make_config(2.0, 1.0)) == SurroundError::none
+              && dsp::validate_config(make_config(5.0, 1.0)) == SurroundError::none,
           "Range limits accepted");
 
-    DifferentialSurround bad(make_config(3.0, 0.0));
+    DifferentialSurround bad(make_config(5.5, 0.0));
     check(bad.last_error() == SurroundError::width_invalid
               && !bad.prepare(kRate, kMaxFrames) && !bad.is_prepared(),
           "Invalid configuration fails preparation");

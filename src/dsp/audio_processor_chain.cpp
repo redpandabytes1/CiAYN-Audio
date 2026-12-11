@@ -77,8 +77,24 @@ bool AudioProcessorChain::set_enabled(std::size_t index, bool enabled) noexcept
     s.state = enabled ? StageState::on : StageState::off;
     hold_gain(s, enabled ? 1.0 : 0.0);
     s.warm_remaining = 0;
+    s.off_deferred = false;
     publish(index);
     return true;
+}
+
+bool AudioProcessorChain::set_protection_stage(std::size_t index) noexcept
+{
+    if (index != no_stage && index >= count_)
+        return false;
+    protection_stage_ = index;
+    for (std::size_t i = 0; i < count_; ++i)
+        stages_[i].off_deferred = false;
+    return true;
+}
+
+bool AudioProcessorChain::protection_off_deferred() const noexcept
+{
+    return protection_stage_ < count_ && stages_[protection_stage_].off_deferred;
 }
 
 bool AudioProcessorChain::set_enabled_live(std::size_t index, bool enabled) noexcept
@@ -91,6 +107,7 @@ bool AudioProcessorChain::set_enabled_live(std::size_t index, bool enabled) noex
         s.state = enabled ? StageState::on : StageState::off;
         hold_gain(s, enabled ? 1.0 : 0.0);
         s.warm_remaining = 0;
+        s.off_deferred = false;
         publish(index);
         return true;
     }
@@ -98,6 +115,12 @@ bool AudioProcessorChain::set_enabled_live(std::size_t index, bool enabled) noex
         return true;
     s.enabled = enabled;
     if (enabled) {
+        if (s.off_deferred) {
+            // A deferred switch-off that never started: still fully on.
+            s.off_deferred = false;
+            publish(index);
+            return true;
+        }
         if (s.state == StageState::off) {
             // Fresh start: settle pending ramps, re-arm, warm up, then
             // crossfade in.
@@ -116,6 +139,10 @@ bool AudioProcessorChain::set_enabled_live(std::size_t index, bool enabled) noex
             s.warm_remaining = 0;
             hold_gain(s, 0.0);
             s.state = StageState::off;
+        } else if (index == protection_stage_ && s.state == StageState::on) {
+            // Protection stage: decided at the next block start, once no
+            // other stage is fading out (start_deferred_protection()).
+            s.off_deferred = true;
         } else if (s.state != StageState::off) {
             s.state = StageState::turning_off;
             move_gain(s, 0.0);
@@ -123,6 +150,24 @@ bool AudioProcessorChain::set_enabled_live(std::size_t index, bool enabled) noex
     }
     publish(index);
     return true;
+}
+
+void AudioProcessorChain::start_deferred_protection() noexcept
+{
+    if (protection_stage_ >= count_ || !stages_[protection_stage_].off_deferred)
+        return;
+    for (std::size_t i = 0; i < count_; ++i)
+        if (i != protection_stage_ && !stages_[i].bypassed && stages_[i].state == StageState::turning_off)
+            return;   // keep protecting until every other fade-out has completed
+    Stage& p = stages_[protection_stage_];
+    p.off_deferred = false;
+    p.state = StageState::turning_off;
+    move_gain(p, 0.0);
+}
+
+StageState AudioProcessorChain::visible(const Stage& s) noexcept
+{
+    return s.off_deferred ? StageState::turning_off : s.state;
 }
 
 bool AudioProcessorChain::is_enabled(std::size_t index) const noexcept
@@ -137,7 +182,7 @@ bool AudioProcessorChain::live_enabled(std::size_t index) const noexcept
 
 StageState AudioProcessorChain::stage_state(std::size_t index) const noexcept
 {
-    return index < count_ ? stages_[index].state : StageState::off;
+    return index < count_ ? visible(stages_[index]) : StageState::off;
 }
 
 StageState AudioProcessorChain::published_state(std::size_t index) const noexcept
@@ -198,7 +243,7 @@ double AudioProcessorChain::next_gain(Stage& s, bool warming) noexcept
 
 void AudioProcessorChain::publish(std::size_t index) noexcept
 {
-    published_[index].store(static_cast<std::uint8_t>(stages_[index].state), std::memory_order_relaxed);
+    published_[index].store(static_cast<std::uint8_t>(visible(stages_[index])), std::memory_order_relaxed);
 }
 
 void AudioProcessorChain::reset() noexcept
@@ -214,6 +259,7 @@ void AudioProcessorChain::reset() noexcept
         s.state = s.enabled ? StageState::on : StageState::off;
         hold_gain(s, s.enabled ? 1.0 : 0.0);
         s.warm_remaining = 0;
+        s.off_deferred = false;
         publish(i);
     }
 }
@@ -296,6 +342,7 @@ bool AudioProcessorChain::on_prepare(std::uint32_t sample_rate,
         s.state = s.enabled ? StageState::on : StageState::off;
         hold_gain(s, s.enabled ? 1.0 : 0.0);
         s.warm_remaining = 0;
+        s.off_deferred = false;
         publish(i);
     }
     return true;
@@ -359,6 +406,8 @@ void AudioProcessorChain::do_process(const AudioBlock& block) noexcept
     // stage was prepared with this chain's sample rate and max frames.
     if (global_bypass_)
         return;
+
+    start_deferred_protection();
 
     for (std::uint32_t i = 0; i < block.frame_count; ++i) {
         if (!std::isfinite(block.left_channel[i]))

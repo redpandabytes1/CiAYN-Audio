@@ -660,7 +660,7 @@ component.
 
 | Parameter | Default | Range | Meaning |
 |---|---|---|---|
-| `width` | 1.0 | 0 .. 2 | side gain: 0 = mono, 1 = unchanged, 2 = side doubled |
+| `width` | 1.0 | 0 .. 5 | side gain: 0 = mono, 1 = unchanged, 2 = side doubled, 5 = side ×5 (maximum 2 before 1.2) |
 | `depth` | 0.0 | 0 .. 1 | phase dispersion of the side signal: 0 = none |
 
 Values must be finite. `set_config()` (and the constructor) validate and
@@ -877,7 +877,7 @@ No third-party or proprietary reverb code is used.
 | `damping_frequency_hz` (f_d) | 500 – 20000 | 6000 | `damping_invalid` |
 | `pre_delay_ms` | 0 – 100 | 15 | `pre_delay_invalid` |
 | `wet` | 0 – 1 | 0.25 | `wet_invalid` |
-| `dry` | 0 – 1 | 1.0 | `dry_invalid` |
+| `dry` | 0 – 2 | 1.0 | `dry_invalid` (maximum 1 before 1.2; 2.0 = linear gain 2, +6.02 dB) |
 | `stereo_width` | 0 – 2 | 1.0 | `width_invalid` |
 
 Every value must be finite and inside its closed range. `set_config()`
@@ -1833,6 +1833,27 @@ Every stage has a live on/off switch. It has four states:
 - A reversal continues from the current g.
 - While off, a stage runs `settle_rt()` once per block, which completes
   its pending ramps and retires an EQ crossfade slot.
+
+**The limiter fades out last (1.2).** The limiter is the chain's
+*protection stage* (`set_protection_stage()`). Switching it off from fully
+on is deferred while any other stage is `turning_off`: it stays on
+(processing, g = 1, reported as `turning_off`) and its own 20 ms fade-out
+starts at the first block in which no other stage is turning off.
+- Without this, switching the limiter off together with other effects
+  started all fades at once, and the half-faded limiter passed part of a
+  still-processed signal unprotected: at the 1.2 maxima (width 5, dry 2)
+  a swell to 2.3 between a 0.708 start and a 0.45 end (step ratio 2.59).
+  Now every sample stays within the ceiling until the other fades have
+  completed; the worst step ratio is 1.18 over all 15 combinations (limit
+  1.5).
+- With no other stage fading out, the fade starts at the next block, as
+  for every other stage: single switching is unchanged (bit-identical with
+  and without the rule).
+- Switching the limiter back on while deferred cancels the request without
+  any transition. Once its fade has started, it is an ordinary transition
+  (a later switch-off of another effect does not stop it).
+- After the limiter is off, a reverb that stays on still rings with its
+  tail of the earlier signal, unlimited: limiter off means no protection.
 
 ### Master Limiter: output gain and balance
 

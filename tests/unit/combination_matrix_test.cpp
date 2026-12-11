@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // v1.1 combination matrix: the 32 on/off combinations of the five effect
-// switches x {neutral, demo, maximal}:
+// switches x {neutral, demo, maximal, maximal 1.2 (width 5, dry 2)}:
 //   * static: finite output; |out| <= ceiling whenever the limiter is on
 //     (the maximal configuration drives it with +12 dB output gain);
 //     chain latency identical for every combination;
@@ -67,11 +67,11 @@ Stereo tones(std::size_t n)
     return s;
 }
 
-enum class Base { neutral, demo, maximal };
+enum class Base { neutral, demo, maximal, maximal_v12 };
 
 const char* name(Base b)
 {
-    return b == Base::neutral ? "neutral" : b == Base::demo ? "demo" : "maximal";
+    return b == Base::neutral ? "neutral" : b == Base::demo ? "demo" : b == Base::maximal ? "maximal" : "maximal 1.2";
 }
 
 control::ChainConfig config_of(Base b)
@@ -79,7 +79,7 @@ control::ChainConfig config_of(Base b)
     EffectChain c;
     static_cast<void>(backend::apply_preset(c, b == Base::neutral ? backend::Preset::neutral : backend::Preset::demo));
     control::ChainConfig cfg = control::ChainConfig::from(c);
-    if (b == Base::maximal) {
+    if (b == Base::maximal || b == Base::maximal_v12) {
         cfg.equalizer.bands = {{60, 12, 1.0}, {3000, 9, 0.7}, {12000, 12, 1.5}};
         cfg.clarity.intensity = 1.0;
         cfg.clarity.presence_boost_db = 6;
@@ -95,6 +95,10 @@ control::ChainConfig config_of(Base b)
         cfg.limiter.output_gain_db = 12;
         cfg.limiter.output_pan = 0.3;
         cfg.limiter.ceiling_db = -3;
+    }
+    if (b == Base::maximal_v12) {   // 1.2 maxima: width 5, dry 2.0 (wet 1)
+        cfg.surround.width = 5.0;
+        cfg.reverb.dry = 2.0;
     }
     return cfg;
 }
@@ -206,5 +210,6 @@ int main()
     matrix(Base::neutral);
     matrix(Base::demo);
     matrix(Base::maximal);
+    matrix(Base::maximal_v12);
     return ciayn::test::finish("combination matrix (v1.1)");
 }
