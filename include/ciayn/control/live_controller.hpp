@@ -140,7 +140,8 @@ public:
     // without, only the name/revision of the active custom preset change.
     RequestOutcome adopt_preset(PresetIdentity identity, const ChainConfig* parameters);
     // The active custom preset `id` was deleted: the identity becomes
-    // "unsaved". Idempotent. Any other id: "conflict".
+    // "unsaved". Idempotent; an explicit "deleted" replaces the self-check's
+    // "missing" for the same id. Any other id: "conflict".
     RequestOutcome detach_preset(const std::string& id, const std::string& reason = "deleted");
 
     // Self-check (M17): with a preset directory, an active custom preset

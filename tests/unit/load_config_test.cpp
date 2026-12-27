@@ -475,6 +475,23 @@ void detach()
     check(throttled && s.ctl->identity().source == PresetIdentity::Source::unsaved
               && s.ctl->identity().detached_reason == "missing",
           "(k2) self-check: file gone -> unsaved (missing) within 1 s, at most once per second");
+    {
+        // The client that deleted the file detaches after the self-check
+        // already did (ciayn-ctl delete race): its "deleted" replaces
+        // "missing"; nothing else changes.
+        const ChainConfig was = s.ctl->desired();
+        const auto issued0 = s.ctl->tickets_issued();
+        const std::size_t queued0 = s.bridge.queued();
+        const RequestOutcome late = s.ctl->detach_preset(id);
+        const PresetIdentity& li = s.ctl->identity();
+        check(late.ok && li.source == PresetIdentity::Source::unsaved && li.detached_id == id
+                  && li.detached_name == "Watched" && li.detached_reason == "deleted" && s.ctl->preset_modified()
+                  && same_config(s.ctl->desired(), was) && s.ctl->tickets_issued() == issued0
+                  && s.bridge.queued() == queued0,
+              "(k2) late client detach after the self-check: ok, reason 'deleted', values/tickets/queue unchanged");
+        check(s.ctl->detach_preset(id, "missing").ok && s.ctl->identity().detached_reason == "deleted",
+              "(k2) a later 'missing' does not replace 'deleted'");
+    }
     std::filesystem::remove_all(dir);
 
     Rig n(c, custom(id, "NoDir"), 48000);
@@ -551,6 +568,8 @@ void probe_self_check()
     check(r.ctl->identity().source == PresetIdentity::Source::unsaved && r.ctl->identity().detached_reason == "replaced"
               && r.ctl->identity().detached_id == p.id && r.ctl->preset_modified(),
           "(m18) replaced content: unsaved, detached_from reason 'replaced', modified");
+    check(r.ctl->detach_preset(p.id).ok && r.ctl->identity().detached_reason == "replaced",
+          "(m18) replaced: a later client 'deleted' detach keeps the reason 'replaced'");
     check(same_config(r.ctl->desired(), before) && r.ctl->tickets_issued() == issued && r.bridge.queued() == queued,
           "(m18) replaced: all 21 values unchanged, no ticket, nothing queued");
 

@@ -481,7 +481,12 @@ def main(argv):
         except Unavailable:
             print(msg + "; the engine is not running.")
             return EXIT_OK
-        if st.get("preset_id") != pid:
+        # The engine's once-a-second self-check may already have noticed the
+        # file gone and detached ("missing"): it still runs this preset's
+        # sound, so detach it as deleted (idempotent; sets the reason).
+        self_detached = (st.get("preset_source") == "unsaved"
+                         and (st.get("detached_from") or {}).get("id") == pid)
+        if st.get("preset_id") != pid and not self_detached:
             print(msg + ".")
             return EXIT_OK
         # The engine runs it: keep the sound, drop the deleted identity.

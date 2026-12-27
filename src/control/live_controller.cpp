@@ -603,7 +603,13 @@ RequestOutcome LiveController::detach_preset(const std::string& id, const std::s
     if (composite_)
         return reject("reconfigure_in_progress", "a preset is being applied; retry shortly");
     if (identity_.source == PresetIdentity::Source::unsaved && identity_.detached_id == id && !id.empty()) {
-        RequestOutcome o;   // already detached from it: idempotent
+        // Already detached from it: idempotent. A client that deleted the
+        // file can arrive after the once-a-second self-check noticed the
+        // file gone ("missing"); the explicit "deleted" is the more precise
+        // reason, so it replaces "missing" (only that one, identity only).
+        if (reason == "deleted" && identity_.detached_reason == "missing")
+            identity_.detached_reason = reason;
+        RequestOutcome o;
         o.ok = true;
         return o;
     }
