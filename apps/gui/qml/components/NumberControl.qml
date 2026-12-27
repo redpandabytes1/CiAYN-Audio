@@ -23,7 +23,7 @@ RowLayout {
     property string accessibleDescription
     // Values are passed through snap() before being emitted (step, parity).
     property var snap: v => v
-    property alias slider: slider
+    property alias slider: sliderItem
     property alias field: field
 
     signal edited(real value, bool dragging)
@@ -43,14 +43,14 @@ RowLayout {
         return root.snap(Math.round(v * k) / k)
     }
     function emitFromSlider(dragging) {
-        root.edited(root.rounded(root.fromPos(slider.value)), dragging)
+        root.edited(root.rounded(root.fromPos(sliderItem.value)), dragging)
     }
 
     spacing: Theme.s3
     Layout.fillWidth: true
 
     Slider {
-        id: slider
+        id: sliderItem
         objectName: "slider"
         Layout.fillWidth: true
         from: 0
@@ -65,7 +65,7 @@ RowLayout {
         Keys.onPressed: event => {
             if (event.key === Qt.Key_PageUp || event.key === Qt.Key_PageDown) {
                 const delta = (event.key === Qt.Key_PageUp ? 1 : -1) * 0.05
-                slider.value = Math.max(0, Math.min(1, slider.value + delta))
+                sliderItem.value = Math.max(0, Math.min(1, sliderItem.value + delta))
                 root.emitFromSlider(false)
                 event.accepted = true
             }

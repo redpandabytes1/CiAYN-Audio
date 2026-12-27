@@ -60,6 +60,15 @@ qt_add_qml_module(ciayn_gui_module
         qml/pages/LimiterPage.qml
 )
 
+# QML is compiled to bytecode only, not to C++ (qmlcachegen's AOT mode). The
+# AOT-generated C++ calls Qt's private QML API (QQmlPrivate::AOTCompiledContext,
+# versioned Qt_6.<minor>_PRIVATE_API), which Qt does not keep compatible
+# between minor releases: after Fedora's Qt 6.11 -> 6.12 update the installed
+# GUI no longer started ("version `Qt_6.11_PRIVATE_API' not found"). Bytecode
+# needs no private symbols; a bytecode cache from another Qt version is
+# ignored at run time and the embedded QML source is compiled instead.
+set_target_properties(ciayn_gui_module PROPERTIES QT_QMLCACHEGEN_ARGUMENTS "--only-bytecode")
+
 # The generated QML type registrations include the headers by file name.
 target_include_directories(ciayn_gui_module
     PUBLIC
