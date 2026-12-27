@@ -88,6 +88,22 @@ int main()
         }
     });
 
+    // The stress phase injects prepare failures to exercise the rollback of
+    // reconfigurations. Start it only once the first prepare (at the rate the
+    // audio thread reports) has succeeded: if the audio thread starts late, an
+    // injected failure would otherwise be taken by the first prepare, which by
+    // design is not retried at a rejected rate, and nothing would be tested.
+    {
+        const auto start_deadline = Clock::now() + 5s;
+        while ((bridge.prepared_rate() != kRate || blocks.load(std::memory_order_relaxed) == 0)
+               && Clock::now() < start_deadline) {
+            ctl.tick();
+            std::this_thread::sleep_for(1ms);
+        }
+        check(bridge.prepared_rate() == kRate && blocks.load(std::memory_order_relaxed) > 0,
+              "engine prepared and processing before the stress phase");
+    }
+
     std::mt19937 rng(4242);
     auto uni = [&](double a, double b) { return std::uniform_real_distribution<double>(a, b)(rng); };
     std::map<std::string, int> refused;
