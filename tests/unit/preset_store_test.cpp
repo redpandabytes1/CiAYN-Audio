@@ -434,12 +434,21 @@ void concurrent_delete_and_resolve()
     // The "engine" resolves the startup selection continuously while
     // presets are created, made the startup preset and deleted 1000 times.
     std::atomic<bool> stop{false};
-    std::atomic<int> errors{0}, got_custom{0}, got_replacement{0}, incomplete{0};
+    std::atomic<int> errors{0}, got_custom{0}, got_replacement{0}, incomplete{0}, busy_rounds{0};
     std::thread engine([&] {
         PresetStore mine;
         static_cast<void>(mine.open(dir, false));
         while (!stop.load()) {
-            const ciayn::presets::Resolved res = mine.resolve("startup");
+            ciayn::presets::Resolved res = mine.resolve("startup");
+            // "busy" means the shared lock was not obtained within the wait
+            // and nothing was read: the engine retries in rounds
+            // (presets/startup.cpp). Writers here take the exclusive lock
+            // back to back, so a polling reader can miss a whole round.
+            // Retry the same way (bounded); a busy round is not "missing".
+            for (int round = 0; res.busy && round < 20; ++round) {
+                busy_rounds.fetch_add(1);
+                res = mine.resolve("startup");
+            }
             if (!res.error.empty())
                 errors.fetch_add(1);
             else if (res.custom && ciayn::control::same_config(res.config, demo()))
@@ -466,7 +475,7 @@ void concurrent_delete_and_resolve()
     std::string name = "concurrent delete and startup resolution (1000 cycles): complete preset ("
         + std::to_string(got_custom.load()) + "x) or replacement (" + std::to_string(got_replacement.load())
         + "x), never missing (" + std::to_string(errors.load()) + "), failed operations "
-        + std::to_string(failed_ops);
+        + std::to_string(failed_ops) + "; busy lock rounds retried " + std::to_string(busy_rounds.load());
     check(failed_ops == 0 && errors.load() == 0 && incomplete.load() == 0 && got_custom.load() > 0
               && got_replacement.load() > 0,
           name.c_str());
