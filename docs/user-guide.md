@@ -14,7 +14,8 @@ Before you rely on it, read the
 [known limitations](release/RELEASE-NOTES-1.0.0.md#known-limitations)
 (they still apply to 1.2.0), the
 [1.1.0 limitations](release/RELEASE-NOTES-1.1.0.md#known-limitations) and the
-[1.2.0 limitations](release/RELEASE-NOTES-1.2.0.md#known-limitations).
+[1.2.0 limitations](release/RELEASE-NOTES-1.2.0.md#known-limitations) and
+[known issues](release/RELEASE-NOTES-1.2.0.md#known-issues).
 Pay particular attention to the Bluetooth note in this guide.
 
 ## 1. Requirements

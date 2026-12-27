@@ -1,8 +1,8 @@
 # CiAYN Audio 1.2.0: release notes
 
-**Status:** release candidate, not released. Real-device validation of
-RC2 found an engine kill after fade-outs (fixed below); the fix needs a new
-release candidate and a fresh real-device validation. **License:** GPL-3.0-or-later (see `LICENSE`). **Source:**
+**Status:** release prepared, not yet published. Release candidate 5
+(with the fix below) passed real-device validation on speakers and
+Bluetooth earbuds with two documented [known issues](#known-issues). **License:** GPL-3.0-or-later (see `LICENSE`). **Source:**
 `ciayn-audio-1.2.0.tar.gz`, with its `SHA256SUMS`.
 
 1.2.0 widens two ranges. **Every setting that 1.1 accepts sounds exactly
@@ -76,13 +76,55 @@ was installed on the test machine and its audio session was only read.
 | Full regression (`tests/real/regress.sh`, 31 steps, real routing off: CTest 61 / 61 Release ×3 parallel + serial, Debug 60 / 60, DSP-only 50 / 50, test-hooks build; guard, gate and routing safety; GUI lifecycle ×3, routing, controls, presets, transfer; `validation_private` ×3 (65 / 65 each); control and PipeWire validation; M20 rehearsal ×2; preflight comparison of the real session) | **31 / 31 steps passed**; real session unchanged ("changes since baseline: none") |
 | Timing-sensitive Debug tests (reported) | Three tests unchanged since 1.1 failed once each in earlier Debug runs under `-j16` load: `ciayn_ctl_test` (client-limit step opened before earlier closes were seen), `ciayn_fir_slot_test` (8 of the required ≥ 100 EQ publications while each design took 15.6 ms), `ciayn_gui_qml_presets_test`. Every repeat passed: 10 serial repeats of each (`ciayn_ctl_test` 30), 6 full Debug runs at `-j16`, and the final regression. No threshold was changed |
 
+## Real-device validation
+
+Release candidate 5 (the code of this release; later changes are
+documentation only) on one laptop: Fedora 45, PipeWire 1.6.12,
+WirePlumber 0.5.19, built-in speakers and Bluetooth earbuds (A2DP,
+SBC-XQ, 48 kHz). Details:
+[docs/validation/1.2.0-real-device-report.md](../validation/1.2.0-real-device-report.md).
+
+| Check | Result |
+|---|---|
+| Speakers, automated suite (switches, effect matrix, limiter, dry 2.0, width 1 / 2.5 / 5, maxima, limiter fades last) | 150 / 151; the one failure is a wrong test expectation (below) |
+| Fade-outs into subnormals with an 8191-tap EQ (the 1.0.0 – RC2 engine kill) | 7 / 7 on the speakers and 7 / 7 on the earbuds: same engine process, no restart, real-time thread ≤ 31 % busy (limit 50 %) |
+| Earbuds, automated suite (reconnect while routing is on, output follows, switches, limiter, dry 2.0, width 5 / 2.5, maxima) | 133 / 136: one wrong test expectation, one environment mismatch and F2 (below) |
+| Listening test (path through CiAYN verified for every step), speakers and earbuds | judged clean by the tester: bypass / resume, every effect, width 5, dry 2.0, a saved preset, several minutes continuous; Stop routing see F1 |
+| xruns on CiAYN nodes and the devices | 0 |
+
+The remaining failed checks, kept as failures in the evidence:
+
+- **"Preset 'mine' loaded with EQ on"** (speakers and earbuds): the
+  tester's saved preset has its EQ switched off and was applied exactly
+  as saved. The test expectation was wrong, not the product; the 8191-tap
+  fade condition was then reached by switching the EQ on live (7 / 7).
+- **"AAC codec"** (earbuds): the earbuds negotiated SBC-XQ instead of the
+  AAC seen in earlier test runs. The codec is negotiated by BlueZ and
+  WirePlumber, not by CiAYN; this is an environment / configuration
+  limitation of the test setup, not a CiAYN defect. Every other earbud
+  check ran on SBC-XQ.
+- **Earbud width 1 exactness**: see F2.
+
+## Known issues
+
+- **F1: Stop routing can make Brave pause playback.** *Stop routing*
+  removes CiAYN's virtual output. Brave (a Chromium-based browser) pauses
+  its player when the output its stream was on disappears. The stream
+  itself is moved to the output device intact; pressing play continues
+  unprocessed. Bypass and Enable never remove that output and do not
+  cause it. Other players were not tested.
+- **F2: one intermittent loud transient during the earbud width-1 test.**
+  One recording of the earbuds' output started with a short transient
+  (about −15 dBFS, decayed within about 0.6 s; the test signal was about
+  −35 dBFS), after which the output was exact. Its source remains
+  unconfirmed: that recording did not include CiAYN's own output, so CiAYN
+  cannot be told apart from another sound on the earbuds. 16 targeted
+  repetitions, recording CiAYN's output as well, were all exact and did
+  not reproduce it.
+
 ## Known limitations
 
 - All 1.0.0 and 1.1.0 known limitations still apply.
-- **Real-device validation incomplete**: RC2 passed on speakers (144/144)
-  and Bluetooth earbuds (129/129) and in an earbuds listening test, then
-  the engine was killed once during listening (cause above). The fixed
-  build has been tested offline and on private PipeWire stacks only.
 - After the limiter has faded out, a reverb that stays on still rings
   with its tail of the earlier signal, unlimited (limiter off means no
   protection).

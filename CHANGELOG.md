@@ -3,7 +3,7 @@
 All notable changes to CiAYN Audio. Versions follow
 [Semantic Versioning](https://semver.org/).
 
-## [1.2.0] - Unreleased (release candidate)
+## [1.2.0] - Unreleased (release prepared)
 
 Two wider ranges, and the limiter fades out last. Every configuration that
 1.1 accepts renders bit-identically to 1.1.0.
@@ -53,6 +53,21 @@ Two wider ranges, and the limiter fades out last. Every configuration that
   1.4 ms (21.3 ms period). Only values below 1.18e-38 (−758 dBFS) change;
   offline rendering is unchanged. Test: `ciayn_stereo_bridge_test`
   (subnormal input, mode restored).
+
+### Validated
+- Release candidate 5 on a real laptop (Fedora 45, PipeWire 1.6.12,
+  WirePlumber 0.5.19): built-in speakers and Bluetooth earbuds (A2DP,
+  SBC-XQ), automated suites and a listening test on both outputs. See
+  [docs/validation/1.2.0-real-device-report.md](docs/validation/1.2.0-real-device-report.md).
+
+### Known issues
+- **F1:** *Stop routing* can make Brave pause playback when CiAYN's
+  virtual output disappears. The stream is moved to the output device
+  intact; pressing play continues unprocessed. Bypass and Enable are not
+  affected.
+- **F2:** an intermittent loud transient was observed once during the
+  earbud width-1 test. Its source remains unconfirmed; 16 targeted
+  repetitions did not reproduce it.
 
 ## [1.1.0] - 2026-12-08
 

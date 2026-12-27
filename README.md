@@ -23,16 +23,19 @@ An independent, cross-platform audio enhancement application.
 
 ## Current status
 
-**Version 1.2.0** (release candidate): reverb dry up to 200 % and
+**Version 1.2.0** (release prepared, not yet published): reverb dry up to 200 % and
 surround width up to 5.0; the limiter fades out last when switched off
 together with other effects. **Version 1.1.0**: an on/off switch for each
 effect, limiter output gain and pan, surround delay, reverse, wet/dry mix
 and low-pass. See [CHANGELOG.md](CHANGELOG.md), the
-[1.2.0 release notes](docs/release/RELEASE-NOTES-1.2.0.md), the
+[1.2.0 release notes](docs/release/RELEASE-NOTES-1.2.0.md) (including the
+[known issues](docs/release/RELEASE-NOTES-1.2.0.md#known-issues)), the
 [1.1.0 release notes](docs/release/RELEASE-NOTES-1.1.0.md), the
 [1.0.0 release notes](docs/release/RELEASE-NOTES-1.0.0.md) (including known
 limitations), the [user guide](docs/user-guide.md) and the
-[real-device validation report](docs/validation/m20-real-device-report.md).
+real-device validation reports for
+[1.0.0](docs/validation/m20-real-device-report.md) and
+[1.2.0](docs/validation/1.2.0-real-device-report.md).
 
 | Milestone | Result |
 |---|---|
