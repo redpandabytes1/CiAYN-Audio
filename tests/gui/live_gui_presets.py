@@ -243,11 +243,22 @@ def main():
         x[quiet] = rng.uniform(-0.1, 0.1, size=(int(quiet.sum()), 2))
         pv.write_wav_f32(sig_path, x.astype(np.float32), RATE)
         rec_path = os.path.join(work, "rec.wav")
-        rv.player(procs, "ciayn-gui-preset-play", sig_path)   # M19 port: the default output = SINK
-        ok = rv.recorder(procs, "ciayn-gui-preset-rec", rec_path,
-                         ["ciayn-gui-preset-play:output_FL", "ciayn-gui-preset-play:output_FR",
-                          f"{SINK}:monitor_FL", f"{SINK}:monitor_FR"])
-        t_rec = time.monotonic()
+        # The recorder's ports are linked one pw-link at a time. Its output
+        # channels (the sink's monitor) are linked BEFORE the player starts:
+        # if audio already flowed, a quantum could reach monitor_FL before
+        # monitor_FR was linked, and the first-block check would measure a
+        # one-channel recording instead of the engine's output (seen once:
+        # outL from sample 1024, outR from 2048, the engine's own output
+        # mono throughout). The player's channels are linked once it exists.
+        rec_in = [f"{RECORDER}:input_{c}" for c in rv.CHANNELS[:4]]
+        procs.start(["pw-record", "--channels", "4", "--channel-map", ",".join(rv.CHANNELS[:4]),
+                     "--format", "f32", "-P",
+                     f"{{ node.name = {RECORDER} node.autoconnect = false {rv.NOSTATE} }}", rec_path])
+        pv.wait_for_ports(rec_in)
+        ok = procs.link(f"{SINK}:monitor_FL", rec_in[2]) and procs.link(f"{SINK}:monitor_FR", rec_in[3])
+        t_rec = time.monotonic()   # the timeline's origin: as before, just after the recorder is linked
+        rv.player(procs, PLAYER, sig_path)   # M19 port: the default output = SINK
+        ok = procs.link(f"{PLAYER}:output_FL", rec_in[0]) and procs.link(f"{PLAYER}:output_FR", rec_in[1]) and ok
 
         def mark(name, extra=None):
             marks[name] = (time.monotonic() - t_rec, extra or {})
