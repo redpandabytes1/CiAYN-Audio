@@ -1,6 +1,6 @@
 # CiAYN Audio 1.2.0: release notes
 
-**Status:** release prepared, not yet published. Release candidate 5
+**Status:** released 2026-12-28. Release candidate 5
 (with the fix below) passed real-device validation on speakers and
 Bluetooth earbuds with two documented [known issues](#known-issues). **License:** GPL-3.0-or-later (see `LICENSE`). **Source:**
 `ciayn-audio-1.2.0.tar.gz`, with its `SHA256SUMS`.

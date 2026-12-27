@@ -23,7 +23,7 @@ An independent, cross-platform audio enhancement application.
 
 ## Current status
 
-**Version 1.2.0** (release prepared, not yet published): reverb dry up to 200 % and
+**Version 1.2.0**: reverb dry up to 200 % and
 surround width up to 5.0; the limiter fades out last when switched off
 together with other effects. **Version 1.1.0**: an on/off switch for each
 effect, limiter output gain and pan, surround delay, reverse, wet/dry mix

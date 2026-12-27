@@ -3,7 +3,7 @@
 All notable changes to CiAYN Audio. Versions follow
 [Semantic Versioning](https://semver.org/).
 
-## [1.2.0] - Unreleased (release prepared)
+## [1.2.0] - 2026-12-28
 
 Two wider ranges, and the limiter fades out last. Every configuration that
 1.1 accepts renders bit-identically to 1.1.0.
