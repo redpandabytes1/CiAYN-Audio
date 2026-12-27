@@ -260,9 +260,27 @@ def protocol_tests(sim_bin, tool, d):
         check(len(results) == 6 and all(results.values()), "6 concurrent clients x 30 sets: all answered in order")
 
         # Client limit: 8 clients (c + 7 more); the 9th is refused.
-        extra = [Conn(sock) for _ in range(7)]
-        for x in extra:
-            x.req("hello")
+        # The workers' closes free their slots only when the server has seen
+        # them; until then a new client is refused as busy. Admit each extra
+        # client within a bounded deadline (same reason as the check below).
+        def admitted(deadline):
+            while True:
+                x = Conn(sock)
+                try:
+                    r = x.req("hello")
+                except (BrokenPipeError, ConnectionResetError):
+                    r = None
+                if r is not None and r.get("ok"):
+                    return x
+                x.close()
+                if time.monotonic() > deadline:
+                    return None
+                time.sleep(0.05)
+
+        admit_deadline = time.monotonic() + 5
+        extra = [admitted(admit_deadline) for _ in range(7)]
+        check(all(x is not None for x in extra), "8 clients admitted (c + 7 more)")
+        extra = [x for x in extra if x is not None]
         ninth = Conn(sock)
         r = ninth.line()
         check(r is not None and not r["ok"] and r["error"]["code"] == "busy", "9th client: busy, closed")

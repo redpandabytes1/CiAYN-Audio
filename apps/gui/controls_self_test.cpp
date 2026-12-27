@@ -851,6 +851,12 @@ int runPresetsSelfTest(QObject* root, CiaynController& controller, EngineControl
         engine.setValue(id, v);
         return waitUntil([&] { return engine.settled() && d.ui(id) == QStringLiteral("applied"); }, 8000);
     };
+    // "modified" comes from the status poll, "applied" from the ticket: the
+    // flag can follow one poll after the value is applied. Wait for it
+    // (bounded) before the steps that depend on it.
+    const auto setLiveModified = [&](const QString& id, const QVariant& v) {
+        return setLive(id, v) && waitUntil([&] { return engine.presetModified(); }, 5000);
+    };
     const auto idOf = [&](const QString& name) {
         for (const QVariant& v : presets.presets())
             if (v.toMap().value(QStringLiteral("name")).toString() == name)
@@ -880,7 +886,7 @@ int runPresetsSelfTest(QObject* root, CiaynController& controller, EngineControl
         d.fail(QStringLiteral("factory rows missing"));
 
     // 1. Save As: the engine adopts the new preset.
-    if (!setLive(QStringLiteral("limiter.ceiling_db"), -4.0) || !engine.presetModified())
+    if (!setLiveModified(QStringLiteral("limiter.ceiling_db"), -4.0) || !engine.presetModified())
         d.fail(QStringLiteral("live edit before Save As not applied / not modified"));
     if (!nameDialog(QStringLiteral("presetSaveAs"), QStringLiteral("Quiet")))
         d.fail(QStringLiteral("Save As dialog did not complete"));
@@ -896,7 +902,7 @@ int runPresetsSelfTest(QObject* root, CiaynController& controller, EngineControl
         d.fail(QStringLiteral("ciayn-ctl does not confirm the saved ceiling"));
 
     // 2. Edit -> modified -> Update.
-    setLive(QStringLiteral("surround.width"), 0.5);
+    setLiveModified(QStringLiteral("surround.width"), 0.5);
     if (!engine.presetModified())
         d.fail(QStringLiteral("edit after save: not modified"));
     if (press(QStringLiteral("presetUpdate")) && opened(QStringLiteral("presetUpdateDialog"))) {
@@ -914,7 +920,7 @@ int runPresetsSelfTest(QObject* root, CiaynController& controller, EngineControl
     {
         QVariantMap v = presets.read(quiet).value(QStringLiteral("parameters")).toMap();
         presets.updatePreset(quiet, 2, v);   // revision 3 on disk
-        setLive(QStringLiteral("surround.width"), 0.6);
+        setLiveModified(QStringLiteral("surround.width"), 0.6);
         press(QStringLiteral("presetUpdate"));
         if (opened(QStringLiteral("presetUpdateDialog")))
             press(QStringLiteral("presetUpdateOk"));
